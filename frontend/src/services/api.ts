@@ -1,9 +1,25 @@
 import { EvalReport, BenchmarkTestCase, UserFeedbackRequest, RepoBenchmarkResponse } from '../types';
 
-const rawBaseUrl = (import.meta.env.VITE_API_BASE_URL || '').trim();
-const API_BASE_URL = rawBaseUrl
-  ? (rawBaseUrl.startsWith('http://') || rawBaseUrl.startsWith('https://') ? rawBaseUrl : `https://${rawBaseUrl}`)
-  : '';
+function formatApiBaseUrl(raw: string | undefined): string {
+  if (!raw) return '';
+  let url = raw.trim();
+  if (!url) return '';
+
+  const clean = url.replace(/^https?:\/\//, '').replace(/\/+$/, '');
+  
+  // If it's a Render internal service name without a TLD (e.g. ai-software-engineer-backend-tjbe)
+  if (!clean.includes('.') && !clean.includes('localhost') && !clean.includes('127.0.0.1')) {
+    return `https://${clean}.onrender.com`;
+  }
+
+  if (url.startsWith('http://') || url.startsWith('https://')) {
+    return url.replace(/\/+$/, '');
+  }
+
+  return `https://${clean}`;
+}
+
+const API_BASE_URL = formatApiBaseUrl(import.meta.env.VITE_API_BASE_URL);
 
 export async function fetchHealthStatus(): Promise<{ status: string; version: string; ok: boolean }> {
   try {
@@ -163,23 +179,35 @@ export function normalizeEvalReport(data: any): EvalReport {
 }
 
 export async function runEvaluation(): Promise<EvalReport> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/eval/run`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({}),
-  });
+  try {
+    const res = await fetch(`${API_BASE_URL}/api/v1/eval/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
 
-  if (!res.ok) {
-    let errorMsg = `Evaluation endpoint failed with HTTP ${res.status}`;
-    try {
-      const errJson = await res.json();
-      if (errJson.detail) errorMsg = typeof errJson.detail === 'string' ? errJson.detail : JSON.stringify(errJson.detail);
-    } catch (_) {}
-    throw new Error(errorMsg);
+    if (!res.ok) {
+      let errorMsg = `Evaluation endpoint failed with HTTP ${res.status}`;
+      try {
+        const errJson = await res.json();
+        if (errJson.detail) errorMsg = typeof errJson.detail === 'string' ? errJson.detail : JSON.stringify(errJson.detail);
+      } catch (_) {}
+      throw new Error(errorMsg);
+    }
+
+    const rawData = await res.json();
+    return normalizeEvalReport(rawData);
+  } catch (err: any) {
+    if (err?.name === 'TypeError' && (err.message === 'Failed to fetch' || err.message?.includes('fetch'))) {
+      console.error(`[CodeGuardian Network Error] Failed to reach backend API at: ${API_BASE_URL || window.location.origin}`, err);
+      const isDev = Boolean(import.meta.env.DEV);
+      const targetHint = isDev ? ` (${API_BASE_URL || 'relative path'})` : '';
+      throw new Error(
+        `Unable to reach evaluation service${targetHint}. If the backend is waking up from sleep, please wait a moment and click Retry.`
+      );
+    }
+    throw err;
   }
-
-  const rawData = await res.json();
-  return normalizeEvalReport(rawData);
 }
 
 export async function submitUserFeedback(feedback: UserFeedbackRequest): Promise<boolean> {

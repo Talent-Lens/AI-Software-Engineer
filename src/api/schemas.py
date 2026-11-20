@@ -159,6 +159,7 @@ class CodeChatRequest(BaseModel):
 
 
 class CodeChatResponse(BaseModel):
+    model_config = {"protected_namespaces": ()}
     answer: str = Field(..., description="LLM generated answer")
     model_used: str = Field(..., description="Model used to generate response")
     provider_used: str = Field(..., description="Provider used (groq, gemini, ollama, rule-engine)")

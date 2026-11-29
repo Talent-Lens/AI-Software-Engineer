@@ -3,10 +3,13 @@ FastAPI Server Core Application (TASK-FS1 & TASK-FS6)
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from src.api.routers import health, analyze, retrieval, eval as eval_router, agents, feedback, analytics, github, telemetry, chat, benchmark, auth
 from src.api.websockets import manager, stream_pipeline_execution
@@ -28,6 +31,36 @@ async def lifespan(app: FastAPI):
         logger.info("Database schema verified and initialized.")
     except Exception as err:
         logger.error("Database initialization warning: %s", err)
+
+    try:
+        from src.db.session import SessionLocal
+        from src.benchmarks.read_service import BenchmarkReadService
+        db = SessionLocal()
+        try:
+            BenchmarkReadService(db).recover_orphaned_jobs_on_startup()
+        finally:
+            db.close()
+    except Exception as err:
+        logger.warning("Orphaned benchmark job recovery warning: %s", err)
+
+    try:
+        from pathlib import Path
+        from src.db.session import SessionLocal
+        from src.db.benchmark_models import ResearchRepo
+        from src.benchmarks.snapshot_importer import import_snapshot
+
+        snapshot_path = Path(__file__).resolve().parents[2] / "benchmarks" / "snapshots" / "latest.json"
+        if snapshot_path.is_file():
+            db = SessionLocal()
+            try:
+                if db.query(ResearchRepo).count() == 0:
+                    res = import_snapshot(db, snapshot_path)
+                    logger.info("Auto-seeded benchmark snapshot on startup: %s", res)
+            finally:
+                db.close()
+    except Exception as err:
+        logger.warning("Startup benchmark snapshot auto-seed warning: %s", err)
+
     yield
     logger.info("Shutting down AI Software Engineer API Server...")
 
@@ -60,6 +93,34 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(TelemetryMiddleware)
+
+
+REQUEST_TIMEOUT_SECONDS = float(os.getenv("REQUEST_TIMEOUT_SECONDS", "30"))
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    logger.exception("Unhandled exception on %s %s", request.method, request.url.path, exc_info=exc)
+    return JSONResponse({"detail": "Internal Server Error"}, status_code=500)
+
+
+@app.middleware("http")
+async def request_timeout_and_readonly_404_middleware(request: Request, call_next):
+    try:
+        response = await asyncio.wait_for(call_next(request), timeout=REQUEST_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        logger.error("Request timed out after %.1fs: %s %s", REQUEST_TIMEOUT_SECONDS, request.method, request.url.path)
+        return JSONResponse({"detail": "Request timed out"}, status_code=504)
+    except Exception as exc:
+        logger.exception("Unhandled middleware exception on %s %s", request.method, request.url.path, exc_info=exc)
+        return JSONResponse({"detail": "Internal Server Error"}, status_code=500)
+    if (
+        response.status_code == 405
+        and request.url.path.startswith("/api/v1/benchmark")
+        and benchmark.get_benchmark_mode() != "research"
+    ):
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    return response
 
 # Include REST Routers under /api/v1
 app.include_router(health.router, prefix="/api/v1")

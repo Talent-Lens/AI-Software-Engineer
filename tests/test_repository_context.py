@@ -180,7 +180,7 @@ def test_graph_context_node_and_imported_bug_fixture(tmp_path: Path):
 
     with (
         patch("graph.analyze_and_explain", side_effect=fake_detect),
-        patch("src.agents.review_agent.LLMReviewVerifier.verify", return_value=None),
+        patch("src.agents.review_agent.LLMReviewVerifier.verify", return_value={"overall_verdict": "approve", "comments": "ok"}),
         patch("src.agents.security_auditor.GroqSecurityAuditor.audit_code", return_value=[]),
         patch("src.agents.test_generation._is_ollama_available_or_mocked", return_value=False),
         patch("src.sandbox.runner.execute_tests_in_sandbox", return_value={"status": "SKIPPED", "passed_count": 0, "failed_count": 0, "executed_in_container": False, "cleanup_verified": True}),

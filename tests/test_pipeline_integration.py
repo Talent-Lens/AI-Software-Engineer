@@ -396,7 +396,7 @@ class TestClassificationTableAndRepairLoops(unittest.TestCase):
             src_path = f.name
 
         try:
-            with patch("graph.LLMReviewVerifier.verify", return_value=None) if hasattr(pipeline_graph, "LLMReviewVerifier") else patch("src.agents.review_agent.LLMReviewVerifier.verify", return_value=None):
+            with patch("src.agents.review_agent.LLMReviewVerifier.verify", return_value={"overall_verdict": "approve", "comments": "ok"}):
                 res = run_pipeline(src_path)
             with open(src_path, "r", encoding="utf-8") as orig_f:
                 after_src = orig_f.read()

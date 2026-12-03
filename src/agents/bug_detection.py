@@ -11,7 +11,6 @@ import json
 import logging
 import os
 import re
-import threading
 from typing import Any
 
 from tree_sitter import Language, Parser
@@ -28,15 +27,7 @@ except ImportError:
 logger = logging.getLogger("ai_engineer.bug_detection")
 
 PY_LANGUAGE = Language(tspython.language())
-_THREAD_LOCAL = threading.local()
-
-
-def _get_thread_parser() -> Parser:
-    p = getattr(_THREAD_LOCAL, "parser", None)
-    if p is None:
-        p = Parser(PY_LANGUAGE)
-        _THREAD_LOCAL.parser = p
-    return p
+parser = Parser(PY_LANGUAGE)
 
 MODEL_NAME = "qwen2.5:7b"
 
@@ -67,7 +58,7 @@ def _find_enclosing_name(node, filepath):
 def find_bare_excepts(filepath: str) -> list[dict]:
     with open(filepath, "rb") as f:
         code = f.read()
-    tree = _get_thread_parser().parse(code)
+    tree = parser.parse(code)
 
     query = PY_LANGUAGE.query("(except_clause) @except.block")
     captures = query.captures(tree.root_node)
@@ -585,6 +576,104 @@ Return ONLY valid JSON:
 }"""
 
 
+def _reanchor_snippet(
+    norm_lines: list[str],
+    line_start: int,
+    line_end: int,
+    target_orig: str,
+) -> tuple[bool, int, int, str]:
+    """
+    Verify `target_orig` at [line_start..line_end], or deterministically re-anchor
+    to the matching lines in `norm_lines` (exact match first, then whitespace-normalized).
+    Returns `(found, new_start, new_end, exact_window_orig)`.
+    """
+    total = len(norm_lines)
+    if 1 <= line_start <= line_end <= total:
+        win = "".join(norm_lines[line_start - 1 : line_end])
+        if win.count(target_orig) == 1:
+            return True, line_start, line_end, target_orig
+        trimmed = target_orig[:-1] if target_orig.endswith("\n") else target_orig
+        if trimmed and win.count(trimmed) == 1:
+            return True, line_start, line_end, trimmed
+
+    full_text = "".join(norm_lines)
+    needle = target_orig[:-1] if target_orig.endswith("\n") else target_orig
+    if needle and full_text.count(needle) == 1:
+        pos = full_text.index(needle)
+        new_start = full_text[:pos].count("\n") + 1
+        new_end = new_start + needle.count("\n")
+        return True, new_start, new_end, needle
+
+    # Whitespace-normalized line-window search
+    needle_lines = [ln.strip() for ln in needle.splitlines() if ln.strip()]
+    if needle_lines:
+        matches: list[tuple[int, int, str]] = []
+        w_len = len(needle_lines)
+        for i in range(0, total - w_len + 1):
+            cand = [ln.strip() for ln in norm_lines[i : i + w_len]]
+            if cand == needle_lines:
+                exact_win = "".join(norm_lines[i : i + w_len])
+                matches.append((i + 1, i + w_len, exact_win.rstrip("\n")))
+        if len(matches) == 1:
+            return True, matches[0][0], matches[0][1], matches[0][2]
+
+    return False, line_start, line_end, target_orig
+
+
+def _resolve_fix_target_file(
+    proposed_fixes: list[dict[str, Any]],
+    target_filepath: str,
+    context_bundle: dict[str, Any] | None,
+) -> tuple[str, str | None]:
+    """
+    Determine whether `proposed_fixes` target `target_filepath` or an imported file
+    from `context_bundle`. Returns `(effective_filepath, rel_root_cause_file_or_None)`.
+    """
+    if not proposed_fixes or not context_bundle:
+        return target_filepath, None
+
+    from src.context.repository_context import _infer_repo_root, _norm_path
+
+    repo_root = _infer_repo_root(target_filepath)
+    target_norm = _norm_path(target_filepath)
+    imports = context_bundle.get("resolved_imports") or []
+    neighbors = context_bundle.get("neighbors") or []
+    cand_paths = [i.get("path", "") for i in imports] + [n.get("path", "") for n in neighbors]
+
+    for fix in proposed_fixes:
+        if not isinstance(fix, dict):
+            continue
+        explicit_file = fix.get("file") or fix.get("root_cause_file")
+        func_name = str(fix.get("function") or "")
+        matched_rel: str | None = None
+
+        if explicit_file:
+            ef_norm = _norm_path(str(explicit_file))
+            if ef_norm != target_norm and not target_norm.endswith("/" + ef_norm):
+                for cp in cand_paths:
+                    cp_norm = _norm_path(cp)
+                    if cp_norm == ef_norm or cp_norm.endswith("/" + ef_norm) or ef_norm.endswith("/" + cp_norm):
+                        matched_rel = cp_norm
+                        break
+        elif "." in func_name:
+            mod_prefix = func_name.split(".")[0]
+            for imp in imports:
+                imp_mod = str(imp.get("module") or "").split(".")[-1]
+                imp_path = _norm_path(str(imp.get("path") or ""))
+                if mod_prefix == imp_mod or imp_path.endswith(f"/{mod_prefix}.py") or imp_path == f"{mod_prefix}.py":
+                    matched_rel = imp_path
+                    break
+
+        if matched_rel:
+            from pathlib import Path
+
+            for base_dir in (Path(target_filepath).resolve().parent, repo_root):
+                abs_p = base_dir / matched_rel
+                if abs_p.is_file():
+                    return str(abs_p), matched_rel
+    return target_filepath, None
+
+
 def apply_structured_fixes(original_code: str, proposed_fixes: list[dict[str, Any]]) -> dict[str, Any]:
     """
     Deterministically applies structured fixes onto `original_code` without ever
@@ -643,12 +732,9 @@ def apply_structured_fixes(original_code: str, proposed_fixes: list[dict[str, An
                 "patch_error": f"Fix for '{func_name}' is missing replacement_snippet.",
             }
         if line_start < 1 or line_end < line_start or line_end > total_lines:
-            return {
-                "patch_status": "not_applicable",
-                "patched_code": None,
-                "applied_fixes": [],
-                "patch_error": f"Fix for '{func_name}' has out-of-bounds line range {line_start}-{line_end} (file has {total_lines} lines).",
-            }
+            # Clamp to valid bounds so _reanchor_snippet can still locate moved snippets
+            line_start = max(1, min(line_start, total_lines or 1))
+            line_end = max(line_start, min(line_end, total_lines or 1))
 
         validated.append({
             "function": func_name,
@@ -683,29 +769,28 @@ def apply_structured_fixes(original_code: str, proposed_fixes: list[dict[str, An
         target_orig = fix["original_snippet"]
         target_repl = fix["replacement_snippet"]
 
-        match_count = window_text.count(target_orig)
-        if match_count == 0 and target_orig.endswith("\n"):
-            trimmed_orig = target_orig[:-1]
-            if trimmed_orig and window_text.count(trimmed_orig) == 1:
-                target_orig = trimmed_orig
-                target_repl = target_repl[:-1] if target_repl.endswith("\n") else target_repl
-                match_count = 1
-        elif match_count == 0 and window_text.endswith("\n") and not target_orig.endswith("\n"):
-            # Line snippet without trailing newline matches whole lines cleanly
-            pass
-
-        if match_count != 1:
-            reason = (
-                f"Original snippet did not match lines {fix['line_start']}-{fix['line_end']} for '{fix['function']}'."
-                if match_count == 0
-                else f"Ambiguous snippet match ({match_count} occurrences) in lines {fix['line_start']}-{fix['line_end']} for '{fix['function']}'."
-            )
+        found, new_s, new_e, matched_orig = _reanchor_snippet(
+            updated_lines, fix["line_start"], fix["line_end"], target_orig
+        )
+        if not found:
             return {
                 "patch_status": "not_applicable",
                 "patched_code": None,
                 "applied_fixes": [],
-                "patch_error": reason,
+                "patch_error": f"Original snippet did not match lines {fix['line_start']}-{fix['line_end']} for '{fix['function']}'.",
             }
+        if new_s != fix["line_start"] or new_e != fix["line_end"]:
+            fix["line_start"] = new_s
+            fix["line_end"] = new_e
+            fix["reanchored"] = True
+            s_idx = new_s - 1
+            e_idx = new_e
+            window_text = "".join(updated_lines[s_idx:e_idx])
+        target_orig = matched_orig
+        if target_orig.endswith("\n") and not target_repl.endswith("\n"):
+            target_repl = target_repl + "\n"
+        elif not target_orig.endswith("\n") and target_repl.endswith("\n"):
+            target_repl = target_repl[:-1]
 
         new_window = window_text.replace(target_orig, target_repl, 1)
         # Preserve trailing newline if window originally ended with newline and replacement dropped it
@@ -765,38 +850,18 @@ def _is_ollama_available_or_mocked() -> bool:
 
 
 def _call_groq_structured(user_prompt: str, timeout: float = 15.0) -> str | None:
-    api_key = (os.getenv("GROQ_API_KEY") or "").strip()
-    if not api_key:
-        return None
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    models = []
-    for candidate in (DEFAULT_GROQ_MODEL, "openai/gpt-oss-120b", "openai/gpt-oss-20b"):
-        if candidate not in models:
-            models.append(candidate)
-    for model_id in models:
-        payload = {
-            "model": model_id,
-            "messages": [
-                {"role": "system", "content": STRUCTURED_FIX_SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
-            ],
-            "temperature": 0.1,
-            "response_format": {"type": "json_object"},
-        }
-        try:
-            resp = requests.post(GROQ_API_URL, headers=headers, json=payload, timeout=timeout)
-            if resp.status_code == 200:
-                return resp.json()["choices"][0]["message"]["content"]
-            logger.warning("Groq bug_detection (%s) returned HTTP %s: %s", model_id, resp.status_code, resp.text[:200])
-            if resp.status_code not in (404, 429):
-                break
-        except Exception as err:
-            logger.warning("Groq bug_detection error: %s", err)
-            break
-    return None
+    from src.agents.llm_client import call_groq_chat
+
+    return call_groq_chat(
+        messages=[
+            {"role": "system", "content": STRUCTURED_FIX_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+        requested_max_tokens=1500,
+        temperature=0.1,
+        json_mode=True,
+        timeout=timeout,
+    )
 
 
 def _call_ollama_structured(user_prompt: str, timeout: float = 15.0) -> str | None:
@@ -825,6 +890,7 @@ def analyze_and_explain(
     feedback: str | None = None,
     llm_call_tracker: dict[str, int] | None = None,
     context_prefix: str = "",
+    context_bundle: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Runs static AST bug detection plus structured LLM bug-and-fix generation on `filepath`.
@@ -903,8 +969,14 @@ def analyze_and_explain(
     if not isinstance(proposed_fixes, list):
         proposed_fixes = []
     llm_summary = str(parsed_llm.get("summary") or f"Bug scan complete.\n\n{raw_findings}")
-    patch_res = apply_structured_fixes(source_code, proposed_fixes)
+    eff_filepath, root_cause_rel = _resolve_fix_target_file(proposed_fixes, filepath, context_bundle)
+    eff_source = source_code
+    if root_cause_rel and os.path.isfile(eff_filepath):
+        with open(eff_filepath, "r", encoding="utf-8", errors="ignore") as rf:
+            eff_source = rf.read()
+    patch_res = apply_structured_fixes(eff_source, proposed_fixes)
     bug_detected = bool("ISSUE " in raw_findings or proposed_fixes)
+    related_locations = [{"file": filepath, "line": 1}] if root_cause_rel else []
 
     return {
         "agent_name": "bug_detection",
@@ -912,6 +984,9 @@ def analyze_and_explain(
         "details": {
             "raw_findings": raw_findings,
             "filepath": filepath,
+            "root_cause_file": root_cause_rel or filepath,
+            "root_cause_abspath": eff_filepath,
+            "related_locations": related_locations,
             "proposed_fixes": proposed_fixes,
             "applied_fixes": patch_res["applied_fixes"],
             "patched_code": patch_res["patched_code"],
@@ -925,4 +1000,4 @@ def analyze_and_explain(
 
 if __name__ == "__main__":
     result = analyze_and_explain(__file__)
-    print(result["summary"])
+    print(result["summary"])

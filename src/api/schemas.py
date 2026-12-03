@@ -32,6 +32,7 @@ class AnalyzeResponse(BaseModel):
     status: str
     pipeline_status: str = "completed"
     review_approved: bool = False
+    review_status: Optional[str] = None
     agent_response: dict[str, Any]
     review: dict[str, Any]
     security_response: dict[str, Any]

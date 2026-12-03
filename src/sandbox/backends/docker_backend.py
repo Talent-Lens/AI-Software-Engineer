@@ -28,6 +28,21 @@ def _materialize_sandbox_workspace(tmpdir: str, spec: SandboxSpec) -> tuple[str,
         or (os.path.basename(spec.sandbox_filename) if spec.sandbox_filename else os.path.basename(spec.source_filepath))
     ).replace("\\", "/").lstrip("/")
 
+    # If target_rel is at root (no '/') and uses relative imports (`from .`),
+    # wrap files under `_pkg/` so Python recognizes a parent package during pytest.
+    wrap_pkg = False
+    if "/" not in target_rel and target_rel.endswith(".py"):
+        try:
+            src_txt = Path(spec.source_filepath).read_text(encoding="utf-8", errors="ignore")
+            if "from ." in src_txt:
+                wrap_pkg = True
+        except Exception:
+            pass
+
+    def _layout_path(rel: str) -> str:
+        clean = rel.replace("\\", "/").lstrip("/")
+        return f"_pkg/{clean}" if wrap_pkg else clean
+
     # Copy dependency files preserving package layout
     if spec.repo_root and spec.dependency_files:
         repo_root = Path(spec.repo_root).resolve()
@@ -35,21 +50,27 @@ def _materialize_sandbox_workspace(tmpdir: str, spec: SandboxSpec) -> tuple[str,
             norm_rel = rel.replace("\\", "/").lstrip("/")
             src_dep = (repo_root / norm_rel).resolve()
             if src_dep.is_file():
-                dst_dep = root_dir / norm_rel
+                dst_dep = root_dir / _layout_path(norm_rel)
                 dst_dep.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src_dep, dst_dep)
 
     # Copy target file at target_rel
-    dst_target = root_dir / target_rel
+    eff_target_rel = _layout_path(target_rel)
+    dst_target = root_dir / eff_target_rel
     dst_target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(spec.source_filepath, dst_target)
 
     # Apply any explicit file overrides
     for rel, content in spec.file_overrides.items():
-        norm_rel = rel.replace("\\", "/").lstrip("/")
-        dst = root_dir / norm_rel
+        dst = root_dir / _layout_path(rel)
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_text(content, encoding="utf-8")
+
+    if wrap_pkg:
+        pkg_init = root_dir / "_pkg" / "__init__.py"
+        pkg_init.parent.mkdir(parents=True, exist_ok=True)
+        if not pkg_init.exists():
+            pkg_init.write_text("# Sandbox package wrapper\n", encoding="utf-8")
 
     # Ensure root __init__.py and minimal conftest.py + pyproject.toml
     init_file = root_dir / "__init__.py"
@@ -70,8 +91,8 @@ def _materialize_sandbox_workspace(tmpdir: str, spec: SandboxSpec) -> tuple[str,
     if not pyproject_file.exists():
         pyproject_file.write_text("[tool.pytest.ini_options]\npythonpath = [\".\"]\n", encoding="utf-8")
 
-    module_dotted = target_rel[:-3].replace("/", ".") if target_rel.endswith(".py") else os.path.splitext(os.path.basename(target_rel))[0]
-    base_mod = os.path.splitext(os.path.basename(target_rel))[0]
+    module_dotted = eff_target_rel[:-3].replace("/", ".") if eff_target_rel.endswith(".py") else os.path.splitext(os.path.basename(eff_target_rel))[0]
+    base_mod = os.path.splitext(os.path.basename(eff_target_rel))[0]
     test_filename = f"test_{base_mod}.py"
     sandbox_test_path = root_dir / test_filename
 

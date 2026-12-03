@@ -145,6 +145,7 @@ async def analyze_code(
             status="completed",
             pipeline_status=pipeline_status,
             review_approved=review_approved,
+            review_status=result.get("review_status") or review.get("review_status"),
             agent_response=agent_response,
             review=review,
             security_response=security_response,

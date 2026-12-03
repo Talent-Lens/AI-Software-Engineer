@@ -16,6 +16,7 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        protected_namespaces=(),
     )
 
     # --- LLM Providers ---
@@ -26,8 +27,20 @@ class Settings(BaseSettings):
         default="https://api.groq.com/openai/v1/chat/completions",
         alias="GROQ_API_URL",
     )
-    groq_model: str = Field(default="qwen/qwen3.8-27b", alias="GROQ_MODEL")
+    groq_model: str = Field(default="llama-3.3-70b-versatile", alias="GROQ_MODEL")
+    groq_fallback_models: str = Field(
+        default="llama-3.1-8b-instant,openai/gpt-oss-120b,openai/gpt-oss-20b,qwen/qwen3.8-27b",
+        alias="GROQ_FALLBACK_MODELS",
+    )
     groq_api_key: str = Field(default="", alias="GROQ_API_KEY")
+    groq_max_retry_wait_seconds: float = Field(
+        default=30.0, alias="GROQ_MAX_RETRY_WAIT_SECONDS"
+    )
+    groq_model_limits_json: str = Field(
+        default="",
+        alias="GROQ_MODEL_LIMITS_JSON",
+        description="Optional JSON override mapping model_name -> {tpm, otpm, max_output_tokens, context_window}",
+    )
     llm_timeout_seconds: float = Field(default=30.0, alias="LLM_TIMEOUT_SECONDS")
     llm_max_retries: int = Field(default=3, alias="LLM_MAX_RETRIES")
 

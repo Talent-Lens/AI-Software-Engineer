@@ -15,7 +15,8 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[1]
+_CWD = Path.cwd()
+ROOT = _CWD if (_CWD / "graph.py").is_file() else Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -34,11 +35,15 @@ def _percentile(values: list[float], pct: float) -> float:
 
 
 def _run_single_file_bench(filepath: str, n: int, ctx_svc: RepositoryContextService | None) -> dict:
+    from src.agents.llm_client import get_throttle_stats, reset_throttle_stats
+
     compiled = build_graph(context_service=ctx_svc)
     totals_ms: list[float] = []
+    adjusted_ms: list[float] = []
     node_timings: dict[str, list[float]] = {}
 
     for _ in range(n):
+        reset_throttle_stats()
         initial = build_initial_state(filepath, repo_id="bench")
         t0 = time.perf_counter()
         last = t0
@@ -47,12 +52,18 @@ def _run_single_file_bench(filepath: str, n: int, ctx_svc: RepositoryContextServ
             for node_name in chunk.keys():
                 node_timings.setdefault(node_name, []).append((now - last) * 1000.0)
             last = now
-        totals_ms.append((time.perf_counter() - t0) * 1000.0)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        th = get_throttle_stats()
+        wait_ms = float(th.get("throttle_wait_seconds", 0.0)) * 1000.0
+        totals_ms.append(elapsed_ms)
+        adjusted_ms.append(max(0.0, elapsed_ms - wait_ms))
 
     return {
         "n": n,
         "median_ms": round(statistics.median(totals_ms), 2),
         "p95_ms": round(_percentile(totals_ms, 95), 2),
+        "throttle_adjusted_median_ms": round(statistics.median(adjusted_ms), 2),
+        "throttle_adjusted_p95_ms": round(_percentile(adjusted_ms, 95), 2),
         "per_node_median_ms": {k: round(statistics.median(v), 2) for k, v in node_timings.items()},
     }
 

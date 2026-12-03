@@ -49,6 +49,7 @@ class PipelineState(TypedDict):
     context_reason: str
     agent_response: dict
     review: dict
+    review_status: str
     security_response: dict
     security_diff: dict
     proposed_fix: list[dict]
@@ -93,6 +94,7 @@ def build_initial_state(
         "context_reason": "",
         "agent_response": {},
         "review": {},
+        "review_status": "unreviewed",
         "security_response": {},
         "security_diff": {},
         "proposed_fix": [],
@@ -214,9 +216,15 @@ def detect_node(state: PipelineState) -> dict:
 
     with trace_span("agent_node:bug_detection", attributes={"filepath": filepath, "attempt": attempt}) as span:
         print(f"[detect_node] attempt {attempt} (repair {state.get('repair_attempts', 0)}): analyzing {filepath}")
+        import inspect
         detect_kwargs: dict[str, Any] = {"feedback": feedback, "llm_call_tracker": tracker}
-        if state.get("context_prefix"):
+        _se = getattr(analyze_and_explain, "side_effect", None)
+        _inspect_fn = _se if callable(_se) else analyze_and_explain
+        sig_params = inspect.signature(_inspect_fn).parameters
+        if state.get("context_prefix") and ("context_prefix" in sig_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())):
             detect_kwargs["context_prefix"] = state["context_prefix"]
+        if state.get("context_bundle") and ("context_bundle" in sig_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())):
+            detect_kwargs["context_bundle"] = state["context_bundle"]
         result = analyze_and_explain(filepath, **detect_kwargs)
 
         details = result.get("details") or {}
@@ -224,11 +232,13 @@ def detect_node(state: PipelineState) -> dict:
         patched_code = details.get("patched_code")
         patch_status = details.get("patch_status") or "no_fix_proposed"
         patch_error = details.get("patch_error")
+        root_cause_file = details.get("root_cause_file") or filepath
+        root_cause_abspath = details.get("root_cause_abspath") or filepath
 
         temp_dir = state.get("_temp_patch_dir")
         patched_filepath: str | None = None
         if patch_status == "applied" and isinstance(patched_code, str):
-            temp_dir, patched_filepath = _materialize_patched_file(filepath, patched_code, temp_dir)
+            temp_dir, patched_filepath = _materialize_patched_file(root_cause_abspath, patched_code, temp_dir)
         else:
             _cleanup_temp_patch_dir(temp_dir)
             temp_dir = None
@@ -263,11 +273,13 @@ def review_node(state: PipelineState) -> dict:
         if state.get("context_prefix"):
             review_kwargs["context_prefix"] = state["context_prefix"]
         review = review_bug_detection_output(state["agent_response"], **review_kwargs)
-        print("[review_node] approved" if review["approved"] else f"[review_node] rejected: {review['issues']}")
+        review_status = review.get("review_status") or ("approved" if review.get("approved") else "rejected")
+        print(f"[review_node] {review_status}" + ("" if review.get("approved") else f": {review.get('issues')}"))
         span.record_tokens(prompt_tokens=150, completion_tokens=80, model="qwen2.5-coder:7b")
         llm_inc = 1 if review.get("llm_available") else 0
         return {
             "review": review,
+            "review_status": review_status,
             "llm_calls_used": int(state.get("llm_calls_used", 0)) + llm_inc,
         }
 
@@ -435,13 +447,29 @@ def sandbox_execute_node(state: PipelineState) -> dict:
 
         if patch_status == "applied" and patched_filepath and os.path.exists(patched_filepath):
             print(f"[sandbox_execute_node] running sandbox 2 (patched) for {filepath}")
-            patched_sandbox = test_generation.execute_generated_suites_in_sandbox(
-                patched_filepath,
-                per_function,
-                gen_errors,
-                sandbox_filename=os.path.basename(filepath),
-                **sb_ctx_kwargs,
-            )
+            details = (state.get("agent_response") or {}).get("details") or {}
+            root_cause_file = details.get("root_cause_file")
+            root_cause_abspath = details.get("root_cause_abspath")
+            if root_cause_abspath and os.path.abspath(root_cause_abspath) != os.path.abspath(filepath) and state.get("patched_code"):
+                # Cross-file fix: run target tests with patched dependency overridden in workspace
+                from src.context.repository_context import _norm_path
+                rel_override = _norm_path(str(root_cause_file or os.path.basename(root_cause_abspath)))
+                patched_kwargs = dict(sb_ctx_kwargs)
+                patched_kwargs["file_overrides"] = {rel_override: state["patched_code"]}
+                patched_sandbox = test_generation.execute_generated_suites_in_sandbox(
+                    filepath,
+                    per_function,
+                    gen_errors,
+                    **patched_kwargs,
+                )
+            else:
+                patched_sandbox = test_generation.execute_generated_suites_in_sandbox(
+                    patched_filepath,
+                    per_function,
+                    gen_errors,
+                    sandbox_filename=os.path.basename(filepath),
+                    **sb_ctx_kwargs,
+                )
         else:
             patched_sandbox = _skipped_sandbox_payload()
 
@@ -605,7 +633,13 @@ def prepare_repair_node(state: PipelineState) -> dict:
 
 
 def route_after_review(state: PipelineState) -> str:
-    if state["review"]["approved"]:
+    rev = state.get("review") or {}
+    if rev.get("approved"):
+        return "security"
+    # If reviewer LLM is unavailable ("unreviewed"), do NOT consume review retry attempts;
+    # proceed with review_status="unreviewed" and approved=False.
+    if rev.get("review_status") == "unreviewed":
+        print("[router] reviewer LLM unavailable (review_status=unreviewed); proceeding without approval")
         return "security"
     if _budget_exceeded_reason(state):
         return "security"

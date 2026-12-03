@@ -49,3 +49,18 @@ Playwright                         | PASS   | playwright importable
 ## Go / No-Go Recommendation
 - **GO for staging / CI**: Default suite is **100% green (`309 passed, 0 failed, 0 errors`)**, embedding mismatch protection and offline model caching are verified, and the reference sandbox runner contract is verified.
 - **Conditional NO-GO for production release** until the owner runs `scripts/run_live_checks.py` in their terminal (see `docs/RUNBOOK_LIVE_CHECKS.md`) and confirms 3/3 E2E passes and acceptable live LLM latency.
+
+
+---
+
+## Live-Run Defect Fixes (`docs/FINDINGS_LIVE.md`)
+
+| Item | Status | Scope / Notes |
+|---|---|---|
+| **Task 1: E2E streaming & fail-loudly + throttle stats** | **PASS (verified)** | `scripts/run_live_checks.py` streams & tees to `docs/live_results/e2e_run_N.log`, fails loudly on empty/error/missing JSON, and writes `x/3` per-assertion + throttle tables; fixed baseline `ROOT` in `scripts/benchmark_analyze.py` |
+| **Task 2: Review gate fail-closed (`unreviewed`)** | **PASS with mocks** | `review_agent.py` returns `review_status="unreviewed"`, `approved=False`; `graph.py` `route_after_review` proceeds without wasting review retries or approving |
+| **Task 3: Rate-limit- & token-aware Groq client** | **PASS with fake HTTP boundary** | `src/agents/llm_client.py` enforces per-model `tpm`/`otpm`/`max_output_tokens`, honors `Retry-After` / `"try again in Ns"`, retries HTTP 400 `json_validate_failed` without `response_format`, and records `throttle_stats` (`tests/test_live_fixes.py`) |
+| **Task 4: Cross-file attribution & snippet re-anchoring** | **PASS with mocks** | `bug_detection.py` resolves `file`/`pricing.apply_discount` to imported file, deterministically re-anchors shifted line numbers, and `review_agent.py` + `repository_context.py` validate `line_start`/`line_end` against `ContextBundle` |
+| **Task 5: Relative-import sandbox & SQLi `visit_Return`** | **PASS against real local pytest** | `docker_backend.py` wraps flat relative-import targets in `_pkg/` (no `ImportError`), `graph.py` passes `file_overrides` for cross-file patched runs, and `SecurityASTScanner.visit_Return` flags SQL f-strings in `db_queries.py` |
+| **Task 6: Pydantic warning & Python >=3.9** | **PASS** | Added `protected_namespaces=()` in `Settings`, `requires-python = ">=3.9"` in `pyproject.toml`, and Groq limit report in `scripts/preflight.py` |
+| **Live rerun (`scripts/run_live_checks.py`)** | **NOT RUN** | `GROQ_API_KEY` not visible in agent environment; owner must run in terminal |

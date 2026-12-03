@@ -100,32 +100,18 @@ def _call_ollama_with_timeout(prompt: str, timeout: float = DEFAULT_LLM_TIMEOUT)
 
 
 def _call_groq_for_tests(prompt: str, timeout: float = DEFAULT_LLM_TIMEOUT) -> str | None:
-    api_key = (os.getenv("GROQ_API_KEY") or "").strip()
-    if not api_key:
-        return None
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    models = []
-    for candidate in (GROQ_MODEL, "openai/gpt-oss-120b", "openai/gpt-oss-20b"):
-        if candidate not in models:
-            models.append(candidate)
-    last_err = ""
-    for model_id in models:
-        payload = {
-            "model": model_id,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.1,
-        }
-        resp = requests.post(GROQ_API_URL, headers=headers, json=payload, timeout=timeout)
-        if resp.status_code == 200:
-            data = resp.json()
-            return data["choices"][0]["message"]["content"]
-        last_err = f"Groq API returned HTTP {resp.status_code}: {resp.text[:200]}"
-        if resp.status_code not in (404, 429):
-            break
-    raise RuntimeError(last_err)
+    from src.agents.llm_client import call_groq_chat
+
+    res = call_groq_chat(
+        messages=[{"role": "user", "content": prompt}],
+        requested_max_tokens=1200,
+        temperature=0.1,
+        json_mode=False,
+        timeout=timeout,
+    )
+    if res is None:
+        raise RuntimeError("Groq API failed or rate-limited across all configured models")
+    return res
 
 
 def _invoke_test_llm(prompt: str, timeout: float = DEFAULT_LLM_TIMEOUT) -> str:
@@ -556,6 +542,7 @@ def execute_generated_suites_in_sandbox(
     repo_root: str | None = None,
     target_relpath: str | None = None,
     dependency_files: list[str] | None = None,
+    file_overrides: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """
     Executes valid generated test suites in Docker sandbox once per function and
@@ -617,6 +604,8 @@ def execute_generated_suites_in_sandbox(
                 sb_kwargs["target_relpath"] = target_relpath
             if dependency_files:
                 sb_kwargs["dependency_files"] = dependency_files
+            if file_overrides:
+                sb_kwargs["file_overrides"] = file_overrides
             sres = execute_tests_in_sandbox(
                 filepath,
                 test_code,

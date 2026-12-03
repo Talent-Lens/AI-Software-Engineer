@@ -346,19 +346,25 @@ class SecurityASTScanner(ast.NodeVisitor):
                 )
 
         # A03: SQL Injection in f-string query assignments
-        if isinstance(node.value, ast.JoinedStr):
-            line_str = self._get_line_snippet(node.lineno).upper()
+        self._check_sql_fstring(node.value, node.lineno)
+        self.generic_visit(node)
+
+    def _check_sql_fstring(self, value_node: ast.AST | None, lineno: int) -> None:
+        if isinstance(value_node, ast.JoinedStr):
+            line_str = self._get_line_snippet(lineno).upper()
             if any(kw in line_str for kw in ("SELECT ", "INSERT INTO ", "UPDATE ", "DELETE FROM ")):
                 self._add_vulnerability(
                     owasp_code="A03",
                     title="SQL Injection Risk via Formatted F-String Query",
                     severity="Critical",
-                    line_no=node.lineno,
-                    snippet=self._get_line_snippet(node.lineno),
+                    line_no=lineno,
+                    snippet=self._get_line_snippet(lineno),
                     description="Constructing raw SQL queries via f-string formatting invites SQL injection attacks.",
                     remediation="Use parameterized query placeholders e.g. cursor.execute('SELECT * FROM tbl WHERE id = %s', (val,))",
                 )
 
+    def visit_Return(self, node: ast.Return):
+        self._check_sql_fstring(node.value, node.lineno)
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call):
@@ -1262,27 +1268,19 @@ If no vulnerabilities are found, return {"vulnerabilities": []}."""
         return []
 
     def _call_groq_api(self, user_prompt: str) -> str | None:
-        headers = {
-            "Authorization": f"Bearer {self.groq_api_key}",
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "model": self.model,
-            "messages": [
+        from src.agents.llm_client import call_groq_chat
+
+        return call_groq_chat(
+            messages=[
                 {"role": "system", "content": self.SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
             ],
-            "response_format": {"type": "json_object"},
-            "temperature": 0.1,
-        }
-        try:
-            resp = requests.post(GROQ_API_URL, headers=headers, json=payload, timeout=20)
-            if resp.status_code == 200:
-                data = resp.json()
-                return data["choices"][0]["message"]["content"]
-        except Exception:
-            pass
-        return None
+            groq_api_key=self.groq_api_key,
+            requested_max_tokens=1200,
+            temperature=0.1,
+            json_mode=True,
+            timeout=20.0,
+        )
 
     def _call_ollama_api_sync(self, user_prompt: str) -> str | None:
         try:

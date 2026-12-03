@@ -71,6 +71,9 @@ def main() -> int:
     rec = mgr.ensure_indexed(tenant_id=tenant_id, repo_id=repo_id, local_path=str(fixture), background=False, force_full=True)
     print("Index status:", rec.get("index_status"))
 
+    from src.agents.llm_client import get_throttle_stats, reset_throttle_stats
+    reset_throttle_stats()
+
     col = get_collection(name=make_repo_collection_name(tenant_id, repo_id))
     orch = RepoAnalyzer()
     report = orch.analyze_directory(
@@ -79,31 +82,39 @@ def main() -> int:
         tenant_id=tenant_id,
         collection=col,
     )
+
+    files_by_name = {f["name"]: f for f in report["files"]}
+    assertions = {
+        "context_status_ok": any(f.get("context_status") == "ok" for f in report["files"]),
+        "sqli_detected_db_queries": bool(files_by_name.get("db_queries.py", {}).get("has_security_risk")),
+        "cross_file_bug_detected": bool(
+            files_by_name.get("pricing.py", {}).get("has_bug")
+            or files_by_name.get("checkout.py", {}).get("has_bug")
+        ),
+        "sandbox_verified_patch": (
+            any(f.get("sandbox_status") == "verified" for f in report["files"])
+            if not args.no_docker
+            else all(f.get("fix_status") != "verified" for f in report["files"] if f.get("patched_code"))
+        ),
+    }
+
     summary_payload = {
         "provider": args.provider,
         "max_wait": args.max_wait,
         "coverage": report["coverage"],
         "budget": report["budget"],
         "findings_count": len(report["findings"]),
+        "assertions": assertions,
+        "throttle_stats": get_throttle_stats(),
     }
     print(json.dumps(summary_payload, indent=2))
     if args.json_out:
         Path(args.json_out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.json_out).write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
 
-    # Assertions
-    files_by_name = {f["name"]: f for f in report["files"]}
-    assert any(f.get("context_status") == "ok" for f in report["files"]), "Expected at least one file with context_status=='ok'"
-    assert files_by_name["db_queries.py"]["has_security_risk"], "Expected SQLi detected in db_queries.py"
-
-    if args.no_docker:
-        for f in report["files"]:
-            if f.get("patched_code"):
-                assert f.get("fix_status") != "verified", "Patch cannot be verified when sandbox disabled"
-        print("E2E (--no-docker) PASSED: patches labeled unverified and run completed.")
-    else:
-        assert any(f.get("sandbox_status") == "verified" for f in report["files"]), "Expected at least one verified sandbox run"
-        print("E2E (live) PASSED.")
+    for k, passed in assertions.items():
+        assert passed, f"E2E assertion failed: {k}"
+    print("E2E (--no-docker) PASSED." if args.no_docker else "E2E (live) PASSED.")
     return 0
 
 

@@ -116,7 +116,8 @@ class TestBugDetection(unittest.TestCase):
 
 
 class TestReviewAgent(unittest.TestCase):
-    def test_review_approved(self):
+    @patch("src.agents.review_agent.LLMReviewVerifier.verify", return_value={"overall_verdict": "approve", "comments": "ok"})
+    def test_review_approved(self, _mock_verify):
         mock_response = {
             "summary": "Issue 1: foo[bare_except]\nWHY it matters: bad\nWHICH LINE(S): 4-5\nPOSSIBLE FIX: specify Exception",
             "details": {"raw_findings": "ISSUE 1:\n  type: bare_except\n  location: foo\n  lines: 4-5\n"},

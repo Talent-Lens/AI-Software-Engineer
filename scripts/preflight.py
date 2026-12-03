@@ -146,6 +146,18 @@ def main() -> int:
         for name, hint in hints:
             print(f"  - [{name}] {hint}")
         return 1
+
+    # Report active LLM provider chain & configured Groq tier limits
+    settings = get_settings()
+    chain = [settings.groq_model] + [
+        m.strip() for m in settings.groq_fallback_models.split(",") if m.strip() and m.strip() != settings.groq_model
+    ]
+    print("\nActive Groq Provider Chain & Limits:")
+    from src.agents.llm_client import get_model_limits
+    for m in chain:
+        lim = get_model_limits(m)
+        warn = " [WARN: low OTPM/TPM for multi-file context]" if lim["otpm"] < 2000 or lim["tpm"] < 10000 else ""
+        print(f"  - {m}: tpm={lim['tpm']}, otpm={lim['otpm']}, max_output={lim['max_output_tokens']}, ctx={lim['context_window']}{warn}")
     return 0
 
 

@@ -754,8 +754,17 @@ def validate_cross_file_citations(
             if ext_file:
                 ext_norm = _norm_path(str(ext_file))
                 is_target = ext_norm == target_norm or ext_norm == target_base
-                line_no = int(item_copy.get("line_number") or item_copy.get("start_line") or 1)
-                end_no = int(item_copy.get("end_line") or line_no)
+                line_no = int(
+                    item_copy.get("line_number")
+                    or item_copy.get("start_line")
+                    or item_copy.get("line_start")
+                    or 1
+                )
+                end_no = int(
+                    item_copy.get("end_line")
+                    or item_copy.get("line_end")
+                    or line_no
+                )
                 if not is_target:
                     if bundle is not None and bundle.validate_citation(ext_norm, line_no, end_no):
                         item_copy["citation_verified"] = True

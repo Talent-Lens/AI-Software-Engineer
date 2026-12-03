@@ -466,39 +466,20 @@ class LLMReviewVerifier:
         )
 
     def _call_groq_api(self, user_prompt: str) -> str | None:
-        """Invokes Groq Cloud chat completions API using raw HTTP requests."""
-        if not self.groq_api_key:
-            return None
-        headers = {
-            "Authorization": f"Bearer {self.groq_api_key}",
-            "Content-Type": "application/json",
-        }
-        models = []
-        for candidate in (self.DEFAULT_GROQ_MODEL, "openai/gpt-oss-120b", "openai/gpt-oss-20b"):
-            if candidate not in models:
-                models.append(candidate)
-        for model_id in models:
-            payload = {
-                "model": model_id,
-                "messages": [
-                    {"role": "system", "content": REVIEW_SYSTEM_PROMPT},
-                    {"role": "user", "content": user_prompt},
-                ],
-                "temperature": 0.1,
-                "response_format": {"type": "json_object"},
-            }
-            try:
-                resp = requests.post(self.GROQ_API_URL, headers=headers, json=payload, timeout=self.groq_timeout)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    return data["choices"][0]["message"]["content"]
-                logger.warning("Groq review API (%s) returned HTTP %s: %s", model_id, resp.status_code, resp.text)
-                if resp.status_code not in (404, 429):
-                    break
-            except Exception as err:
-                logger.warning("Groq review API request error: %s", err)
-                break
-        return None
+        """Invokes Groq Cloud chat completions API using unified rate-limit-aware client."""
+        from src.agents.llm_client import call_groq_chat
+
+        return call_groq_chat(
+            messages=[
+                {"role": "system", "content": REVIEW_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            groq_api_key=self.groq_api_key,
+            requested_max_tokens=1000,
+            temperature=0.1,
+            json_mode=True,
+            timeout=self.groq_timeout,
+        )
 
     def _call_ollama_api_sync(self, user_prompt: str) -> str | None:
         """Synchronously invokes Ollama local server."""
@@ -620,8 +601,9 @@ def review_bug_detection_output(
     eff_patch_status = patch_status or details.get("patch_status") or "no_fix_proposed"
     eff_patch_error = patch_error if patch_error is not None else details.get("patch_error")
 
-    # Resolve target filepath
+    # Resolve target filepath (or root_cause_abspath if cross-file fix)
     target_path = filepath or details.get("filepath")
+    patch_target_path = details.get("root_cause_abspath") or target_path
     if not target_path:
         path_match = re.search(r"in ([\w\-\\./:\\]+\.py)", raw_findings + "\n" + summary)
         if path_match:
@@ -666,9 +648,10 @@ def review_bug_detection_output(
 
     # Check 6: Materialized Patch Validation (syntax, applicability, public signatures)
     source_code = ""
-    if target_path and os.path.exists(target_path):
+    patch_source_path = patch_target_path or target_path
+    if patch_source_path and os.path.exists(patch_source_path):
         try:
-            with open(target_path, "r", encoding="utf-8", errors="ignore") as f:
+            with open(patch_source_path, "r", encoding="utf-8", errors="ignore") as f:
                 source_code = f.read()
         except Exception:
             source_code = ""
@@ -698,7 +681,7 @@ def review_bug_detection_output(
             bundle=bundle_obj,
             target_filepath=target_path or "",
             target_total_lines=total_lines,
-            structured_findings=details.get("proposed_fixes"),
+            structured_findings=details.get("applied_fixes") or details.get("proposed_fixes"),
         )
         if not cross_file_validation["valid"]:
             for uv in cross_file_validation["unverified_citations"]:
@@ -713,6 +696,7 @@ def review_bug_detection_output(
         return {
             "agent_name": "review_agent",
             "approved": False,
+            "review_status": "rejected",
             "issues": problems,
             "reviewed_summary": summary,
             "grounding": grounding_result,
@@ -738,11 +722,14 @@ def review_bug_detection_output(
     )
 
     if llm_critique is None:
-        # Graceful degradation: Deterministic pass passed, LLM unavailable -> approve
+        # Fail closed: never mark an unreviewed patch as approved.
+        unrev_issues = list(problems)
+        unrev_issues.append("Review LLM unavailable across all providers; patch returned unreviewed.")
         return {
             "agent_name": "review_agent",
-            "approved": True,
-            "issues": problems,
+            "approved": False,
+            "review_status": "unreviewed",
+            "issues": unrev_issues,
             "reviewed_summary": summary,
             "grounding": grounding_result,
             "syntax_validation": syntax_result,
@@ -751,7 +738,7 @@ def review_bug_detection_output(
             "deterministic_pass": True,
             "llm_review": None,
             "llm_available": False,
-            "review_mode": "deterministic",
+            "review_mode": "unreviewed",
         }
 
     # Process LLM Semantic Critique
@@ -787,6 +774,7 @@ def review_bug_detection_output(
     return {
         "agent_name": "review_agent",
         "approved": approved,
+        "review_status": "approved" if approved else "rejected",
         "issues": problems,
         "reviewed_summary": summary,
         "grounding": grounding_result,

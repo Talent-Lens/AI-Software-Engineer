@@ -210,6 +210,7 @@ def execute_tests_in_sandbox(
     target_relpath: str | None = None,
     dependency_files: list[str] | None = None,
     backend: Any | None = None,
+    file_overrides: dict[str, str] | None = None,
 ) -> dict:
     """
     Executes `test_code` against `source_filepath` (plus optional `dependency_files`
@@ -243,6 +244,7 @@ def execute_tests_in_sandbox(
         target_relpath=target_relpath,
         dependency_files=list(dependency_files or []),
         timeout_seconds=timeout_seconds,
+        file_overrides=dict(file_overrides or {}),
     )
 
     max_retries = max(0, int(settings.sandbox_infra_max_retries))

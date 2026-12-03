@@ -27,12 +27,16 @@ class Settings(BaseSettings):
         default="https://api.groq.com/openai/v1/chat/completions",
         alias="GROQ_API_URL",
     )
-    groq_model: str = Field(default="llama-3.3-70b-versatile", alias="GROQ_MODEL")
+    groq_model: str = Field(default="openai/gpt-oss-120b", alias="GROQ_MODEL")
     groq_fallback_models: str = Field(
-        default="llama-3.1-8b-instant,openai/gpt-oss-120b,openai/gpt-oss-20b,qwen/qwen3.8-27b",
+        default="openai/gpt-oss-20b,qwen/qwen3.8-27b",
         alias="GROQ_FALLBACK_MODELS",
     )
     groq_api_key: str = Field(default="", alias="GROQ_API_KEY")
+    groq_input_token_budget: int = Field(default=6000, alias="GROQ_INPUT_TOKEN_BUDGET")
+    groq_models_discovery_enabled: bool = Field(
+        default=True, alias="GROQ_MODELS_DISCOVERY_ENABLED"
+    )
     groq_max_retry_wait_seconds: float = Field(
         default=30.0, alias="GROQ_MAX_RETRY_WAIT_SECONDS"
     )

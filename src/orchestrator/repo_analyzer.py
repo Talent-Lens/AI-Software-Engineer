@@ -47,6 +47,38 @@ SECURITY_SENSITIVE_KEYWORDS = (
 SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
 
 
+def compute_effective_pipeline_version() -> str:
+    """
+    Compute a deterministic hash covering pipeline_version, graph/agent/context/sandbox
+    source files (including embedded prompts and limits), and output-affecting settings.
+    Any edit to code or prompts invalidates prior cached results automatically.
+    """
+    settings = get_settings()
+    root = Path(__file__).resolve().parents[2]
+    watched_files = (
+        "graph.py",
+        "src/agents/bug_detection.py",
+        "src/agents/review_agent.py",
+        "src/agents/security_auditor.py",
+        "src/agents/test_generation.py",
+        "src/agents/llm_client.py",
+        "src/context/repository_context.py",
+        "src/sandbox/runner.py",
+    )
+    h = hashlib.sha256()
+    h.update(f"base_version={settings.pipeline_version}|".encode("utf-8"))
+    h.update(
+        f"settings={settings.groq_model}|{settings.groq_fallback_models}|{settings.groq_model_limits_json}|"
+        f"{settings.context_token_budget}|{settings.embedding_model}|{settings.reranker_enabled}|".encode("utf-8")
+    )
+    for rel in watched_files:
+        p = root / rel
+        if p.is_file():
+            h.update(rel.encode("utf-8"))
+            h.update(p.read_bytes())
+    return h.hexdigest()[:16]
+
+
 def _is_binary_file(path: Path) -> bool:
     try:
         with open(path, "rb") as f:
@@ -410,6 +442,8 @@ class RepoAnalyzer:
         context_service: RepositoryContextService,
         budget: GlobalJobBudget,
         job_id: str,
+        pipeline_version: str,
+        use_cache: bool = True,
     ) -> Dict[str, Any]:
         abspath = entry["abspath"]
         relpath = entry["relpath"]
@@ -430,16 +464,17 @@ class RepoAnalyzer:
 
         file_hash = _compute_file_hash(Path(abspath))
         cache_key = hashlib.sha256(
-            f"{tenant_id}|{repo_id}|{file_hash}|{commit_sha or 'head'}|{self.settings.pipeline_version}".encode("utf-8")
+            f"{tenant_id}|{repo_id}|{file_hash}|{commit_sha or 'head'}|{pipeline_version}".encode("utf-8")
         ).hexdigest()
 
-        cached = self.job_store.get_cached_file_result(cache_key)
-        if cached is not None:
-            cached_copy = dict(cached)
-            cached_copy["cached"] = True
-            cached_copy["path"] = relpath
-            cached_copy["filepath"] = relpath
-            return cached_copy
+        if use_cache:
+            cached = self.job_store.get_cached_file_result(cache_key)
+            if cached is not None:
+                cached_copy = dict(cached)
+                cached_copy["cached"] = True
+                cached_copy["path"] = relpath
+                cached_copy["filepath"] = relpath
+                return cached_copy
 
         exhausted = budget.is_exhausted()
         if exhausted:
@@ -517,10 +552,13 @@ class RepoAnalyzer:
             "analysis_mode": "langgraph",
             "context_status": raw.get("context_status", "unavailable"),
             "context_reason": raw.get("context_reason", ""),
+            "review_status": raw.get("review_status") or (raw.get("review") or {}).get("review_status", "unreviewed"),
             "sandbox_status": raw.get("sandbox_status", "skipped"),
             "sandbox_reason": raw.get("sandbox_reason", ""),
+            "exit_reason": raw.get("exit_reason", ""),
             "fix_status": raw.get("fix_status", "no_fix_proposed"),
             "patch_status": raw.get("patch_status", "no_fix_proposed"),
+            "root_cause_file": (agent_resp.get("details") or {}).get("root_cause_file") or relpath,
             "proposed_fix": raw.get("patched_code") or content,
             "proposed_fixes": proposed_fixes,
             "patched_code": raw.get("patched_code"),
@@ -537,7 +575,8 @@ class RepoAnalyzer:
             "llm_calls_used": int(raw.get("llm_calls_used", 0) or 0),
             "cached": False,
         }
-        self.job_store.set_cached_file_result(cache_key, formatted)
+        if use_cache:
+            self.job_store.set_cached_file_result(cache_key, formatted)
         return formatted
 
     def analyze_directory(
@@ -551,6 +590,7 @@ class RepoAnalyzer:
         collection: Any | None = None,
         job_id: Optional[str] = None,
         run_integration: bool = False,
+        use_cache: bool = True,
     ) -> Dict[str, Any]:
         """Run full orchestrated analysis over `repo_root`."""
         jid = job_id or f"job_{uuid.uuid4().hex[:12]}"
@@ -579,6 +619,7 @@ class RepoAnalyzer:
 
         file_results: List[Dict[str, Any]] = []
         max_workers = max(1, min(self.settings.max_parallel_files, len(selected) or 1))
+        eff_version = compute_effective_pipeline_version()
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
             future_to_entry = {
@@ -591,6 +632,8 @@ class RepoAnalyzer:
                     ctx_svc,
                     budget,
                     jid,
+                    eff_version,
+                    use_cache,
                 ): entry
                 for entry in selected
             }

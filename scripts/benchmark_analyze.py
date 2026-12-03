@@ -74,6 +74,7 @@ def main() -> int:
     parser.add_argument("--offline", action="store_true", help="Stub LLM & Docker to measure pure pipeline/context/cache overhead")
     parser.add_argument("--provider", choices=["groq", "ollama"], default="groq")
     parser.add_argument("--max-wait", type=float, default=60.0)
+    parser.add_argument("--no-cache", action="store_true")
     parser.add_argument("--json-out", default="")
     args = parser.parse_args()
 
@@ -125,11 +126,11 @@ def main() -> int:
 
         orch = RepoAnalyzer(job_store=store, pipeline_runner=fast_runner)
         t_r1 = time.perf_counter()
-        r1 = orch.analyze_directory(fixture_dir, repo_id="bench", commit_sha="sha1")
+        r1 = orch.analyze_directory(fixture_dir, repo_id="bench", commit_sha="sha1", use_cache=not args.no_cache)
         repo_cold_ms = round((time.perf_counter() - t_r1) * 1000.0, 2)
 
         t_r2 = time.perf_counter()
-        r2 = orch.analyze_directory(fixture_dir, repo_id="bench", commit_sha="sha1")
+        r2 = orch.analyze_directory(fixture_dir, repo_id="bench", commit_sha="sha1", use_cache=not args.no_cache)
         repo_warm_ms = round((time.perf_counter() - t_r2) * 1000.0, 2)
         store.close()
 

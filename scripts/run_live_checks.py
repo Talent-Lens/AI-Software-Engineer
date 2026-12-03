@@ -95,6 +95,7 @@ def main() -> int:
                 args.provider,
                 "--max-wait",
                 str(args.max_wait),
+                "--no-cache",
                 "--json-out",
                 str(json_path),
             ],
@@ -204,6 +205,21 @@ def main() -> int:
         summary_md.extend(["## Per-Assertion Pass Rate", "| Assertion | Passed |", "|---|---|"])
         for k, cnt in assertion_counts.items():
             summary_md.append(f"| `{k}` | {cnt}/3 |")
+        last_outcomes = (e2e_runs[-1].get("payload") or {}).get("per_file_outcomes") or []
+        if last_outcomes:
+            summary_md.extend([
+                "",
+                "## Per-File Outcomes (Latest Trial)",
+                "| File | context | review | patch | fix | sandbox | orig_run | patch_run | exit_reason | sqli |",
+                "|---|---|---|---|---|---|---|---|---|---|",
+            ])
+            for o in last_outcomes:
+                sr = o.get("sandbox_runs") or {}
+                summary_md.append(
+                    f"| `{o.get('file')}` | {o.get('context_status')} | {o.get('review_status')} | {o.get('patch_status')} | "
+                    f"{o.get('fix_status')} | {o.get('sandbox_status')} | {sr.get('original')} | {sr.get('patched')} | "
+                    f"{o.get('exit_reason')} | {o.get('has_security_risk')} |"
+                )
     else:
         reason = "; ".join(e2e_failures) if e2e_failures else "No assertion data captured."
         summary_md.append(f"**E2E DID NOT PRODUCE RESULTS: {reason}**")

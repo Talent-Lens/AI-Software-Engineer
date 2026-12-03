@@ -148,16 +148,20 @@ def main() -> int:
         return 1
 
     # Report active LLM provider chain & configured Groq tier limits
-    settings = get_settings()
-    chain = [settings.groq_model] + [
-        m.strip() for m in settings.groq_fallback_models.split(",") if m.strip() and m.strip() != settings.groq_model
-    ]
+    from src.agents.llm_client import get_model_limits, resolve_groq_chain
+    chain, skipped, accessible = resolve_groq_chain()
     print("\nActive Groq Provider Chain & Limits:")
-    from src.agents.llm_client import get_model_limits
+    if not chain:
+        print(f"  [ERROR] No configured Groq models accessible! Accessible chat models: {accessible}")
+        return 1
     for m in chain:
         lim = get_model_limits(m)
         warn = " [WARN: low OTPM/TPM for multi-file context]" if lim["otpm"] < 2000 or lim["tpm"] < 10000 else ""
         print(f"  - {m}: tpm={lim['tpm']}, otpm={lim['otpm']}, max_output={lim['max_output_tokens']}, ctx={lim['context_window']}{warn}")
+    if skipped:
+        print("Skipped models:")
+        for s in skipped:
+            print(f"  - {s}")
     return 0
 
 

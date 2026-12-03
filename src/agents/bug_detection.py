@@ -549,7 +549,7 @@ If the tool reports no real issues, just say the file looks clean."""
 # ---------------------------------------------------------------------------
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 
 STRUCTURED_FIX_SYSTEM_PROMPT = """You are a Senior Python Bug Detection & Repair Engineer in CodeGuardian.
 Inspect the numbered source code lines, any static AST findings, and any feedback from prior review/test failures.

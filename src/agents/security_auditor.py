@@ -25,7 +25,7 @@ from src.schema import AgentResponse, Chunk, RetrievalResult
 # ---------------------------------------------------------------------------
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 DEFAULT_OLLAMA_MODEL = "qwen2.5:7b"
 DEFAULT_OLLAMA_TIMEOUT = 15.0
 
@@ -244,6 +244,7 @@ class SecurityASTScanner(ast.NodeVisitor):
         self._vuln_counter = 1
         self.symbol_table: SymbolTable = SymbolTable()
         self._summary_cache: dict[str, FunctionSummary] = {}
+        self._tainted_sql_vars: set[str] = set()
 
     def _add_vulnerability(
         self,
@@ -284,6 +285,7 @@ class SecurityASTScanner(ast.NodeVisitor):
     def scan(self) -> list[Vulnerability]:
         self.findings.clear()
         self._vuln_counter = 1
+        self._tainted_sql_vars.clear()
 
         # First: Regex-based scan for raw string secret patterns across the full file text
         for line_idx, line in enumerate(self.code_lines, start=1):
@@ -345,26 +347,76 @@ class SecurityASTScanner(ast.NodeVisitor):
                     remediation="DEBUG = os.getenv('DEBUG', 'False').lower() == 'true'",
                 )
 
-        # A03: SQL Injection in f-string query assignments
-        self._check_sql_fstring(node.value, node.lineno)
+        # A03: SQL Injection in formatted/concatenated query assignments
+        target_vars = [t.id for t in node.targets if isinstance(t, ast.Name)]
+        if self._check_sql_expr(node.value, node.lineno):
+            for tv in target_vars:
+                self._tainted_sql_vars.add(tv)
         self.generic_visit(node)
 
-    def _check_sql_fstring(self, value_node: ast.AST | None, lineno: int) -> None:
+    @staticmethod
+    def _contains_sql_keyword(node: ast.AST | None, line_str: str = "") -> bool:
+        sql_kws = ("SELECT ", "INSERT INTO ", "UPDATE ", "DELETE FROM ", "SELECT*", "DROP TABLE ")
+        if any(kw in line_str.upper() for kw in sql_kws):
+            return True
+        if node is not None:
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                    if any(kw in sub.value.upper() for kw in sql_kws):
+                        return True
+        return False
+
+    @staticmethod
+    def _is_unsafe_sql_construction(value_node: ast.AST | None, line_str: str = "") -> Optional[str]:
+        if value_node is None:
+            return None
+        if not SecurityASTScanner._contains_sql_keyword(value_node, line_str):
+            return None
         if isinstance(value_node, ast.JoinedStr):
-            line_str = self._get_line_snippet(lineno).upper()
-            if any(kw in line_str for kw in ("SELECT ", "INSERT INTO ", "UPDATE ", "DELETE FROM ")):
-                self._add_vulnerability(
-                    owasp_code="A03",
-                    title="SQL Injection Risk via Formatted F-String Query",
-                    severity="Critical",
-                    line_no=lineno,
-                    snippet=self._get_line_snippet(lineno),
-                    description="Constructing raw SQL queries via f-string formatting invites SQL injection attacks.",
-                    remediation="Use parameterized query placeholders e.g. cursor.execute('SELECT * FROM tbl WHERE id = %s', (val,))",
-                )
+            return "f-string"
+        if isinstance(value_node, ast.BinOp) and isinstance(value_node.op, ast.Mod):
+            return "% formatting"
+        if isinstance(value_node, ast.BinOp) and isinstance(value_node.op, ast.Add):
+            # Must combine non-constant expression with SQL string (avoid flagging pure literal concat)
+            has_dynamic = any(not isinstance(n, (ast.Constant, ast.BinOp)) for n in ast.walk(value_node))
+            if has_dynamic:
+                return "string concatenation"
+        if (
+            isinstance(value_node, ast.Call)
+            and isinstance(value_node.func, ast.Attribute)
+            and value_node.func.attr == "format"
+        ):
+            return ".format()"
+        return None
+
+    def _check_sql_expr(self, value_node: ast.AST | None, lineno: int) -> bool:
+        line_str = self._get_line_snippet(lineno)
+        kind = self._is_unsafe_sql_construction(value_node, line_str)
+        if kind:
+            self._add_vulnerability(
+                owasp_code="A03",
+                title=f"SQL Injection Risk via {kind} Query",
+                severity="Critical",
+                line_no=lineno,
+                snippet=line_str,
+                description=f"Constructing raw SQL queries via {kind} invites SQL injection attacks.",
+                remediation="Use parameterized query placeholders e.g. cursor.execute('SELECT * FROM tbl WHERE id = %s', (val,))",
+            )
+            return True
+        return False
 
     def visit_Return(self, node: ast.Return):
-        self._check_sql_fstring(node.value, node.lineno)
+        if not self._check_sql_expr(node.value, node.lineno):
+            if isinstance(node.value, ast.Name) and node.value.id in self._tainted_sql_vars:
+                self._add_vulnerability(
+                    owasp_code="A03",
+                    title="SQL Injection Risk via Returned Unsafe Query Variable",
+                    severity="Critical",
+                    line_no=node.lineno,
+                    snippet=self._get_line_snippet(node.lineno),
+                    description=f"Returning dynamically constructed SQL query variable '{node.value.id}'.",
+                    remediation="Return parameterized query templates and bound parameter tuples instead.",
+                )
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call):
@@ -430,11 +482,21 @@ class SecurityASTScanner(ast.NodeVisitor):
                     remediation="Ensure command arguments are sanitized and avoid executing untrusted input.",
                 )
 
-        # A03: SQL Injection detection (cursor.execute with f-string or % formatting)
-        if func_name in ("execute", "executemany", "read_sql"):
+        # A03: SQL Injection detection (direct or via previously assigned tainted SQL variable)
+        if func_name in ("execute", "executemany", "read_sql", "raw"):
             if node.args:
                 first_arg = node.args[0]
-                if isinstance(first_arg, ast.JoinedStr):
+                if isinstance(first_arg, ast.Name) and first_arg.id in self._tainted_sql_vars:
+                    self._add_vulnerability(
+                        owasp_code="A03",
+                        title="SQL Injection Risk via Dynamically Constructed Query Variable",
+                        severity="Critical",
+                        line_no=node.lineno,
+                        snippet=self._get_line_snippet(node.lineno),
+                        description=f"Database execution uses dynamically formatted SQL variable '{first_arg.id}'.",
+                        remediation="Use parameterized queries e.g. cursor.execute('SELECT * FROM users WHERE id = %s', (user_id,))",
+                    )
+                elif isinstance(first_arg, ast.JoinedStr):
                     self._add_vulnerability(
                         owasp_code="A03",
                         title="SQL Injection Risk via Formatted F-String",
@@ -1179,7 +1241,7 @@ class IntraFunctionTaintScanner:
 
 class GroqSecurityAuditor:
     """
-    Integrates with Groq Cloud API (qwen-2.5-coder-32b / llama-3.3-70b-versatile)
+    Integrates with Groq Cloud API (openai/gpt-oss-120b / openai/gpt-oss-20b / qwen/qwen3.8-27b)
     or Ollama fallback to perform deep semantic OWASP Top 10 security audits on code.
     """
 

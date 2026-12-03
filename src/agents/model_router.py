@@ -191,17 +191,17 @@ class ModelProviderChain:
                 chain.append(("ollama", "llama3.1:8b"))
             elif "qwen" in pref or "coder" in pref:
                 if groq_key:
-                    chain.append(("groq", "qwen/qwen3.6-27b"))
+                    chain.append(("groq", "qwen/qwen3.8-27b"))
                 chain.append(("ollama", "qwen2.5:3b"))
 
         # 2. Add available cloud providers
         if groq_key:
             if complexity.tier == ComplexityTier.DEEP_REASONING:
                 chain.append(("groq", "openai/gpt-oss-120b"))
-                chain.append(("groq", "qwen/qwen3.6-27b"))
+                chain.append(("groq", "openai/gpt-oss-20b"))
             else:
-                chain.append(("groq", "qwen/qwen3.6-27b"))
                 chain.append(("groq", "openai/gpt-oss-120b"))
+                chain.append(("groq", "qwen/qwen3.8-27b"))
 
         if gemini_key:
             chain.append(("gemini", "gemini-3.7-flash"))
@@ -293,7 +293,7 @@ class ModelProviderChain:
         messages.append({"role": "user", "content": prompt})
 
         candidate_models = [model]
-        for fallback_m in ["qwen/qwen3.6-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]:
+        for fallback_m in ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]:
             if fallback_m not in candidate_models:
                 candidate_models.append(fallback_m)
 

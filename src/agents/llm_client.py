@@ -1,10 +1,13 @@
 """
-Unified Rate-Limit- & Token-Budget-Aware LLM Client (Task 3).
-Handles per-model TPM/OTPM/max_output_tokens limits, Retry-After / 'try again in Ns'
-waiting with jitter, HTTP 400 json_validate_failed fallback, and throttle accounting.
+Unified Rate-Limit- & Token-Budget-Aware LLM Client (Tasks 3 & 4).
+Handles Groq /models discovery (filtering non-chat & inaccessible models),
+per-model TPM/OTPM/max_output_tokens limits, Retry-After / 'try again in Ns'
+waiting with jitter, HTTP 404 skip-to-next, HTTP 400 json_validate_failed fallback,
+and throttle accounting.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -12,7 +15,7 @@ import random
 import re
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
@@ -20,15 +23,14 @@ from src.config.settings import get_settings
 
 logger = logging.getLogger("ai_engineer.agents.llm_client")
 
+NON_CHAT_MODEL_PATTERNS = ("whisper", "orpheus", "prompt-guard", "safeguard")
+
 DEFAULT_GROQ_MODEL_LIMITS: Dict[str, Dict[str, int]] = {
-    "llama-3.3-70b-versatile": {"tpm": 12000, "otpm": 12000, "max_output_tokens": 2048, "context_window": 32768},
-    "llama-3.1-8b-instant": {"tpm": 20000, "otpm": 20000, "max_output_tokens": 2048, "context_window": 32768},
-    "openai/gpt-oss-120b": {"tpm": 8000, "otpm": 8000, "max_output_tokens": 1500, "context_window": 32768},
-    "openai/gpt-oss-20b": {"tpm": 8000, "otpm": 8000, "max_output_tokens": 1500, "context_window": 32768},
+    "openai/gpt-oss-120b": {"tpm": 8000, "otpm": 8000, "max_output_tokens": 1500, "context_window": 131072},
+    "openai/gpt-oss-20b": {"tpm": 8000, "otpm": 8000, "max_output_tokens": 1500, "context_window": 131072},
     "qwen/qwen3.8-27b": {"tpm": 6000, "otpm": 1000, "max_output_tokens": 900, "context_window": 32768},
-    "qwen/qwen3.6-27b": {"tpm": 6000, "otpm": 1000, "max_output_tokens": 900, "context_window": 32768},
 }
-_FALLBACK_LIMIT = {"tpm": 8000, "otpm": 2000, "max_output_tokens": 1024, "context_window": 16384}
+_FALLBACK_LIMIT = {"tpm": 8000, "otpm": 2000, "max_output_tokens": 1024, "context_window": 32768}
 
 _STATS_LOCK = threading.Lock()
 _THROTTLE_STATS: Dict[str, Any] = {
@@ -38,6 +40,14 @@ _THROTTLE_STATS: Dict[str, Any] = {
     "skipped_models": [],
     "json_400_retries": 0,
 }
+
+_MODELS_CACHE_LOCK = threading.Lock()
+_MODELS_CACHE: Dict[str, List[str]] = {}
+
+
+def reset_models_cache() -> None:
+    with _MODELS_CACHE_LOCK:
+        _MODELS_CACHE.clear()
 
 
 def reset_throttle_stats() -> None:
@@ -83,6 +93,95 @@ def estimate_tokens(text: str) -> int:
     return max(1, len(text) // 4)
 
 
+def _is_chat_model(model_id: str) -> bool:
+    low = model_id.lower()
+    return not any(pat in low for pat in NON_CHAT_MODEL_PATTERNS)
+
+
+def discover_accessible_groq_models(
+    api_key: str,
+    timeout: float = 5.0,
+) -> Optional[List[str]]:
+    """
+    Query GET https://api.groq.com/openai/v1/models and return accessible chat model IDs,
+    excluding non-chat models (whisper, orpheus, prompt-guard, safeguard).
+    Cached per API key hash; returns None if discovery fails/is disabled.
+    """
+    settings = get_settings()
+    if not settings.groq_models_discovery_enabled or not api_key:
+        return None
+
+    key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+    with _MODELS_CACHE_LOCK:
+        if key_hash in _MODELS_CACHE:
+            return list(_MODELS_CACHE[key_hash])
+
+    base = settings.groq_api_url.split("/chat/completions")[0].rstrip("/")
+    models_url = f"{base}/models"
+    try:
+        resp = requests.get(
+            models_url,
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            logger.warning("Groq /models returned HTTP %d; using configured chain without filtering", resp.status_code)
+            return None
+        data = resp.json().get("data") or []
+        accessible: List[str] = []
+        for item in data:
+            mid = str(item.get("id") or "").strip()
+            if not mid:
+                continue
+            if not _is_chat_model(mid):
+                logger.info("Skipping non-chat Groq model from /models: %s", mid)
+                continue
+            accessible.append(mid)
+        with _MODELS_CACHE_LOCK:
+            _MODELS_CACHE[key_hash] = accessible
+        return list(accessible)
+    except Exception as err:
+        logger.warning("Groq /models discovery error (%s); using configured chain", err)
+        return None
+
+
+def resolve_groq_chain(
+    api_key: Optional[str] = None,
+) -> Tuple[List[str], List[str], Optional[List[str]]]:
+    """
+    Build the active Groq model chain filtered against accessible chat models.
+    Returns `(active_chain, skipped_reasons, accessible_chat_models)`.
+    """
+    settings = get_settings()
+    primary = (os.getenv("GROQ_MODEL") or settings.groq_model).strip() or settings.groq_model
+    raw_chain = [primary] + [
+        m.strip() for m in settings.groq_fallback_models.split(",") if m.strip() and m.strip() != primary
+    ]
+
+    key = (api_key or os.getenv("GROQ_API_KEY") or settings.groq_api_key or "").strip().strip("'\"")
+    accessible = discover_accessible_groq_models(key) if key else None
+    if accessible is None:
+        filtered = [m for m in raw_chain if _is_chat_model(m)]
+        skipped = [f"{m} (non-chat model)" for m in raw_chain if not _is_chat_model(m)]
+        return filtered, skipped, None
+
+    accessible_set = set(accessible)
+    active: List[str] = []
+    skipped_reasons: List[str] = []
+    for m in raw_chain:
+        if not _is_chat_model(m):
+            skipped_reasons.append(f"{m} (non-chat model)")
+        elif m not in accessible_set:
+            skipped_reasons.append(f"{m} (not in accessible Groq /models)")
+        else:
+            active.append(m)
+
+    for reason in skipped_reasons:
+        logger.info("Groq chain skipped %s", reason)
+
+    return active, skipped_reasons, accessible
+
+
 def parse_retry_after_seconds(resp: requests.Response) -> Optional[float]:
     ra = resp.headers.get("Retry-After") or resp.headers.get("retry-after")
     if ra:
@@ -113,9 +212,9 @@ def call_groq_chat(
     max_wait_seconds: Optional[float] = None,
 ) -> Optional[str]:
     """
-    Execute a Groq chat completion across the configured model chain, respecting
-    per-model TPM/OTPM/max_output_tokens limits, Retry-After backoff, and
-    HTTP 400 json_validate_failed fallback. Returns response text or None.
+    Execute a Groq chat completion across the resolved model chain, respecting
+    /models accessibility, per-model TPM/OTPM/max_output_tokens limits,
+    Retry-After backoff, HTTP 404 skip-to-next, and HTTP 400 json_validate_failed.
     """
     settings = get_settings()
     key = (groq_api_key or os.getenv("GROQ_API_KEY") or settings.groq_api_key or "").strip().strip("'\"")
@@ -125,10 +224,13 @@ def call_groq_chat(
     eff_timeout = timeout if timeout is not None else settings.llm_timeout_seconds
     wait_budget = max_wait_seconds if max_wait_seconds is not None else settings.groq_max_retry_wait_seconds
 
-    primary = os.getenv("GROQ_MODEL", settings.groq_model).strip() or settings.groq_model
-    chain = [primary] + [
-        m.strip() for m in settings.groq_fallback_models.split(",") if m.strip() and m.strip() != primary
-    ]
+    chain, _skipped, accessible = resolve_groq_chain(key)
+    if not chain:
+        logger.error(
+            "No configured Groq models are accessible for this key. Accessible chat models: %s",
+            accessible if accessible is not None else "unknown",
+        )
+        return None
 
     full_input_text = "\n".join(m.get("content", "") for m in messages)
     est_in = estimate_tokens(full_input_text)
@@ -169,6 +271,12 @@ def call_groq_chat(
                 content = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
                 if content and content.strip():
                     return content
+                break
+
+            if resp.status_code == 404:
+                logger.warning("Groq 404 model not found for %s; skipping to next model", model)
+                with _STATS_LOCK:
+                    _THROTTLE_STATS["skipped_models"].append(f"{model}:404")
                 break
 
             if resp.status_code == 429:

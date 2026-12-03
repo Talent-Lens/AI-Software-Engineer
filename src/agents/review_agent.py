@@ -440,7 +440,7 @@ class LLMReviewVerifier:
     """
 
     GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-    DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+    DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
     DEFAULT_OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
     DEFAULT_OLLAMA_TIMEOUT = 10.0
     DEFAULT_GROQ_TIMEOUT = 5.0

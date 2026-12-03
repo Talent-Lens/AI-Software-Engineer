@@ -94,8 +94,11 @@ def test_budget_exhaustion_falls_back_to_static_only(tmp_path: Path, monkeypatch
         (repo / f"f{i}.py").write_text(f"try:\n    x = {i}\nexcept:\n    pass\n", encoding="utf-8")
 
     store = JobStore(db_path=str(tmp_path / "jobs.db"))
+    llm_runner_calls = 0
 
     def fake_runner(filepath, *args, **kwargs):
+        nonlocal llm_runner_calls
+        llm_runner_calls += 1
         return {
             "context_status": "unavailable",
             "sandbox_status": "skipped",
@@ -108,6 +111,7 @@ def test_budget_exhaustion_falls_back_to_static_only(tmp_path: Path, monkeypatch
 
     orch = RepoAnalyzer(job_store=store, pipeline_runner=fake_runner)
     report = orch.analyze_directory(repo, repo_id="r_budget", max_files=5)
+    assert llm_runner_calls == 1  # Remaining 4 files never invoked the LLM pipeline
     assert report["coverage"]["analyzed_langgraph"] == 1
     assert report["coverage"]["static_only"] == 4
     static_files = [f for f in report["files"] if f["analysis_mode"] == "static-only"]

@@ -200,12 +200,23 @@ class HybridRetriever:
 
         if should_rerank:
             if active_reranker is None:
-                active_reranker = CrossEncoderReRanker()
+                from src.config.settings import get_settings
+                from src.retrieval.reranker import is_reranker_ready
 
-            candidate_chunks = [chunk for chunk, _score in fused[:candidate_k]]
-            return active_reranker.rerank(
-                query, candidate_chunks, top_k=top_k, min_score=min_score
-            )
+                settings = get_settings()
+                if settings.reranker_enabled and is_reranker_ready(timeout=settings.reranker_load_timeout_seconds):
+                    active_reranker = CrossEncoderReRanker(model_name=settings.reranker_model)
+                else:
+                    logger.info("CrossEncoder not ready or disabled; falling back to RRF ranking.")
+
+            if active_reranker is not None:
+                try:
+                    candidate_chunks = [chunk for chunk, _score in fused[:candidate_k]]
+                    return active_reranker.rerank(
+                        query, candidate_chunks, top_k=top_k, min_score=min_score
+                    )
+                except Exception as err:
+                    logger.warning("CrossEncoder rerank failed, falling back to RRF: %s", err)
 
         retrieval_results = [
             RetrievalResult(chunk=chunk, score=score, query=query)

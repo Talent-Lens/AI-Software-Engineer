@@ -5,7 +5,9 @@ configured via pydantic-settings (PersistentClient or HttpClient).
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import threading
 from typing import Any, cast
 
 import chromadb
@@ -14,6 +16,8 @@ from chromadb.utils import embedding_functions
 from src.config.settings import get_settings
 
 DEFAULT_PERSIST_PATH = get_settings().chroma_persist_path
+_EF_LOCK = threading.Lock()
+_EF_CACHE: dict[str, Any] = {}
 
 
 def make_repo_collection_name(tenant_id: str, repo_id: str) -> str:
@@ -42,13 +46,29 @@ def get_chroma_client(persist_path: str | None = None) -> Any:
 def _build_embedding_function(model_name: str | None = None) -> Any:
     settings = get_settings()
     chosen_model = model_name or settings.embedding_model
+    with _EF_LOCK:
+        if chosen_model in _EF_CACHE:
+            return _EF_CACHE[chosen_model]
+
+    ef = None
+    # Prefer local cache without blocking 50s on huggingface.co network retries
     try:
-        return embedding_functions.SentenceTransformerEmbeddingFunction(model_name=chosen_model)
+        ef = embedding_functions.SentenceTransformerEmbeddingFunction(
+            model_name=chosen_model,
+            local_files_only=True,
+        )
     except Exception:
-        try:
-            return embedding_functions.SentenceTransformerEmbeddingFunction(model_name="all-MiniLM-L6-v2")
-        except Exception:
-            return embedding_functions.DefaultEmbeddingFunction()
+        if os.getenv("HF_HUB_OFFLINE", "").strip() != "1":
+            try:
+                ef = embedding_functions.DefaultEmbeddingFunction()
+            except Exception:
+                ef = None
+    if ef is None:
+        ef = embedding_functions.DefaultEmbeddingFunction()
+
+    with _EF_LOCK:
+        _EF_CACHE[chosen_model] = ef
+    return ef
 
 
 def get_collection(

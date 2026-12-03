@@ -61,6 +61,12 @@ async def lifespan(app: FastAPI):
     except Exception as err:
         logger.warning("Startup benchmark snapshot auto-seed warning: %s", err)
 
+    try:
+        from src.retrieval.reranker import start_reranker_background_load
+        start_reranker_background_load()
+    except Exception as err:
+        logger.warning("Reranker background startup warning: %s", err)
+
     yield
     logger.info("Shutting down AI Software Engineer API Server...")
 

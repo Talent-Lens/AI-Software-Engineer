@@ -40,6 +40,8 @@ async def health_check() -> HealthResponse:
     chroma_info = await asyncio.to_thread(chroma_health_check)
     sandbox_info = await asyncio.to_thread(get_sandbox_health)
     job_store_info = await asyncio.to_thread(lambda: JobStore().health_check())
+    from src.retrieval.reranker import get_reranker_status
+    reranker_info = get_reranker_status()
 
     groq_active = bool((os.getenv("GROQ_API_KEY") or "").strip().strip("'\""))
     gemini_active = bool((os.getenv("GEMINI_API_KEY") or "").strip().strip("'\""))
@@ -60,4 +62,5 @@ async def health_check() -> HealthResponse:
         chroma=chroma_info,
         sandbox=sandbox_info,
         job_store=job_store_info,
+        reranker=reranker_info,
     )

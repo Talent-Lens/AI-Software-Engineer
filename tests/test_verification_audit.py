@@ -222,3 +222,51 @@ def test_2h_cache_key_isolated_across_tenants(tmp_path: Path):
     assert r_a["files"][0]["agent_response"]["summary"] == "for_tenant_A"
     assert r_b["files"][0]["agent_response"]["summary"] == "for_tenant_B"
     assert r_b["coverage"]["cached"] == 0
+
+
+def test_2e_sandbox_unavailable_returns_unverified_and_completes(tmp_path: Path, monkeypatch):
+    get_settings.cache_clear()
+    monkeypatch.setenv("SANDBOX_BACKEND", "auto")
+    monkeypatch.setenv("SANDBOX_REMOTE_URL", "")
+    src = tmp_path / "mod.py"
+    src.write_text("def f(x):\n    return x + 1\n", encoding="utf-8")
+
+    from graph import run_pipeline
+
+    fake_detect = {
+        "agent_name": "bug_detection",
+        "summary": "Issue 1: bug.\nWHY: bug.\nFIX: fix.",
+        "details": {
+            "raw_findings": "",
+            "filepath": str(src),
+            "proposed_fixes": [{"line_start": 2, "line_end": 2, "replacement": "    return x + 2"}],
+            "patched_code": "def f(x):\n    return x + 2\n",
+            "patch_status": "applied",
+            "patch_error": None,
+            "bug_detected": True,
+        },
+        "confidence": 0.9,
+    }
+    fake_review = {"agent_name": "review_agent", "approved": True, "issues": [], "llm_available": False}
+
+    with (
+        patch("graph.analyze_and_explain", return_value=fake_detect),
+        patch("graph.review_bug_detection_output", return_value=fake_review),
+        patch("graph.audit_file", return_value={"agent_name": "security_auditor", "summary": "ok", "details": {"scorecard": {"status": "PASS", "score": 100}}}),
+        patch("src.agents.test_generation.generate_test_suite_for_file", return_value={
+            "status": "GENERATED",
+            "per_function": {"f": "def test_f(): assert f(1) == 2"},
+            "function_code": {"f": "def f(x): return x + 1"},
+            "generation_errors": {},
+            "summary": "1 test",
+        }),
+        patch("src.sandbox.runner._resolve_docker_binary", side_effect=RuntimeError("Docker CLI not found")),
+        patch("time.sleep", return_value=None),
+    ):
+        final = run_pipeline(str(src))
+
+    assert final["pipeline_status"] in ("completed", "completed_with_warnings")
+    assert final["sandbox_status"] == "unavailable"
+    assert final["fix_status"] == "unverified"
+    assert final["patched_code"] is not None
+    get_settings.cache_clear()

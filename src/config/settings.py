@@ -36,7 +36,13 @@ class Settings(BaseSettings):
     chroma_host: str = Field(default="", alias="CHROMA_HOST")
     chroma_port: int = Field(default=8000, alias="CHROMA_PORT")
     embedding_model: str = Field(default="all-MiniLM-L6-v2", alias="EMBEDDING_MODEL")
-    reranker_model: str = Field(default="BAAI/bge-reranker-base", alias="RERANKER_MODEL")
+    reranker_model: str = Field(
+        default="cross-encoder/ms-marco-MiniLM-L-6-v2", alias="RERANKER_MODEL"
+    )
+    reranker_enabled: bool = Field(default=True, alias="RERANKER_ENABLED")
+    reranker_load_timeout_seconds: float = Field(
+        default=2.0, alias="RERANKER_LOAD_TIMEOUT_SECONDS"
+    )
 
     # --- Context Service ---
     context_token_budget: int = Field(default=4000, alias="CONTEXT_TOKEN_BUDGET")

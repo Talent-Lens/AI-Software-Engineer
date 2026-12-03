@@ -17,6 +17,7 @@ class HealthResponse(BaseModel):
     chroma: Optional[dict[str, Any]] = None
     sandbox: Optional[dict[str, Any]] = None
     job_store: Optional[dict[str, Any]] = None
+    reranker: Optional[dict[str, Any]] = None
 
 
 class AnalyzeRequest(BaseModel):

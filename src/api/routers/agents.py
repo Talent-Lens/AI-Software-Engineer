@@ -3,7 +3,9 @@ Agents Router — SAST Security, Test Generation, & Docstring Generation (TASK-F
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 from fastapi import APIRouter, HTTPException
 from src.api.schemas import (
     SecurityAuditRequest,
@@ -76,10 +78,14 @@ async def audit_security(request: SecurityAuditRequest) -> SecurityAuditResponse
 @router.post("/tests/generate", response_model=TestGenResponse)
 async def generate_tests(request: TestGenRequest) -> TestGenResponse:
     """
-    Generate pytest test cases for functions and run them in isolated subprocess sandbox.
+    Generate pytest test cases for functions and run them in isolated Docker sandbox.
     """
     try:
-        res = analyze_and_generate(request.filepath)
+        timeout_s = float(os.getenv("ANALYZE_TIMEOUT_SECONDS", "120"))
+        res = await asyncio.wait_for(
+            asyncio.to_thread(analyze_and_generate, request.filepath),
+            timeout=timeout_s,
+        )
         summary = res.get("summary", "")
         details = res.get("details", {})
         return TestGenResponse(
@@ -88,6 +94,8 @@ async def generate_tests(request: TestGenRequest) -> TestGenResponse:
             generated_test_code=summary,
             execution_result=details,
         )
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=504, detail="Test generation timed out")
     except Exception as err:
         logger.error("Test generation failed: %s", err, exc_info=True)
         raise HTTPException(status_code=500, detail=f"Test generation failed: {err}")

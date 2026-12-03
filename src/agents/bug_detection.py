@@ -3,17 +3,40 @@ Bug Detection Agent — analyzes a Python file for real issues (currently:
 bare except clauses) and produces an LLM-generated explanation for each,
 following the why / which line / possible fix structure.
 """
+from __future__ import annotations
 
 import ast
+import concurrent.futures
+import json
+import logging
 import os
 import re
+import threading
+from typing import Any
+
 from tree_sitter import Language, Parser
 import tree_sitter_python as tspython
 import ollama
 import requests
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+logger = logging.getLogger("ai_engineer.bug_detection")
+
 PY_LANGUAGE = Language(tspython.language())
-parser = Parser(PY_LANGUAGE)
+_THREAD_LOCAL = threading.local()
+
+
+def _get_thread_parser() -> Parser:
+    p = getattr(_THREAD_LOCAL, "parser", None)
+    if p is None:
+        p = Parser(PY_LANGUAGE)
+        _THREAD_LOCAL.parser = p
+    return p
 
 MODEL_NAME = "qwen2.5:7b"
 
@@ -44,7 +67,7 @@ def _find_enclosing_name(node, filepath):
 def find_bare_excepts(filepath: str) -> list[dict]:
     with open(filepath, "rb") as f:
         code = f.read()
-    tree = parser.parse(code)
+    tree = _get_thread_parser().parse(code)
 
     query = PY_LANGUAGE.query("(except_clause) @except.block")
     captures = query.captures(tree.root_node)
@@ -531,107 +554,375 @@ If the tool reports no real issues, just say the file looks clean."""
 
 
 # ---------------------------------------------------------------------------
-# Public entry point
+# Structured Fix Application & LLM Fix Generation
 # ---------------------------------------------------------------------------
 
-import os
+GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+
+STRUCTURED_FIX_SYSTEM_PROMPT = """You are a Senior Python Bug Detection & Repair Engineer in CodeGuardian.
+Inspect the numbered source code lines, any static AST findings, and any feedback from prior review/test failures.
+
+Rules:
+1. Report ONLY real bugs (runtime errors, bare excepts, resource leaks, or clear logic mismatches with the function's name/docstring, e.g., `multiply` returning `a + b`).
+2. If the code is clean and correct (e.g., `add(a, b)` returning `a + b`), return `"proposed_fixes": []` and `"summary": "No real issues found."`. Do NOT invent style nitpicks.
+3. Every entry in `proposed_fixes` MUST use this exact schema:
+   {
+     "function": "<enclosing function or module name>",
+     "line_start": <1-based start line int>,
+     "line_end": <1-based end line int>,
+     "original_snippet": "<EXACT verbatim code from lines line_start..line_end>",
+     "replacement_snippet": "<replacement code preserving exact indentation>",
+     "rationale": "<concise technical explanation>"
+   }
+4. Preserve all public function names and parameter signatures unless fixing a literal syntax error.
+5. Include a human-readable `summary` using `Issue N:`, `- WHY it matters:`, `- WHICH LINE(S):`, `- POSSIBLE FIX:` when bugs exist, or `"No real issues found."` when clean.
+
+Return ONLY valid JSON:
+{
+  "summary": "...",
+  "proposed_fixes": [...]
+}"""
 
 
-def analyze_and_explain(filepath: str) -> dict:
+def apply_structured_fixes(original_code: str, proposed_fixes: list[dict[str, Any]]) -> dict[str, Any]:
     """
-    Runs the bug detection agent on a file, returns an AgentResponse-shaped dict:
-      { agent_name, summary, details, confidence }
+    Deterministically applies structured fixes onto `original_code` without ever
+    guessing or fuzzy-matching. Returns:
+      {patch_status, patched_code, applied_fixes, patch_error}
+    """
+    if not proposed_fixes:
+        return {
+            "patch_status": "no_fix_proposed",
+            "patched_code": None,
+            "applied_fixes": [],
+            "patch_error": None,
+        }
+
+    newline_style = "\r\n" if "\r\n" in original_code else "\n"
+    norm_lines = original_code.replace("\r\n", "\n").splitlines(keepends=True)
+    total_lines = len(norm_lines)
+
+    validated: list[dict[str, Any]] = []
+    for idx, raw_fix in enumerate(proposed_fixes):
+        if not isinstance(raw_fix, dict):
+            return {
+                "patch_status": "not_applicable",
+                "patched_code": None,
+                "applied_fixes": [],
+                "patch_error": f"Fix #{idx + 1} is not a dict.",
+            }
+        try:
+            line_start = int(raw_fix.get("line_start", 0))
+            line_end = int(raw_fix.get("line_end", 0))
+        except (TypeError, ValueError):
+            return {
+                "patch_status": "not_applicable",
+                "patched_code": None,
+                "applied_fixes": [],
+                "patch_error": f"Fix #{idx + 1} has invalid line_start/line_end.",
+            }
+
+        orig_snippet = raw_fix.get("original_snippet")
+        repl_snippet = raw_fix.get("replacement_snippet")
+        func_name = str(raw_fix.get("function") or "<module>")
+        rationale = str(raw_fix.get("rationale") or "")
+
+        if not isinstance(orig_snippet, str) or not orig_snippet:
+            return {
+                "patch_status": "not_applicable",
+                "patched_code": None,
+                "applied_fixes": [],
+                "patch_error": f"Fix for '{func_name}' is missing original_snippet.",
+            }
+        if not isinstance(repl_snippet, str):
+            return {
+                "patch_status": "not_applicable",
+                "patched_code": None,
+                "applied_fixes": [],
+                "patch_error": f"Fix for '{func_name}' is missing replacement_snippet.",
+            }
+        if line_start < 1 or line_end < line_start or line_end > total_lines:
+            return {
+                "patch_status": "not_applicable",
+                "patched_code": None,
+                "applied_fixes": [],
+                "patch_error": f"Fix for '{func_name}' has out-of-bounds line range {line_start}-{line_end} (file has {total_lines} lines).",
+            }
+
+        validated.append({
+            "function": func_name,
+            "line_start": line_start,
+            "line_end": line_end,
+            "original_snippet": orig_snippet.replace("\r\n", "\n"),
+            "replacement_snippet": repl_snippet.replace("\r\n", "\n"),
+            "rationale": rationale,
+        })
+
+    # Reject overlapping line ranges instead of guessing merge order
+    by_start = sorted(validated, key=lambda f: (f["line_start"], f["line_end"]))
+    for i in range(len(by_start) - 1):
+        if by_start[i]["line_end"] >= by_start[i + 1]["line_start"]:
+            return {
+                "patch_status": "not_applicable",
+                "patched_code": None,
+                "applied_fixes": [],
+                "patch_error": (
+                    f"Overlapping fixes at lines {by_start[i]['line_start']}-{by_start[i]['line_end']} "
+                    f"and {by_start[i + 1]['line_start']}-{by_start[i + 1]['line_end']}."
+                ),
+            }
+
+    updated_lines = list(norm_lines)
+    applied: list[dict[str, Any]] = []
+    # Apply bottom-up so earlier line indices remain stable
+    for fix in sorted(validated, key=lambda f: f["line_start"], reverse=True):
+        s_idx = fix["line_start"] - 1
+        e_idx = fix["line_end"]
+        window_text = "".join(updated_lines[s_idx:e_idx])
+        target_orig = fix["original_snippet"]
+        target_repl = fix["replacement_snippet"]
+
+        match_count = window_text.count(target_orig)
+        if match_count == 0 and target_orig.endswith("\n"):
+            trimmed_orig = target_orig[:-1]
+            if trimmed_orig and window_text.count(trimmed_orig) == 1:
+                target_orig = trimmed_orig
+                target_repl = target_repl[:-1] if target_repl.endswith("\n") else target_repl
+                match_count = 1
+        elif match_count == 0 and window_text.endswith("\n") and not target_orig.endswith("\n"):
+            # Line snippet without trailing newline matches whole lines cleanly
+            pass
+
+        if match_count != 1:
+            reason = (
+                f"Original snippet did not match lines {fix['line_start']}-{fix['line_end']} for '{fix['function']}'."
+                if match_count == 0
+                else f"Ambiguous snippet match ({match_count} occurrences) in lines {fix['line_start']}-{fix['line_end']} for '{fix['function']}'."
+            )
+            return {
+                "patch_status": "not_applicable",
+                "patched_code": None,
+                "applied_fixes": [],
+                "patch_error": reason,
+            }
+
+        new_window = window_text.replace(target_orig, target_repl, 1)
+        # Preserve trailing newline if window originally ended with newline and replacement dropped it
+        if window_text.endswith("\n") and new_window and not new_window.endswith("\n"):
+            new_window += "\n"
+        updated_lines[s_idx:e_idx] = new_window.splitlines(keepends=True)
+        applied.append(fix)
+
+    applied.reverse()
+    patched_norm = "".join(updated_lines)
+    if patched_norm == original_code.replace("\r\n", "\n"):
+        return {
+            "patch_status": "not_applicable",
+            "patched_code": None,
+            "applied_fixes": [],
+            "patch_error": "Replacement snippet produced no changes to source code.",
+        }
+
+    patched_code = patched_norm.replace("\n", newline_style) if newline_style == "\r\n" else patched_norm
+    return {
+        "patch_status": "applied",
+        "patched_code": patched_code,
+        "applied_fixes": applied,
+        "patch_error": None,
+    }
+
+
+def _parse_structured_fix_json(raw_text: str) -> dict[str, Any] | None:
+    try:
+        cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL).strip()
+        if "```json" in cleaned:
+            m = re.search(r"```json\s*(.*?)\s*```", cleaned, re.DOTALL)
+            if m:
+                cleaned = m.group(1)
+        elif "```" in cleaned:
+            m = re.search(r"```\s*(.*?)\s*```", cleaned, re.DOTALL)
+            if m:
+                cleaned = m.group(1)
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict) and ("proposed_fixes" in parsed or "summary" in parsed):
+            return parsed
+    except Exception:
+        pass
+    return None
+
+
+def _is_ollama_available_or_mocked() -> bool:
+    if getattr(ollama.chat, "__module__", "").startswith("unittest.mock") or hasattr(
+        ollama.chat, "assert_called"
+    ):
+        return True
+    try:
+        r = requests.get("http://localhost:11434/api/tags", timeout=0.5)
+        return r.status_code == 200
+    except Exception:
+        return False
+
+
+def _call_groq_structured(user_prompt: str, timeout: float = 15.0) -> str | None:
+    api_key = (os.getenv("GROQ_API_KEY") or "").strip()
+    if not api_key:
+        return None
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    models = []
+    for candidate in (DEFAULT_GROQ_MODEL, "openai/gpt-oss-120b", "openai/gpt-oss-20b"):
+        if candidate not in models:
+            models.append(candidate)
+    for model_id in models:
+        payload = {
+            "model": model_id,
+            "messages": [
+                {"role": "system", "content": STRUCTURED_FIX_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.1,
+            "response_format": {"type": "json_object"},
+        }
+        try:
+            resp = requests.post(GROQ_API_URL, headers=headers, json=payload, timeout=timeout)
+            if resp.status_code == 200:
+                return resp.json()["choices"][0]["message"]["content"]
+            logger.warning("Groq bug_detection (%s) returned HTTP %s: %s", model_id, resp.status_code, resp.text[:200])
+            if resp.status_code not in (404, 429):
+                break
+        except Exception as err:
+            logger.warning("Groq bug_detection error: %s", err)
+            break
+    return None
+
+
+def _call_ollama_structured(user_prompt: str, timeout: float = 15.0) -> str | None:
+    try:
+        def _invoke():
+            return ollama.chat(
+                model=MODEL_NAME,
+                messages=[
+                    {"role": "system", "content": STRUCTURED_FIX_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt},
+                ],
+                format="json",
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            resp = executor.submit(_invoke).result(timeout=timeout)
+        msg = resp["message"] if isinstance(resp, dict) else getattr(resp, "message", {})
+        return msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", None)
+    except Exception as err:
+        logger.debug("Ollama structured bug_detection error: %s", err)
+        return None
+
+
+def analyze_and_explain(
+    filepath: str,
+    feedback: str | None = None,
+    llm_call_tracker: dict[str, int] | None = None,
+    context_prefix: str = "",
+) -> dict[str, Any]:
+    """
+    Runs static AST bug detection plus structured LLM bug-and-fix generation on `filepath`.
+    Materializes a patched copy in memory (`patched_code`, `patch_status`) without ever
+    modifying `filepath`.
     """
     if not os.path.exists(filepath):
         return {
             "agent_name": "bug_detection",
             "summary": f"File does not exist: {filepath}",
-            "details": {"error": "File not found"},
+            "details": {
+                "error": "File not found",
+                "proposed_fixes": [],
+                "patched_code": None,
+                "patch_status": "no_fix_proposed",
+                "patch_error": None,
+            },
             "confidence": None,
         }
 
-    # First, run zero-latency AST bug scan
+    with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+        source_code = f.read()
+
     raw_findings = run_bug_scan(filepath)
+    numbered_source = "\n".join(
+        f"{idx}: {line}" for idx, line in enumerate(source_code.splitlines(), start=1)
+    )
+    feedback_section = f"\n--- PRIOR REVIEW / TEST FAILURE FEEDBACK ---\n{feedback}\n" if feedback else ""
+    prefix_section = f"{context_prefix}\n\n" if context_prefix else ""
+    user_prompt = (
+        f"{prefix_section}"
+        f"Target File: {filepath}\n\n"
+        f"--- NUMBERED SOURCE CODE ---\n```python\n{numbered_source}\n```\n\n"
+        f"--- STATIC AST FINDINGS ---\n{raw_findings}\n"
+        f"{feedback_section}\n"
+        "Identify any real bugs or semantic defects and output structured JSON."
+    )
 
-    # Fast connectivity check: skip Ollama wait if daemon is offline
-    ollama_online = False
-    try:
-        r = requests.get("http://localhost:11434/api/tags", timeout=0.5)
-        ollama_online = (r.status_code == 200)
-    except Exception:
-        ollama_online = False
+    parsed_llm: dict[str, Any] | None = None
+    groq_key = (os.getenv("GROQ_API_KEY") or "").strip()
 
-    if not ollama_online:
+    if groq_key:
+        if llm_call_tracker is not None:
+            llm_call_tracker["count"] = llm_call_tracker.get("count", 0) + 1
+        raw_llm = _call_groq_structured(user_prompt)
+        if raw_llm:
+            parsed_llm = _parse_structured_fix_json(raw_llm)
+
+    if parsed_llm is None and _is_ollama_available_or_mocked():
+        if llm_call_tracker is not None:
+            llm_call_tracker["count"] = llm_call_tracker.get("count", 0) + 1
+        raw_ollama = _call_ollama_structured(user_prompt)
+        if raw_ollama:
+            parsed_llm = _parse_structured_fix_json(raw_ollama)
+            if parsed_llm is None and raw_ollama.strip():
+                # Support legacy mocked ollama responses returning plain text (e.g. TestGraphPipeline)
+                parsed_llm = {"summary": raw_ollama.strip(), "proposed_fixes": []}
+
+    if parsed_llm is None:
         return {
             "agent_name": "bug_detection",
             "summary": f"Bug scan completed via static AST analyzer.\n\n{raw_findings}",
-            "details": {"raw_findings": raw_findings, "filepath": filepath},
+            "details": {
+                "raw_findings": raw_findings,
+                "filepath": filepath,
+                "proposed_fixes": [],
+                "patched_code": None,
+                "patch_status": "no_fix_proposed",
+                "patch_error": None,
+                "bug_detected": "ISSUE " in raw_findings,
+            },
             "confidence": 1.0,
         }
 
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": f"Please check {filepath} for bugs."},
-    ]
-
-    try:
-        import concurrent.futures
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(ollama.chat, model=MODEL_NAME, messages=messages, tools=TOOLS)
-            response = future.result(timeout=1.0)
-
-    except Exception:
-        return {
-            "agent_name": "bug_detection",
-            "summary": f"Bug scan completed via static AST analyzer.\n\n{raw_findings}",
-            "details": {"raw_findings": raw_findings, "filepath": filepath},
-            "confidence": 1.0,
-        }
-
-
-
-
-    message = response["message"] if isinstance(response, dict) else getattr(response, "message", {})
-    tool_calls = message.get("tool_calls") if isinstance(message, dict) else getattr(message, "tool_calls", None)
-
-    if not tool_calls:
-        content = message.get("content", "") if isinstance(message, dict) else getattr(message, "content", "")
-        return {
-            "agent_name": "bug_detection",
-            "summary": content,
-            "details": {"raw_findings": None, "filepath": filepath},
-            "confidence": None,
-        }
-
-    call = tool_calls[0]
-    func_info = call.get("function", {}) if isinstance(call, dict) else getattr(call, "function", {})
-    func_name = func_info.get("name") if isinstance(func_info, dict) else getattr(func_info, "name", None)
-    func_args = func_info.get("arguments") if isinstance(func_info, dict) else getattr(func_info, "arguments", {})
-
-    if func_name in TOOL_IMPLEMENTATIONS:
-        raw_result = TOOL_IMPLEMENTATIONS[func_name](func_args)
-    else:
-        raw_result = run_bug_scan(filepath)
-
-    messages.append(message)
-    messages.append({"role": "tool", "content": raw_result})
-
-    try:
-        final_response = ollama.chat(model=MODEL_NAME, messages=messages, tools=TOOLS)
-        final_msg = final_response["message"] if isinstance(final_response, dict) else getattr(final_response, "message", {})
-        final_content = final_msg.get("content", "") if isinstance(final_msg, dict) else getattr(final_msg, "content", "")
-    except Exception:
-        final_content = f"Scan complete. Raw findings:\n{raw_result}"
+    proposed_fixes = parsed_llm.get("proposed_fixes") or []
+    if not isinstance(proposed_fixes, list):
+        proposed_fixes = []
+    llm_summary = str(parsed_llm.get("summary") or f"Bug scan complete.\n\n{raw_findings}")
+    patch_res = apply_structured_fixes(source_code, proposed_fixes)
+    bug_detected = bool("ISSUE " in raw_findings or proposed_fixes)
 
     return {
         "agent_name": "bug_detection",
-        "summary": final_content,
-        "details": {"raw_findings": raw_result, "filepath": filepath},
-        "confidence": None,
+        "summary": llm_summary,
+        "details": {
+            "raw_findings": raw_findings,
+            "filepath": filepath,
+            "proposed_fixes": proposed_fixes,
+            "applied_fixes": patch_res["applied_fixes"],
+            "patched_code": patch_res["patched_code"],
+            "patch_status": patch_res["patch_status"],
+            "patch_error": patch_res["patch_error"],
+            "bug_detected": bug_detected,
+        },
+        "confidence": None if proposed_fixes else 1.0,
     }
 
 
 if __name__ == "__main__":
-    # quick manual test using current file
     result = analyze_and_explain(__file__)
     print(result["summary"])

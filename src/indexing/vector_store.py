@@ -1,51 +1,93 @@
+"""
+Vector Store Module — tenant- and repo-scoped ChromaDB collections
+configured via pydantic-settings (PersistentClient or HttpClient).
+"""
 from __future__ import annotations
 
-import os
+import hashlib
+import re
 from typing import Any, cast
+
 import chromadb
 from chromadb.utils import embedding_functions
 
-DEFAULT_EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2")
-FALLBACK_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
-DEFAULT_PERSIST_PATH = os.getenv("CHROMA_PERSIST_PATH", "./chroma_db")
+from src.config.settings import get_settings
+
+DEFAULT_PERSIST_PATH = get_settings().chroma_persist_path
+
+
+def make_repo_collection_name(tenant_id: str, repo_id: str) -> str:
+    """
+    Build a deterministic, sanitized ChromaDB collection name `repo_{tenant}_{repo}`
+    within Chroma's 3-63 char `[a-zA-Z0-9_-]` constraints.
+    """
+    t = re.sub(r"[^a-zA-Z0-9_-]+", "_", (tenant_id or "default").strip()).strip("_") or "default"
+    r = re.sub(r"[^a-zA-Z0-9_-]+", "_", (repo_id or "default").strip()).strip("_") or "default"
+    raw = f"repo_{t}_{r}"
+    if len(raw) <= 63:
+        return raw
+    digest = hashlib.sha256(f"{tenant_id}:{repo_id}".encode("utf-8")).hexdigest()[:8]
+    return f"{raw[:54]}_{digest}"
+
+
+def get_chroma_client(persist_path: str | None = None) -> Any:
+    """Return ChromaDB HttpClient if CHROMA_HOST is configured, else PersistentClient."""
+    settings = get_settings()
+    if settings.chroma_host:
+        return chromadb.HttpClient(host=settings.chroma_host, port=settings.chroma_port)
+    path = persist_path or settings.chroma_persist_path
+    return chromadb.PersistentClient(path=path)
+
+
+def _build_embedding_function(model_name: str | None = None) -> Any:
+    settings = get_settings()
+    chosen_model = model_name or settings.embedding_model
+    try:
+        return embedding_functions.SentenceTransformerEmbeddingFunction(model_name=chosen_model)
+    except Exception:
+        try:
+            return embedding_functions.SentenceTransformerEmbeddingFunction(model_name="all-MiniLM-L6-v2")
+        except Exception:
+            return embedding_functions.DefaultEmbeddingFunction()
 
 
 def get_collection(
-    name: str = "code_snippets",
-    persist_path: str = DEFAULT_PERSIST_PATH,
+    name: str | None = None,
+    persist_path: str | None = None,
     reset: bool = False,
     model_name: str | None = None,
+    tenant_id: str = "default",
+    repo_id: str | None = None,
 ) -> Any:
     """
-    Retrieves or creates a persistent ChromaDB collection with dense embeddings.
-    Defaults to BAAI/bge-m3 with graceful fallback to all-MiniLM-L6-v2 / default EF.
+    Retrieve or create a tenant/repo-scoped ChromaDB collection.
+    If `name` is omitted, derives `repo_{tenant_id}_{repo_id}` via `make_repo_collection_name`.
     """
-    client = chromadb.PersistentClient(path=persist_path)
+    collection_name = name or make_repo_collection_name(tenant_id, repo_id or "default")
+    client = get_chroma_client(persist_path=persist_path)
 
     if reset:
         try:
-            client.delete_collection(name)
+            client.delete_collection(collection_name)
         except Exception:
-            pass  # collection didn't exist yet, fine
+            pass
 
-    chosen_model = model_name or DEFAULT_EMBEDDING_MODEL
-
-    sentence_transformer_ef = None
-    # 1. Try preferred model (e.g. BAAI/bge-m3)
-    try:
-        sentence_transformer_ef = embedding_functions.SentenceTransformerEmbeddingFunction(
-            model_name=chosen_model
-        )
-    except Exception:
-        # 2. Fallback to lightweight model (all-MiniLM-L6-v2)
-        try:
-            sentence_transformer_ef = embedding_functions.SentenceTransformerEmbeddingFunction(
-                model_name=FALLBACK_EMBEDDING_MODEL
-            )
-        except Exception:
-            # 3. Default ChromaDB ONNX / internal fallback
-            sentence_transformer_ef = embedding_functions.DefaultEmbeddingFunction()
-
+    ef = _build_embedding_function(model_name=model_name)
     return client.get_or_create_collection(
-        name=name, embedding_function=cast(Any, sentence_transformer_ef)
-    )
+        name=collection_name,
+        embedding_function=cast(Any, ef),
+    )
+
+
+def chroma_health_check() -> dict[str, Any]:
+    settings = get_settings()
+    try:
+        client = get_chroma_client()
+        client.heartbeat()
+        return {
+            "available": True,
+            "mode": "http" if settings.chroma_host else "persistent",
+            "location": f"{settings.chroma_host}:{settings.chroma_port}" if settings.chroma_host else settings.chroma_persist_path,
+        }
+    except Exception as err:
+        return {"available": False, "reason": str(err)}

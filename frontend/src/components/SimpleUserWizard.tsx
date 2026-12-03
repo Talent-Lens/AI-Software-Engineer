@@ -30,12 +30,13 @@ import {
 } from 'lucide-react';
 import { CodeFile, PipelineExecutionState } from '../types';
 import { analyzeCodeFile } from '../utils/codeAnalyzer';
+import { getSandboxDisplayInfo, formatContainerRunSummary } from '../utils/sandboxDisplay';
 
 interface SimpleUserWizardProps {
   selectedFile?: CodeFile;
   files: CodeFile[];
   onSelectFile: (file: CodeFile) => void;
-  onRunPipeline: () => void;
+  onRunPipeline: (targetFile?: CodeFile) => void;
   pipelineState: PipelineExecutionState;
   onSwitchToAdvanced?: () => void;
   onUploadCustomFile?: (file: CodeFile) => void;
@@ -250,6 +251,7 @@ export const SimpleUserWizard: React.FC<SimpleUserWizardProps> = ({
 
   const handleDownloadMarkdownReport = (targetFile: CodeFile) => {
     const scoreInfo = computeSecurityScore(targetFile);
+    const sandboxInfo = getSandboxDisplayInfo(targetFile);
     const reportMd = `# CodeGuardian Executive Security Audit Report
 Target File: ${targetFile.name}
 Path: ${targetFile.path}
@@ -262,7 +264,7 @@ Date: ${new Date().toLocaleDateString()}
 ## Scanner Verification Summary
 - SAST Security Auditor: ${targetFile.hasSecurityRisk ? '1 Vulnerability Detected (OWASP Flaw)' : '0 Vulnerabilities (Clean)'}
 - AST Bug Detector: ${targetFile.hasBug ? '1 Syntax Error / Flaw' : 'Clean AST Syntax'}
-- Pytest Unit Sandbox: 3/3 Unit Tests Passed (100% Isolated Execution)
+- Pytest Docker Sandbox: ${sandboxInfo.headline} (${sandboxInfo.classificationLabel}) — ${sandboxInfo.detailText}
 
 ## Proposed Code Fix & Patch
 \`\`\`python
@@ -298,6 +300,7 @@ ${targetFile.proposedFix}
   // Open Colorful HTML Report Directly in Browser Window
   const handleOpenColorfulBrowserReport = (targetFile: CodeFile) => {
     const scoreInfo = computeSecurityScore(targetFile);
+    const sandboxInfo = getSandboxDisplayInfo(targetFile);
     const win = window.open('', '_blank');
     if (!win) return;
 
@@ -363,10 +366,10 @@ ${targetFile.proposedFix}
 
     <div class="bg-[#14141d] p-5 rounded-2xl border border-[#2e2e42] space-y-2">
       <div class="text-blue-400 font-bold text-xs flex items-center space-x-2">
-        <span>🧪 Pytest Unit Sandbox</span>
+        <span>🧪 Pytest Docker Sandbox</span>
       </div>
       <p class="text-xs text-[#a0a0c0] leading-relaxed">
-        3 / 3 unit tests passed cleanly in 155ms. Zero citation hallucinations detected.
+        ${escapeHtml(sandboxInfo.headline)} (${escapeHtml(sandboxInfo.classificationLabel)}): ${escapeHtml(sandboxInfo.detailText)}
       </p>
     </div>
   </div>
@@ -397,7 +400,7 @@ ${targetFile.hasSecurityRisk ? 'OWASP A03 SQL Injection auto-patched' : '100% SA
 ${targetFile.hasBug ? 'Bare except syntax bug auto-fixed' : 'Clean AST syntax'}
 
 ## 3. Pytest Sandbox
-3 / 3 unit tests passed cleanly in 155ms.
+${sandboxInfo.headline} (${sandboxInfo.classificationLabel}): ${sandboxInfo.detailText}
 \`;
 
       const blob = new Blob([mdContent], { type: 'text/markdown' });
@@ -451,10 +454,10 @@ ${targetFile.hasBug ? 'Bare except syntax bug auto-fixed' : 'Clean AST syntax'}
     onSelectFile(snippetFile);
     setRepoFiles([snippetFile]);
     setSelectedFileIds([snippetFile.id]);
-    setHasScanned(true);
+    setHasScanned(false);
     setActiveFilter('all');
     setPrCreated(false);
-    onRunPipeline();
+    onRunPipeline(snippetFile);
   };
 
   const processMultipleFiles = (fileList: FileList) => {
@@ -1020,6 +1023,7 @@ if st.button("Predict"):
           {/* RENDER REPORT CARDS FOR EVERY SELECTED FILE SIMULTANEOUSLY */}
           {activeBatchList.map((fileItem, fileIdx) => {
             const itemScore = computeSecurityScore(fileItem);
+            const itemSandbox = getSandboxDisplayInfo(fileItem);
             const isFileHasIssues = fileItem.hasBug || fileItem.hasSecurityRisk;
 
             return (
@@ -1033,8 +1037,14 @@ if st.button("Predict"):
                     <div className="space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <h3 className="text-base font-bold text-white font-mono">{fileItem.name}</h3>
-                        <span className="px-2.5 py-0.5 bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 rounded-full text-[10px] font-mono font-bold">
-                          VERIFIED PASS
+                        <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold border ${
+                          itemSandbox.tone === 'emerald'
+                            ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                            : itemSandbox.tone === 'rose'
+                            ? 'bg-rose-500/10 text-rose-400 border-rose-500/30'
+                            : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+                        }`}>
+                          {itemSandbox.fixStatusLabel.toUpperCase()}
                         </span>
                       </div>
                       <div className="text-xs text-[#8e8ea6] font-mono">
@@ -1171,40 +1181,55 @@ if st.button("Predict"):
                     </button>
 
                     {/* Pytest Sandbox Card */}
-                    <button
-                      type="button"
-                      onClick={() => handleSelectFilter('pytest')}
-                      className={`text-left p-4 rounded-xl border transition-all duration-200 cursor-pointer relative overflow-hidden group ${
-                        activeFilter === 'pytest'
-                          ? 'bg-blue-950/70 border-blue-400 shadow-lg shadow-blue-950/60 ring-2 ring-blue-500/40'
-                          : 'bg-[#0b0b10] border-[#2e2e42] hover:border-blue-500/50 hover:bg-[#12121b]'
-                      }`}
-                    >
-                      <div className="flex items-start justify-between">
-                        <div className="flex items-center space-x-3">
-                          <div className={`p-2.5 rounded-xl border ${
-                            activeFilter === 'pytest' ? 'bg-blue-500/20 text-blue-300 border-blue-500/40' : 'bg-blue-950/60 text-blue-400 border-blue-800/40'
-                          }`}>
-                            <Terminal className="w-4 h-4" />
-                          </div>
-                          <div>
-                            <div className="text-xs font-bold text-white">Pytest Unit Sandbox</div>
-                            <div className="text-[11px] font-mono font-semibold text-blue-300 mt-0.5">
-                              3 / 3 Tests Passed
+                    {(() => {
+                      const sandboxInfo = getSandboxDisplayInfo(fileItem);
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => handleSelectFilter('pytest')}
+                          className={`text-left p-4 rounded-xl border transition-all duration-200 cursor-pointer relative overflow-hidden group ${
+                            activeFilter === 'pytest'
+                              ? 'bg-blue-950/70 border-blue-400 shadow-lg shadow-blue-950/60 ring-2 ring-blue-500/40'
+                              : 'bg-[#0b0b10] border-[#2e2e42] hover:border-blue-500/50 hover:bg-[#12121b]'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between">
+                            <div className="flex items-center space-x-3">
+                              <div className={`p-2.5 rounded-xl border ${
+                                activeFilter === 'pytest' ? 'bg-blue-500/20 text-blue-300 border-blue-500/40' : 'bg-blue-950/60 text-blue-400 border-blue-800/40'
+                              }`}>
+                                <Terminal className="w-4 h-4" />
+                              </div>
+                              <div>
+                                <div className="text-xs font-bold text-white">Pytest Docker Sandbox</div>
+                                <div className="text-[11px] font-mono font-semibold text-blue-300 mt-0.5">
+                                  {sandboxInfo.headline}
+                                </div>
+                              </div>
                             </div>
+                            <span className={`text-[10px] px-2 py-0.5 rounded-full font-mono font-bold transition-all ${
+                              activeFilter === 'pytest' ? 'bg-blue-400 text-black shadow-sm' : 'bg-[#1e1e2c] text-[#8e8ea6] group-hover:text-white'
+                            }`}>
+                              {activeFilter === 'pytest' ? 'Viewing Logs' : 'Click to Inspect'}
+                            </span>
                           </div>
-                        </div>
-                        <span className={`text-[10px] px-2 py-0.5 rounded-full font-mono font-bold transition-all ${
-                          activeFilter === 'pytest' ? 'bg-blue-400 text-black shadow-sm' : 'bg-[#1e1e2c] text-[#8e8ea6] group-hover:text-white'
-                        }`}>
-                          {activeFilter === 'pytest' ? 'Viewing Logs' : 'Click to Inspect'}
-                        </span>
-                      </div>
-                      <div className="mt-2.5 pt-2 border-t border-[#1e1e2e] flex items-center justify-between text-[10px] text-[#787890] font-mono">
-                        <span>Subprocess Sandbox</span>
-                        <span className="text-emerald-400">100% Sandbox Pass</span>
-                      </div>
-                    </button>
+                          <div className="mt-2.5 pt-2 border-t border-[#1e1e2e] flex items-center justify-between text-[10px] text-[#787890] font-mono">
+                            <span>Docker Container</span>
+                            <span className={
+                              sandboxInfo.tone === 'emerald'
+                                ? 'text-emerald-400'
+                                : sandboxInfo.tone === 'rose'
+                                ? 'text-rose-400'
+                                : sandboxInfo.tone === 'amber'
+                                ? 'text-amber-400'
+                                : 'text-[#8e8ea6]'
+                            }>
+                              {sandboxInfo.badgeText}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })()}
                   </div>
                 </div>
 
@@ -1239,15 +1264,28 @@ if st.button("Predict"):
                         ? `Tree-Sitter AST Bug Detector for ${fileItem.name}: Parsed Python AST syntax tree and detected bare exception handling ('except: pass'). Replaced it with explicit error logging.`
                         : `Tree-Sitter AST Bug Detector for ${fileItem.name}: Parsed Python AST syntax tree and verified zero bare exception clauses or unhandled promise rejections.`
                     ) : activeFilter === 'pytest' ? (
-                      `Pytest Subprocess Unit Sandbox for ${fileItem.name}: Spawning isolated Python subprocess sandbox and executing 3 unit tests. All 3 unit tests passed with exit code 0 in 155ms.`
+                      (() => {
+                        const sandboxInfo = getSandboxDisplayInfo(fileItem);
+                        const origText = formatContainerRunSummary(fileItem.sandboxResultsOriginal || fileItem.sandboxResults);
+                        const patchText =
+                          fileItem.patchStatus === 'applied'
+                            ? formatContainerRunSummary(fileItem.sandboxResultsPatched)
+                            : `Skipped (${fileItem.patchStatus || 'no_fix_proposed'})`;
+                        return `Pytest Docker Sandbox for ${fileItem.name} [${sandboxInfo.fixStatusLabel} | Repair attempt ${fileItem.repairAttempts ?? 0} of 2]: Original=${origText}; Patched=${patchText}. ${sandboxInfo.detailText}`;
+                      })()
                     ) : (
-                      `CodeGuardian scanned ${fileItem.name} using Tree-Sitter AST rules and OWASP SAST scanners. ` +
-                      (fileItem.hasSecurityRisk 
-                        ? 'We detected raw string formatting inside SQL queries (OWASP A03 Injection Risk). CodeGuardian auto-parameterized query placeholders.'
-                        : fileItem.hasBug 
-                        ? 'We detected bare exception handling (`except: pass`), which swallows unexpected errors. CodeGuardian replaced it with explicit error logging.'
-                        : 'The module code is syntactically valid, timing-attack resilient, and fully verified.') +
-                      ' All unit tests passed cleanly inside the Pytest sandbox.'
+                      (() => {
+                        const sandboxInfo = getSandboxDisplayInfo(fileItem);
+                        return (
+                          `CodeGuardian scanned ${fileItem.name} using Tree-Sitter AST rules and OWASP SAST scanners. ` +
+                          (fileItem.hasSecurityRisk
+                            ? 'We detected potential security vulnerabilities. '
+                            : fileItem.hasBug
+                            ? 'We detected potential code bugs. '
+                            : 'Static syntax and security scans completed. ') +
+                          `Docker sandbox: ${sandboxInfo.headline} (${sandboxInfo.fixStatusLabel}).`
+                        );
+                      })()
                     )}
                   </p>
                 </div>

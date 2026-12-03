@@ -84,3 +84,18 @@ async def get_current_user(
             detail="User unavailable or deactivated",
         )
     return user_record
+
+
+async def get_tenant_id(
+    token: Optional[str] = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> str:
+    """
+    Resolve authenticated tenant_id from Bearer JWT.
+    Never trusts client-supplied tenant_id in request bodies.
+    Falls back to 'default' only when no Bearer token is provided (unauthenticated dev mode).
+    """
+    if not token:
+        return "default"
+    user = await get_current_user(token=token, db=db)
+    return f"user_{user.id}"

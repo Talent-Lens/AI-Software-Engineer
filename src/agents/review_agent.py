@@ -238,6 +238,10 @@ def verify_line_grounding(filepath: str, text: str) -> dict:
             clean_snippet = snippet.strip()
             if len(clean_snippet) < 3 or clean_snippet.lower() in ("python", "bash", "bare_except", "try", "except"):
                 continue
+            # Bare single identifiers (e.g. prose mentioning `multiply` while citing body lines)
+            # are names rather than literal line snippets; multi-token/expression snippets still enforce grounding.
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", clean_snippet):
+                continue
 
             snippet_found = False
             for start_line, end_line in citations:
@@ -258,6 +262,113 @@ def verify_line_grounding(filepath: str, text: str) -> dict:
         "filepath": filepath,
         "total_lines": total_lines,
         "citations": citations,
+        "errors": errors,
+    }
+
+
+def extract_public_function_signatures(code: str) -> dict[str, list[str]]:
+    """Extracts public (non-underscore) function/method names mapped to parameter signature lists."""
+    signatures: dict[str, list[str]] = {}
+    if not code or not code.strip():
+        return signatures
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return signatures
+
+    def _params_of(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
+        args = fn.args
+        params = [a.arg for a in getattr(args, "posonlyargs", [])]
+        params.extend(a.arg for a in args.args)
+        if args.vararg:
+            params.append(f"*{args.vararg.arg}")
+        params.extend(a.arg for a in args.kwonlyargs)
+        if args.kwarg:
+            params.append(f"**{args.kwarg.arg}")
+        return params
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("_"):
+            signatures[node.name] = _params_of(node)
+        elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and not item.name.startswith("_"):
+                    signatures[f"{node.name}.{item.name}"] = _params_of(item)
+    return signatures
+
+
+def validate_materialized_patch(
+    original_code: str,
+    patched_code: str | None,
+    patch_status: str,
+    patch_error: str | None = None,
+) -> dict[str, Any]:
+    """
+    Validates a materialized patched file:
+      - Rejects patch_status == 'not_applicable'
+      - Verifies ast.parse succeeds on patched_code
+      - Verifies the same public functions remain defined and flags signature changes explicitly
+    """
+    if patch_status == "no_fix_proposed":
+        return {
+            "valid": True,
+            "patch_status": patch_status,
+            "patched_syntax_valid": True,
+            "signature_changes": [],
+            "errors": [],
+        }
+
+    if patch_status == "not_applicable":
+        return {
+            "valid": False,
+            "patch_status": patch_status,
+            "patched_syntax_valid": False,
+            "signature_changes": [],
+            "errors": [patch_error or "Proposed fix could not be applied cleanly to source code."],
+        }
+
+    errors: list[str] = []
+    signature_changes: list[str] = []
+
+    if not patched_code or not patched_code.strip():
+        return {
+            "valid": False,
+            "patch_status": patch_status,
+            "patched_syntax_valid": False,
+            "signature_changes": [],
+            "errors": ["Materialized patched code is empty."],
+        }
+
+    syntax_res = validate_code_syntax(patched_code, "python")
+    if not syntax_res["valid"]:
+        errors.append(f"Patched file syntax error: {syntax_res['error']}")
+        return {
+            "valid": False,
+            "patch_status": patch_status,
+            "patched_syntax_valid": False,
+            "signature_changes": [],
+            "errors": errors,
+        }
+
+    orig_sigs = extract_public_function_signatures(original_code)
+    patched_sigs = extract_public_function_signatures(patched_code)
+
+    for fn_name, orig_params in orig_sigs.items():
+        if fn_name not in patched_sigs:
+            errors.append(f"Patched file removed public function '{fn_name}'.")
+        elif patched_sigs[fn_name] != orig_params:
+            change_msg = (
+                f"Signature changed for public function '{fn_name}': "
+                f"({', '.join(orig_params)}) -> ({', '.join(patched_sigs[fn_name])})"
+            )
+            signature_changes.append(change_msg)
+            errors.append(change_msg)
+
+    return {
+        "valid": len(errors) == 0,
+        "patch_status": patch_status,
+        "patched_syntax_valid": True,
+        "signature_changes": signature_changes,
         "errors": errors,
     }
 
@@ -362,23 +473,31 @@ class LLMReviewVerifier:
             "Authorization": f"Bearer {self.groq_api_key}",
             "Content-Type": "application/json",
         }
-        payload = {
-            "model": self.DEFAULT_GROQ_MODEL,
-            "messages": [
-                {"role": "system", "content": REVIEW_SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
-            ],
-            "temperature": 0.1,
-            "response_format": {"type": "json_object"},
-        }
-        try:
-            resp = requests.post(self.GROQ_API_URL, headers=headers, json=payload, timeout=self.groq_timeout)
-            if resp.status_code == 200:
-                data = resp.json()
-                return data["choices"][0]["message"]["content"]
-            logger.warning("Groq review API returned HTTP %s: %s", resp.status_code, resp.text)
-        except Exception as err:
-            logger.warning("Groq review API request error: %s", err)
+        models = []
+        for candidate in (self.DEFAULT_GROQ_MODEL, "openai/gpt-oss-120b", "openai/gpt-oss-20b"):
+            if candidate not in models:
+                models.append(candidate)
+        for model_id in models:
+            payload = {
+                "model": model_id,
+                "messages": [
+                    {"role": "system", "content": REVIEW_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": 0.1,
+                "response_format": {"type": "json_object"},
+            }
+            try:
+                resp = requests.post(self.GROQ_API_URL, headers=headers, json=payload, timeout=self.groq_timeout)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    return data["choices"][0]["message"]["content"]
+                logger.warning("Groq review API (%s) returned HTTP %s: %s", model_id, resp.status_code, resp.text)
+                if resp.status_code not in (404, 429):
+                    break
+            except Exception as err:
+                logger.warning("Groq review API request error: %s", err)
+                break
         return None
 
     def _call_ollama_api_sync(self, user_prompt: str) -> str | None:
@@ -432,12 +551,15 @@ class LLMReviewVerifier:
         raw_findings: str,
         summary: str,
         filepath: str = "<unknown>",
+        context_prefix: str = "",
     ) -> dict | None:
         """
         Executes semantic verification across Groq -> Ollama -> Graceful fallback.
         Returns parsed review dictionary or None if LLM is unavailable.
         """
+        prefix_block = f"{context_prefix}\n\n" if context_prefix else ""
         user_prompt = (
+            f"{prefix_block}"
             f"Target File: {filepath}\n\n"
             f"--- SOURCE CODE ---\n```python\n{source_code}\n```\n\n"
             f"--- RAW AST FINDINGS ---\n{raw_findings}\n\n"
@@ -471,21 +593,32 @@ class LLMReviewVerifier:
 # Public Review Agent Entry Point (Two-Pass Pipeline)
 # ---------------------------------------------------------------------------
 
-def review_bug_detection_output(agent_response: dict, filepath: str = None) -> dict:
+def review_bug_detection_output(
+    agent_response: dict,
+    filepath: str = None,
+    patched_code: str | None = None,
+    patch_status: str | None = None,
+    patch_error: str | None = None,
+    context_bundle: Any = None,
+    context_prefix: str = "",
+) -> dict:
     """
     Two-pass critique of Bug Detection Agent output:
-      - Pass 1: Deterministic structural checks (consistency, counts, grounding, AST syntax).
+      - Pass 1: Deterministic structural checks (consistency, counts, grounding, AST syntax, materialized patch check).
       - Pass 2: LLM semantic critique (fix validity, technical correctness, false positives).
 
-    Input: the AgentResponse dict from bug_detection.analyze_and_explain(), optional filepath
+    Input: the AgentResponse dict from bug_detection.analyze_and_explain(), optional filepath & materialized patch
     Output: {
         agent_name, approved, issues, reviewed_summary, grounding, syntax_validation,
-        deterministic_pass, llm_review, llm_available, review_mode
+        patch_validation, signature_changes, deterministic_pass, llm_review, llm_available, review_mode
     }
     """
     summary = agent_response.get("summary", "")
     details = agent_response.get("details", {}) or {}
     raw_findings = details.get("raw_findings") or ""
+    eff_patched_code = patched_code if patched_code is not None else details.get("patched_code")
+    eff_patch_status = patch_status or details.get("patch_status") or "no_fix_proposed"
+    eff_patch_error = patch_error if patch_error is not None else details.get("patch_error")
 
     # Resolve target filepath
     target_path = filepath or details.get("filepath")
@@ -531,6 +664,48 @@ def review_bug_detection_output(agent_response: dict, filepath: str = None) -> d
     if not syntax_result["valid"]:
         problems.extend(syntax_result["syntax_errors"])
 
+    # Check 6: Materialized Patch Validation (syntax, applicability, public signatures)
+    source_code = ""
+    if target_path and os.path.exists(target_path):
+        try:
+            with open(target_path, "r", encoding="utf-8", errors="ignore") as f:
+                source_code = f.read()
+        except Exception:
+            source_code = ""
+
+    patch_validation = validate_materialized_patch(
+        original_code=source_code,
+        patched_code=eff_patched_code,
+        patch_status=eff_patch_status,
+        patch_error=eff_patch_error,
+    )
+    if not patch_validation["valid"]:
+        problems.extend(patch_validation["errors"])
+
+    # Check 7: Cross-File Citation Validation against ContextBundle (Phase 1)
+    cross_file_validation = None
+    if context_bundle is not None:
+        from src.context.repository_context import ContextBundle, validate_cross_file_citations
+
+        bundle_obj = (
+            context_bundle
+            if isinstance(context_bundle, ContextBundle)
+            else ContextBundle.model_validate(context_bundle)
+        )
+        total_lines = len(source_code.splitlines()) if source_code else 0
+        cross_file_validation = validate_cross_file_citations(
+            text=summary,
+            bundle=bundle_obj,
+            target_filepath=target_path or "",
+            target_total_lines=total_lines,
+            structured_findings=details.get("proposed_fixes"),
+        )
+        if not cross_file_validation["valid"]:
+            for uv in cross_file_validation["unverified_citations"]:
+                problems.append(
+                    f"Unverified cross-file citation {uv['path']}:{uv['start_line']}-{uv['end_line']} ({uv['reason']})"
+                )
+
     deterministic_pass = (len(problems) == 0)
 
     # If deterministic gate fails, reject immediately without spending LLM tokens
@@ -542,6 +717,8 @@ def review_bug_detection_output(agent_response: dict, filepath: str = None) -> d
             "reviewed_summary": summary,
             "grounding": grounding_result,
             "syntax_validation": syntax_result,
+            "patch_validation": patch_validation,
+            "signature_changes": patch_validation.get("signature_changes", []),
             "deterministic_pass": False,
             "llm_review": None,
             "llm_available": False,
@@ -551,20 +728,13 @@ def review_bug_detection_output(agent_response: dict, filepath: str = None) -> d
     # =========================================================================
     # PASS 2: LLM Semantic Verification (Deep Pass)
     # =========================================================================
-    source_code = ""
-    if target_path and os.path.exists(target_path):
-        try:
-            with open(target_path, "r", encoding="utf-8", errors="ignore") as f:
-                source_code = f.read()
-        except Exception:
-            source_code = ""
-
     verifier = LLMReviewVerifier()
     llm_critique = verifier.verify(
         source_code=source_code,
         raw_findings=raw_findings,
         summary=summary,
         filepath=target_path or "<unknown>",
+        context_prefix=context_prefix,
     )
 
     if llm_critique is None:
@@ -576,6 +746,8 @@ def review_bug_detection_output(agent_response: dict, filepath: str = None) -> d
             "reviewed_summary": summary,
             "grounding": grounding_result,
             "syntax_validation": syntax_result,
+            "patch_validation": patch_validation,
+            "signature_changes": patch_validation.get("signature_changes", []),
             "deterministic_pass": True,
             "llm_review": None,
             "llm_available": False,
@@ -611,7 +783,6 @@ def review_bug_detection_output(agent_response: dict, filepath: str = None) -> d
         problems.extend(llm_issues)
     else:  # "approve"
         approved = True
-        # If there were minor remarks, we keep them recorded but approved remains True
 
     return {
         "agent_name": "review_agent",
@@ -620,6 +791,8 @@ def review_bug_detection_output(agent_response: dict, filepath: str = None) -> d
         "reviewed_summary": summary,
         "grounding": grounding_result,
         "syntax_validation": syntax_result,
+        "patch_validation": patch_validation,
+        "signature_changes": patch_validation.get("signature_changes", []),
         "deterministic_pass": True,
         "llm_review": llm_critique,
         "llm_available": True,

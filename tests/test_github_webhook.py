@@ -112,6 +112,8 @@ def test_github_webhook_ping_event():
     assert data["event"] == "ping"
 
 
+@pytest.mark.live_llm
+@pytest.mark.network
 def test_github_webhook_pr_opened_event():
     headers = {
         "X-GitHub-Event": "pull_request",
@@ -152,6 +154,8 @@ def test_github_webhook_invalid_signature():
         del os.environ["GITHUB_WEBHOOK_SECRET"]
 
 
+@pytest.mark.live_llm
+@pytest.mark.network
 def test_manual_pr_review_endpoint():
     payload = {
         "owner": "Talent-Lens",

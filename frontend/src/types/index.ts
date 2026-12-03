@@ -1,6 +1,98 @@
 export type ActiveTab = 'explorer' | 'langgraph' | 'diff' | 'eval' | 'settings';
 export type UIMode = 'simple' | 'advanced';
 
+export interface SandboxExecutionResult {
+  status: 'PASSED' | 'FAILED' | 'ERROR' | 'TIMEOUT' | 'SKIPPED';
+  exit_code: number;
+  passed_count: number;
+  failed_count: number;
+  duration: number;
+  stdout: string;
+  stderr: string;
+  error_traceback?: string | null;
+  executed_in_container?: boolean;
+  cleanup_verified?: boolean;
+  per_function?: Record<string, any>;
+  security_profile?: Record<string, any>;
+}
+
+export interface TestGenerationResult {
+  status?: string;
+  filepath?: string;
+  language?: string;
+  function_count?: number;
+  per_function?: Record<string, string>;
+  generation_errors?: Record<string, string>;
+  summary?: string;
+}
+
+export interface ProposedFixEntry {
+  function: string;
+  line_start: number;
+  line_end: number;
+  original_snippet: string;
+  replacement_snippet: string;
+  rationale: string;
+}
+
+export interface SecurityDiffResult {
+  findings_original?: any[];
+  findings_patched?: any[];
+  new_findings_introduced_by_patch?: any[];
+  resolved_findings?: any[];
+  has_new_high_or_critical?: boolean;
+  patched_scanned?: boolean;
+}
+
+export interface TestAnalysisResult {
+  verdict?: string;
+  classification?: string;
+  failure_classification?: string;
+  fix_status?: string;
+  loop_target?: string | null;
+  repair_feedback?: string | null;
+  per_function?: Record<string, any>;
+  refinable_functions?: string[];
+  dependency_unavailable_functions?: string[];
+  missing_modules?: string[];
+  possible_bug_functions?: string[];
+  ambiguous_functions?: string[];
+  passed_functions?: number;
+  total_functions?: number;
+  requires_manual_review?: boolean;
+  summary?: string;
+}
+
+export interface BackendAnalysisResult {
+  filepath: string;
+  status: string;
+  pipeline_status?: string;
+  review_approved?: boolean;
+  agent_response: Record<string, any>;
+  review: Record<string, any>;
+  security_response: Record<string, any>;
+  security_diff?: SecurityDiffResult;
+  attempts: number;
+  proposed_fix?: ProposedFixEntry[];
+  patched_code?: string | null;
+  patch_status?: string;
+  patch_error?: string | null;
+  fix_status?: string;
+  test_generation?: TestGenerationResult;
+  sandbox_results?: SandboxExecutionResult;
+  sandbox_results_original?: SandboxExecutionResult;
+  sandbox_results_patched?: SandboxExecutionResult;
+  test_analysis?: TestAnalysisResult;
+  test_attempts?: number;
+  repair_attempts?: number;
+  exit_reason?: string;
+  errors?: string[];
+  context_status?: string;
+  context_reason?: string;
+  sandbox_status?: string;
+  sandbox_reason?: string;
+}
+
 export interface CodeFile {
   id: string;
   name: string;
@@ -13,6 +105,27 @@ export interface CodeFile {
   docstringStatus: 'missing' | 'generated' | 'verified';
   lineCitations: { line: number; text: string; status: 'verified' | 'hallucinated' }[];
   securityIssues: { severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW'; title: string; line: number; rule: string; cwe?: string; description?: string; remediation?: string }[];
+  testGeneration?: TestGenerationResult;
+  sandboxResults?: SandboxExecutionResult;
+  sandboxResultsOriginal?: SandboxExecutionResult;
+  sandboxResultsPatched?: SandboxExecutionResult;
+  testAnalysis?: TestAnalysisResult;
+  securityDiff?: SecurityDiffResult;
+  proposedFixEntries?: ProposedFixEntry[];
+  patchStatus?: string;
+  patchError?: string | null;
+  fixStatus?: string;
+  repairAttempts?: number;
+  exitReason?: string;
+  reviewApproved?: boolean;
+  pipelineStatus?: string;
+  backendErrors?: string[];
+  contextStatus?: string;
+  contextReason?: string;
+  sandboxStatus?: string;
+  sandboxReason?: string;
+  analysisMode?: string;
+  staticOnlyReason?: string;
 }
 
 export type GraphNodeStatus = 'idle' | 'running' | 'success' | 'error';

@@ -52,6 +52,7 @@ import {
 import { DiffEditor } from '@monaco-editor/react';
 import { CodeFile, PipelineExecutionState, UserPublic } from '../types';
 import { analyzeCodeFile } from '../utils/codeAnalyzer';
+import { getSandboxDisplayInfo, formatContainerRunSummary } from '../utils/sandboxDisplay';
 import { 
   submitUserFeedback, 
   analyzeGithubRepository,
@@ -71,7 +72,7 @@ interface UnifiedWorkspaceProps {
   onUploadCustomFile: (file: CodeFile) => void;
   onUploadMultipleFiles?: (files: CodeFile[]) => void;
   pipelineState: PipelineExecutionState;
-  onRunPipeline: () => void;
+  onRunPipeline: (targetFile?: CodeFile) => void;
   onOpenGuide?: () => void;
   isChatOpen?: boolean;
   onToggleChat?: () => void;
@@ -494,7 +495,7 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
     onUploadCustomFile(parsedFile);
     onSelectFile(parsedFile);
     setStage('scanning');
-    onRunPipeline();
+    onRunPipeline(parsedFile);
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -522,7 +523,7 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
           }
           onSelectFile(parsedList[0]);
           setStage('scanning');
-          onRunPipeline();
+          onRunPipeline(parsedList[0]);
         }
       };
       reader.readAsText(file);
@@ -556,7 +557,7 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
           }
           onSelectFile(parsedList[0]);
           setStage('scanning');
-          onRunPipeline();
+          onRunPipeline(parsedList[0]);
         }
       };
       reader.readAsText(file);
@@ -767,7 +768,7 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
       setPrRepoUrl(`https://github.com/${owner}/${repo}`);
       setGithubUrl('');
       setStage('scanning');
-      onRunPipeline();
+      onRunPipeline(parsedFiles[0]);
 
     } catch (err: any) {
       setIndexError(err.message || 'Failed to analyze repository');
@@ -1793,10 +1794,52 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
                   <ChevronRight className="w-3 h-3 text-[#64748b]" />
                   <span className="text-[#94a3b8] truncate">{currentFile.path}</span>
                   <ChevronRight className="w-3 h-3 text-[#64748b]" />
-                  <span className="text-indigo-300 font-semibold">CodeGuardian Verified Patch</span>
+                  <span className="text-indigo-300 font-semibold">
+                    {currentFile.fixStatus === 'verified'
+                      ? 'CodeGuardian Verified Patch'
+                      : currentFile.patchStatus === 'applied'
+                      ? 'CodeGuardian Proposed Patch'
+                      : 'Source Inspection'}
+                  </span>
                 </div>
 
                 <div className="flex items-center space-x-3 flex-shrink-0">
+                  {currentFile.contextStatus && (
+                    <span
+                      title={currentFile.contextReason || 'Repository context status'}
+                      className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                        currentFile.contextStatus === 'ok'
+                          ? 'bg-emerald-950/60 border-emerald-500/30 text-emerald-300'
+                          : currentFile.contextStatus === 'partial'
+                          ? 'bg-amber-950/60 border-amber-500/30 text-amber-300'
+                          : 'bg-slate-800/80 border-slate-600/40 text-slate-300'
+                      }`}
+                    >
+                      ctx: {currentFile.contextStatus}
+                    </span>
+                  )}
+                  {(currentFile.sandboxStatus || currentFile.fixStatus) && (
+                    <span
+                      title={currentFile.sandboxReason || 'Sandbox verification status'}
+                      className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                        currentFile.sandboxStatus === 'verified' || currentFile.fixStatus === 'verified'
+                          ? 'bg-emerald-950/60 border-emerald-500/30 text-emerald-300'
+                          : currentFile.sandboxStatus === 'unavailable' || currentFile.fixStatus === 'unverified'
+                          ? 'bg-amber-950/60 border-amber-500/30 text-amber-300'
+                          : 'bg-slate-800/80 border-slate-600/40 text-slate-300'
+                      }`}
+                    >
+                      sandbox: {currentFile.sandboxStatus || (currentFile.fixStatus === 'verified' ? 'verified' : 'unverified')}
+                    </span>
+                  )}
+                  {currentFile.analysisMode === 'static-only' && (
+                    <span
+                      title={currentFile.staticOnlyReason || 'Budget exhausted; static-only scan'}
+                      className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-950/60 border border-amber-500/30 text-amber-300"
+                    >
+                      static-only
+                    </span>
+                  )}
                   {(() => {
                     const diffStats = computeDiffStats(currentFile.originalCode, currentFile.proposedFix);
                     if (!diffStats.hasChanges) {
@@ -1952,8 +1995,25 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
                           : 'border-transparent text-[#94a3b8] hover:text-white'
                       }`}
                     >
-                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>Pytest Sandbox Proof (3/3 Passed)</span>
+                      {(() => {
+                        const info = getSandboxDisplayInfo(currentFile);
+                        return (
+                          <>
+                            <CheckCircle2
+                              className={`w-3.5 h-3.5 ${
+                                info.tone === 'emerald'
+                                  ? 'text-emerald-400'
+                                  : info.tone === 'rose'
+                                  ? 'text-rose-400'
+                                  : info.tone === 'amber'
+                                  ? 'text-amber-400'
+                                  : 'text-slate-400'
+                              }`}
+                            />
+                            <span>Docker Pytest Sandbox ({info.badgeText})</span>
+                          </>
+                        );
+                      })()}
                     </button>
                   </div>
 
@@ -2013,17 +2073,94 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
                       </div>
                     )}
 
-                    {activeDrawerTab === 'pytest' && (
-                      <div className="p-3 rounded-xl bg-[#0a0b10] border border-[#232638] font-mono text-[11px] text-emerald-400 space-y-1">
-                        <div>=== pytest test session starts ===</div>
-                        <div>rootdir: /tmp/sandbox/test_run</div>
-                        <div>collected 3 items</div>
-                        <div className="text-emerald-300">test_deserialization.py::test_safe_load PASSED [33%]</div>
-                        <div className="text-emerald-300">test_syntax.py::test_ast_compilation PASSED [66%]</div>
-                        <div className="text-emerald-300">test_runtime.py::test_clean_execution PASSED [100%]</div>
-                        <div className="text-emerald-400 font-bold pt-1">=== 3 passed in 0.12s ===</div>
-                      </div>
-                    )}
+                    {activeDrawerTab === 'pytest' && (() => {
+                      const info = getSandboxDisplayInfo(currentFile);
+                      const sr = currentFile.sandboxResults;
+                      const srOrig = currentFile.sandboxResultsOriginal;
+                      const srPatch = currentFile.sandboxResultsPatched;
+                      const tg = currentFile.testGeneration;
+                      const ta = currentFile.testAnalysis;
+                      const secDiff = currentFile.securityDiff;
+                      const repairAttempts = currentFile.repairAttempts ?? 0;
+                      return (
+                        <div className="space-y-3">
+                          <div className="p-3 rounded-xl bg-[#0a0b10] border border-[#232638] space-y-2">
+                            <div className="flex items-center justify-between text-xs gap-2">
+                              <span className="font-semibold text-white">{info.headline}</span>
+                              <div className="flex items-center gap-2">
+                                <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-[#151722] border border-[#232638] text-slate-300">
+                                  Repair attempt {repairAttempts} of 2
+                                </span>
+                                <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-[#151722] border border-[#232638] text-indigo-300">
+                                  {info.fixStatusLabel}
+                                </span>
+                              </div>
+                            </div>
+                            <p className="text-[11px] text-[#94a3b8] leading-relaxed">{info.detailText}</p>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                              <div className="p-2 rounded-lg bg-[#11131c] border border-[#232638] text-[10px] font-mono">
+                                <div className="text-[#64748b] mb-0.5">Original Code (Container 1)</div>
+                                <div className="text-white">{formatContainerRunSummary(srOrig || sr)}</div>
+                              </div>
+                              <div className="p-2 rounded-lg bg-[#11131c] border border-[#232638] text-[10px] font-mono">
+                                <div className="text-[#64748b] mb-0.5">Patched Code (Container 2)</div>
+                                <div className="text-white">
+                                  {currentFile.patchStatus === 'applied'
+                                    ? formatContainerRunSummary(srPatch)
+                                    : `Skipped (patch_status=${currentFile.patchStatus || 'no_fix_proposed'})`}
+                                </div>
+                              </div>
+                            </div>
+                            {secDiff?.patched_scanned && (
+                              <div className="text-[10px] font-mono text-[#94a3b8] pt-1 border-t border-[#181b2a] flex flex-wrap gap-3">
+                                <span>Security Original: <strong className="text-white">{secDiff.findings_original?.length ?? 0}</strong></span>
+                                <span>Security Patched: <strong className="text-white">{secDiff.findings_patched?.length ?? 0}</strong></span>
+                                <span>
+                                  New in Patch:{' '}
+                                  <strong className={secDiff.has_new_high_or_critical ? 'text-rose-400' : 'text-emerald-400'}>
+                                    {secDiff.new_findings_introduced_by_patch?.length ?? 0}
+                                  </strong>
+                                </span>
+                                {currentFile.exitReason && (
+                                  <span>Exit: <strong className="text-indigo-300">{currentFile.exitReason}</strong></span>
+                                )}
+                              </div>
+                            )}
+                          </div>
+
+                          {(srOrig?.stdout || srOrig?.error_traceback || srPatch?.stdout || srPatch?.error_traceback || sr?.stderr) && (
+                            <pre className="p-3 rounded-xl bg-[#0a0b10] border border-[#232638] font-mono text-[11px] text-[#cbd5e1] whitespace-pre-wrap overflow-x-auto">
+                              {[
+                                srOrig?.stdout ? `--- ORIGINAL STDOUT ---\n${srOrig.stdout}` : '',
+                                srOrig?.error_traceback ? `--- ORIGINAL TRACEBACK ---\n${srOrig.error_traceback}` : '',
+                                srPatch?.stdout ? `--- PATCHED STDOUT ---\n${srPatch.stdout}` : '',
+                                srPatch?.error_traceback ? `--- PATCHED TRACEBACK ---\n${srPatch.error_traceback}` : '',
+                                !srOrig?.stdout && !srPatch?.stdout && sr?.stderr ? sr.stderr : '',
+                              ]
+                                .filter(Boolean)
+                                .join('\n\n')}
+                            </pre>
+                          )}
+
+                          {tg?.summary && (
+                            <div className="space-y-1">
+                              <div className="text-[10px] font-mono uppercase tracking-wider text-[#64748b]">
+                                Generated Test Suite (from Original Source)
+                              </div>
+                              <pre className="p-3 rounded-xl bg-[#0a0b10] border border-[#232638] font-mono text-[11px] text-teal-300 whitespace-pre-wrap overflow-x-auto">
+                                {tg.summary}
+                              </pre>
+                            </div>
+                          )}
+
+                          {ta?.requires_manual_review && (
+                            <div className="text-[11px] text-amber-300 bg-amber-950/20 border border-amber-500/30 rounded-xl p-2.5">
+                              Manual review recommended before accepting or modifying failing test expectations.
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
               )}

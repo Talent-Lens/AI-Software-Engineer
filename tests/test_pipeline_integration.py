@@ -1,0 +1,627 @@
+"""
+Integration & Unit Tests for Repair-and-Verify LangGraph + Test Generation + Dual Docker Sandbox Pipeline.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+from fastapi.testclient import TestClient
+
+import graph as pipeline_graph
+from graph import MAX_REPAIR_ATTEMPTS, MAX_TEST_ATTEMPTS, run_pipeline
+from src.agents.bug_detection import apply_structured_fixes
+from src.agents.review_agent import validate_materialized_patch
+from src.agents.security_auditor import diff_security_scorecards
+from src.agents.test_generation import (
+    analyze_dual_sandbox_results,
+    analyze_test_execution_results,
+    classify_sandbox_failure,
+)
+from src.api.server import app
+from src.sandbox.runner import execute_tests_in_sandbox
+
+
+def _make_completed_proc(returncode=0, stdout="", stderr=""):
+    proc = MagicMock()
+    proc.returncode = returncode
+    proc.stdout = stdout
+    proc.stderr = stderr
+    return proc
+
+
+def _sandbox_pass(passed=1, duration=0.2):
+    return {
+        "status": "PASSED",
+        "exit_code": 0,
+        "passed_count": passed,
+        "failed_count": 0,
+        "duration": duration,
+        "stdout": f"{passed} passed in {duration}s",
+        "stderr": "",
+        "error_traceback": None,
+        "executed_in_container": True,
+        "cleanup_verified": True,
+    }
+
+
+def _sandbox_fail(tb="AssertionError: assert 5 == 6", failed=1, duration=0.2):
+    return {
+        "status": "FAILED",
+        "exit_code": 1,
+        "passed_count": 0,
+        "failed_count": failed,
+        "duration": duration,
+        "stdout": tb,
+        "stderr": "",
+        "error_traceback": tb,
+        "executed_in_container": True,
+        "cleanup_verified": True,
+    }
+
+
+class TestDockerSandboxSecurityAndCleanup(unittest.TestCase):
+    @patch("src.sandbox.runner.ensure_sandbox_image")
+    @patch("src.sandbox.runner.check_docker_available")
+    @patch("src.sandbox.runner._resolve_docker_binary", return_value="docker")
+    @patch("src.sandbox.runner.subprocess.run")
+    def test_docker_security_flags_and_sandbox_filename(self, mock_run, mock_bin, mock_avail, mock_img):
+        mock_run.return_value = _make_completed_proc(
+            returncode=0,
+            stdout="test_orig_mod.py::test_add PASSED\n=== 1 passed in 0.04s ===",
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
+            f.write("def add(a, b):\n    return a + b\n")
+            src_path = f.name
+
+        try:
+            res = execute_tests_in_sandbox(
+                src_path,
+                "def test_add():\n    assert add(1, 2) == 3\n",
+                sandbox_filename="orig_mod.py",
+            )
+        finally:
+            os.unlink(src_path)
+
+        self.assertEqual(res["status"], "PASSED")
+        self.assertTrue(res["executed_in_container"])
+        self.assertEqual(res["passed_count"], 1)
+
+        docker_cmd = mock_run.call_args[0][0]
+        self.assertEqual(docker_cmd[:2], ["docker", "run"])
+        for flag in ("--rm", "--read-only"):
+            self.assertIn(flag, docker_cmd)
+        self.assertEqual(docker_cmd[docker_cmd.index("--network") + 1], "none")
+        self.assertEqual(docker_cmd[docker_cmd.index("--memory") + 1], "256m")
+        self.assertEqual(docker_cmd[docker_cmd.index("--cpus") + 1], "0.5")
+        self.assertEqual(docker_cmd[docker_cmd.index("--pids-limit") + 1], "64")
+        self.assertEqual(docker_cmd[docker_cmd.index("--user") + 1], "1000:1000")
+        self.assertEqual(docker_cmd[docker_cmd.index("--tmpfs") + 1], "/tmp:rw,noexec,nosuid,size=64m")
+        self.assertIn("test_orig_mod.py", docker_cmd)
+
+    @patch("src.sandbox.runner.ensure_sandbox_image")
+    @patch("src.sandbox.runner.check_docker_available")
+    @patch("src.sandbox.runner._resolve_docker_binary", return_value="docker")
+    @patch("src.sandbox.runner.subprocess.run")
+    def test_timeout_kills_and_removes_container_and_tempdir(self, mock_run, mock_bin, mock_avail, mock_img):
+        created_tmpdirs = []
+        orig_tempdir = tempfile.TemporaryDirectory
+
+        class TrackingTempDir(orig_tempdir):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                created_tmpdirs.append(self.name)
+
+        mock_run.side_effect = [
+            subprocess.TimeoutExpired(cmd="docker run", timeout=2),
+            _make_completed_proc(0),
+            _make_completed_proc(0),
+        ]
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
+            f.write("def loop():\n    while True: pass\n")
+            src_path = f.name
+
+        try:
+            with patch("src.sandbox.runner.tempfile.TemporaryDirectory", TrackingTempDir):
+                res = execute_tests_in_sandbox(src_path, "def test_loop():\n    loop()\n", timeout_seconds=2)
+        finally:
+            os.unlink(src_path)
+
+        self.assertEqual(res["status"], "TIMEOUT")
+        self.assertTrue(res["cleanup_verified"])
+        self.assertEqual(mock_run.call_count, 3)
+        self.assertTrue(all(not os.path.exists(d) for d in created_tmpdirs))
+
+    @patch("src.sandbox.runner.ensure_sandbox_image")
+    @patch("src.sandbox.runner.check_docker_available")
+    @patch("src.sandbox.runner._resolve_docker_binary", return_value="docker")
+    @patch("src.sandbox.runner.subprocess.run")
+    def test_exception_cleans_up_container_and_tempdir(self, mock_run, mock_bin, mock_avail, mock_img):
+        mock_run.side_effect = [
+            OSError("unexpected docker failure"),
+            _make_completed_proc(0),
+            _make_completed_proc(0),
+        ]
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
+            f.write("def ok():\n    return 1\n")
+            src_path = f.name
+
+        try:
+            res = execute_tests_in_sandbox(src_path, "def test_ok():\n    assert ok() == 1\n")
+        finally:
+            os.unlink(src_path)
+
+        self.assertEqual(res["status"], "ERROR")
+        self.assertFalse(res["executed_in_container"])
+        self.assertEqual(mock_run.call_args_list[1][0][0][:2], ["docker", "kill"])
+        self.assertEqual(mock_run.call_args_list[2][0][0][:3], ["docker", "rm", "-f"])
+
+    @patch("src.sandbox.runner.ensure_sandbox_image")
+    @patch("src.sandbox.runner.check_docker_available")
+    @patch("src.sandbox.runner._resolve_docker_binary", return_value="docker")
+    @patch("src.sandbox.runner.subprocess.run")
+    def test_zero_tests_collected_never_reports_passed(self, mock_run, mock_bin, mock_avail, mock_img):
+        mock_run.return_value = _make_completed_proc(returncode=0, stdout="collected 0 items")
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
+            f.write("def ok():\n    return 1\n")
+            src_path = f.name
+        try:
+            res = execute_tests_in_sandbox(src_path, "def test_ok():\n    assert ok() == 1\n")
+        finally:
+            os.unlink(src_path)
+
+        self.assertEqual(res["status"], "ERROR")
+        self.assertEqual(res["passed_count"], 0)
+
+    def test_sandbox_disabled_flag(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
+            f.write("def add(a, b):\n    return a + b\n")
+            src_path = f.name
+
+        old_val = os.environ.get("ENABLE_SANDBOX")
+        os.environ["ENABLE_SANDBOX"] = "false"
+        try:
+            res = execute_tests_in_sandbox(src_path, "def test_add():\n    assert add(1, 1) == 2\n")
+        finally:
+            if old_val is not None:
+                os.environ["ENABLE_SANDBOX"] = old_val
+            else:
+                os.environ.pop("ENABLE_SANDBOX", None)
+            os.unlink(src_path)
+
+        self.assertEqual(res["status"], "ERROR")
+        self.assertFalse(res["executed_in_container"])
+
+
+class TestPatchApplicationReviewAndSecurityDiff(unittest.TestCase):
+    def test_apply_structured_fixes_success_and_not_applicable(self):
+        src = "def multiply(a, b):\n    return a + b\n"
+        ok = apply_structured_fixes(
+            src,
+            [
+                {
+                    "function": "multiply",
+                    "line_start": 1,
+                    "line_end": 2,
+                    "original_snippet": "    return a + b",
+                    "replacement_snippet": "    return a * b",
+                    "rationale": "Multiply instead of add",
+                }
+            ],
+        )
+        self.assertEqual(ok["patch_status"], "applied")
+        self.assertIn("return a * b", ok["patched_code"])
+
+        bad = apply_structured_fixes(
+            src,
+            [
+                {
+                    "function": "multiply",
+                    "line_start": 1,
+                    "line_end": 2,
+                    "original_snippet": "    return a - b",
+                    "replacement_snippet": "    return a * b",
+                    "rationale": "Wrong snippet",
+                }
+            ],
+        )
+        self.assertEqual(bad["patch_status"], "not_applicable")
+        self.assertIsNone(bad["patched_code"])
+
+        none_fix = apply_structured_fixes(src, [])
+        self.assertEqual(none_fix["patch_status"], "no_fix_proposed")
+
+    def test_validate_materialized_patch_rejects_signature_change_and_syntax_error(self):
+        orig = "def multiply(a, b):\n    return a + b\n"
+        sig_changed = "def multiply(a, b, c=1):\n    return a * b\n"
+        res_sig = validate_materialized_patch(orig, sig_changed, "applied")
+        self.assertFalse(res_sig["valid"])
+        self.assertTrue(res_sig["signature_changes"])
+
+        bad_syntax = "def multiply(a, b:\n    return a * b\n"
+        res_syn = validate_materialized_patch(orig, bad_syntax, "applied")
+        self.assertFalse(res_syn["valid"])
+        self.assertFalse(res_syn["patched_syntax_valid"])
+
+    def test_security_diff_blocks_verified_when_high_or_critical_introduced(self):
+        orig_sec = {"details": {"scorecard": {"vulnerabilities": []}}}
+        patch_sec = {
+            "details": {
+                "scorecard": {
+                    "vulnerabilities": [
+                        {
+                            "id": "AST-001",
+                            "owasp_category": "A03:2021-Injection",
+                            "title": "OS Command Injection",
+                            "severity": "Critical",
+                            "line_number": 2,
+                            "code_snippet": "os.system(cmd)",
+                        }
+                    ]
+                }
+            }
+        }
+        sec_diff = diff_security_scorecards(orig_sec, patch_sec)
+        self.assertTrue(sec_diff["has_new_high_or_critical"])
+
+        analysis = analyze_dual_sandbox_results(
+            filepath="x.py",
+            test_generation_state={"status": "GENERATED", "per_function": {"f": "def test_f(): assert f() == 1"}, "generation_errors": {}},
+            sandbox_results_original={"executed_in_container": True, "per_function": {"f": _sandbox_fail()}},
+            sandbox_results_patched={"executed_in_container": True, "passed_count": 1, "per_function": {"f": _sandbox_pass()}},
+            patch_status="applied",
+            security_diff=sec_diff,
+        )
+        self.assertEqual(analysis["classification"], "fix_security_regression")
+        self.assertEqual(analysis["fix_status"], "rejected")
+
+
+class TestClassificationTableAndRepairLoops(unittest.TestCase):
+    def _dual(self, orig_fn_res, patch_fn_res, bug_context=None, sec_diff=None, test_code="def test_f():\n    assert f(2, 3) == 6\n"):
+        return analyze_dual_sandbox_results(
+            filepath="mod.py",
+            test_generation_state={"status": "GENERATED", "per_function": {"f": test_code}, "generation_errors": {}},
+            sandbox_results_original={"executed_in_container": orig_fn_res.get("executed_in_container", True), "passed_count": orig_fn_res.get("passed_count", 0), "per_function": {"f": orig_fn_res}},
+            sandbox_results_patched={"executed_in_container": patch_fn_res.get("executed_in_container", True), "passed_count": patch_fn_res.get("passed_count", 0), "per_function": {"f": patch_fn_res}},
+            patch_status="applied",
+            bug_context=bug_context,
+            security_diff=sec_diff or {"has_new_high_or_critical": False},
+        )
+
+    def test_classification_table_all_rows(self):
+        # 1. broken_test -> refine
+        broken = self._dual(
+            {"status": "ERROR", "exit_code": 2, "passed_count": 0, "failed_count": 0, "error_traceback": "NameError: name 'x' is not defined", "executed_in_container": True},
+            _sandbox_pass(),
+        )
+        self.assertEqual(broken["classification"], "broken_test")
+        self.assertEqual(broken["loop_target"], "generate_tests")
+
+        # 2. dependency_unavailable -> no retry
+        dep = self._dual(
+            {"status": "ERROR", "exit_code": 2, "passed_count": 0, "failed_count": 0, "stderr": "ModuleNotFoundError: No module named 'pandas'", "executed_in_container": True},
+            _sandbox_pass(),
+        )
+        self.assertEqual(dep["classification"], "dependency_unavailable")
+        self.assertEqual(dep["missing_modules"], ["pandas"])
+        self.assertIsNone(dep["loop_target"])
+
+        # 3. original FAIL, patched PASS -> fix_verified
+        verified = self._dual(_sandbox_fail(), _sandbox_pass())
+        self.assertEqual(verified["classification"], "fix_verified")
+        self.assertEqual(verified["fix_status"], "verified")
+
+        # 4. original PASS, patched PASS -> fix_no_regression
+        noreg = self._dual(_sandbox_pass(), _sandbox_pass())
+        self.assertEqual(noreg["classification"], "fix_no_regression")
+        self.assertEqual(noreg["fix_status"], "no_regression")
+
+        # 5. original PASS, patched FAIL -> fix_regression -> loop to detect
+        reg = self._dual(_sandbox_pass(), _sandbox_fail("AssertionError in test_f_reg"))
+        self.assertEqual(reg["classification"], "fix_regression")
+        self.assertEqual(reg["fix_status"], "rejected")
+        self.assertEqual(reg["loop_target"], "detect")
+        self.assertIn("test_f", reg["repair_feedback"])
+
+        # 6. original FAIL, patched FAIL (flagged by detect) -> fix_insufficient -> loop to detect
+        insuff = self._dual(
+            _sandbox_fail(),
+            _sandbox_fail(),
+            bug_context={"details": {"proposed_fixes": [{"function": "f"}], "raw_findings": ""}},
+        )
+        self.assertEqual(insuff["classification"], "fix_insufficient")
+        self.assertEqual(insuff["loop_target"], "detect")
+
+        # 7. original FAIL, patched FAIL (not flagged by detect) -> ambiguous_failure -> stop
+        ambig = self._dual(_sandbox_fail(), _sandbox_fail(), bug_context={"details": {"proposed_fixes": [], "raw_findings": ""}})
+        self.assertEqual(ambig["classification"], "ambiguous_failure")
+        self.assertIsNone(ambig["loop_target"])
+
+        # 8. timeout -> stop
+        to = self._dual({"status": "TIMEOUT", "exit_code": -1, "executed_in_container": True, "error_traceback": "Timed out"}, _sandbox_pass())
+        self.assertEqual(to["classification"], "timeout")
+        self.assertIsNone(to["loop_target"])
+
+    @patch("graph.analyze_and_explain")
+    @patch("src.agents.test_generation.execute_tests_in_sandbox")
+    @patch("src.agents.test_generation.generate_tests_for_function")
+    def test_test_generation_never_receives_patched_code_and_runs_once_across_repairs(
+        self, mock_gen, mock_sandbox, mock_detect
+    ):
+        original_src = "def multiply(a, b):\n    return a + b\n"
+        bad_patch = "def multiply(a, b):\n    return a - b\n"
+        good_patch = "def multiply(a, b):\n    return a * b\n"
+
+        mock_detect.side_effect = [
+            {
+                "agent_name": "bug_detection",
+                "summary": "Issue 1: multiply\n- WHY it matters: wrong op\n- WHICH LINE(S): 2\n- POSSIBLE FIX: use -",
+                "details": {
+                    "raw_findings": "",
+                    "proposed_fixes": [{"function": "multiply", "line_start": 1, "line_end": 2, "original_snippet": "    return a + b", "replacement_snippet": "    return a - b", "rationale": "bad try"}],
+                    "patched_code": bad_patch,
+                    "patch_status": "applied",
+                    "patch_error": None,
+                    "bug_detected": True,
+                },
+                "confidence": None,
+            },
+            {
+                "agent_name": "bug_detection",
+                "summary": "Issue 1: multiply\n- WHY it matters: wrong op\n- WHICH LINE(S): 2\n- POSSIBLE FIX: use *",
+                "details": {
+                    "raw_findings": "",
+                    "proposed_fixes": [{"function": "multiply", "line_start": 1, "line_end": 2, "original_snippet": "    return a + b", "replacement_snippet": "    return a * b", "rationale": "correct fix"}],
+                    "patched_code": good_patch,
+                    "patch_status": "applied",
+                    "patch_error": None,
+                    "bug_detected": True,
+                },
+                "confidence": None,
+            },
+        ]
+        mock_gen.return_value = "def test_multiply():\n    assert multiply(2, 3) == 6\n"
+        mock_sandbox.side_effect = [
+            _sandbox_fail("AssertionError: assert 5 == 6"),  # pass 0 original
+            _sandbox_fail("AssertionError: assert -1 == 6"),  # pass 0 bad patch -> fix_insufficient -> repair!
+            _sandbox_fail("AssertionError: assert 5 == 6"),  # pass 1 original
+            _sandbox_pass(),  # pass 1 good patch -> fix_verified!
+        ]
+
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
+            f.write(original_src)
+            src_path = f.name
+
+        try:
+            with patch("graph.LLMReviewVerifier.verify", return_value=None) if hasattr(pipeline_graph, "LLMReviewVerifier") else patch("src.agents.review_agent.LLMReviewVerifier.verify", return_value=None):
+                res = run_pipeline(src_path)
+            with open(src_path, "r", encoding="utf-8") as orig_f:
+                after_src = orig_f.read()
+        finally:
+            os.unlink(src_path)
+
+        # User's original file untouched
+        self.assertEqual(after_src, original_src)
+        # Test generation called ONCE only, with original source (not patched code)
+        mock_gen.assert_called_once()
+        passed_func_code = mock_gen.call_args[0][0]
+        self.assertIn("return a + b", passed_func_code)
+        self.assertNotIn("return a - b", passed_func_code)
+        self.assertNotIn("return a * b", passed_func_code)
+
+        self.assertEqual(res["repair_attempts"], 1)
+        self.assertEqual(res["fix_status"], "verified")
+        self.assertEqual(res["test_analysis"]["classification"], "fix_verified")
+        self.assertIsNone(res.get("_temp_patch_dir"))
+
+    @patch("graph.analyze_and_explain")
+    @patch("src.agents.test_generation.execute_tests_in_sandbox")
+    @patch("src.agents.test_generation.generate_tests_for_function")
+    def test_repair_loop_stops_at_max_repair_attempts(self, mock_gen, mock_sandbox, mock_detect):
+        mock_detect.return_value = {
+            "agent_name": "bug_detection",
+            "summary": "Issue 1: add\n- WHY it matters: x\n- WHICH LINE(S): 2\n- POSSIBLE FIX: x",
+            "details": {
+                "raw_findings": "",
+                "proposed_fixes": [{"function": "add", "line_start": 1, "line_end": 2, "original_snippet": "    return a + b", "replacement_snippet": "    return a - b", "rationale": "bad"}],
+                "patched_code": "def add(a, b):\n    return a - b\n",
+                "patch_status": "applied",
+                "patch_error": None,
+                "bug_detected": True,
+            },
+            "confidence": None,
+        }
+        mock_gen.return_value = "def test_add():\n    assert add(2, 3) == 5\n"
+        # Alternate original PASS and patched FAIL on every repair pass -> fix_regression
+        mock_sandbox.side_effect = [
+            _sandbox_pass(), _sandbox_fail("AssertionError in test_add"),
+            _sandbox_pass(), _sandbox_fail("AssertionError in test_add"),
+            _sandbox_pass(), _sandbox_fail("AssertionError in test_add"),
+        ]
+
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
+            f.write("def add(a, b):\n    return a + b\n")
+            src_path = f.name
+        try:
+            with patch("src.agents.review_agent.LLMReviewVerifier.verify", return_value=None):
+                res = run_pipeline(src_path)
+        finally:
+            os.unlink(src_path)
+
+        self.assertEqual(res["repair_attempts"], MAX_REPAIR_ATTEMPTS)
+        self.assertEqual(res["exit_reason"], "repair_cap_reached")
+        self.assertEqual(res["fix_status"], "rejected")
+        self.assertEqual(mock_gen.call_count, 1)
+
+    @patch("graph.MAX_LLM_CALLS", 1)
+    @patch("graph.analyze_and_explain")
+    @patch("src.agents.test_generation.execute_tests_in_sandbox")
+    @patch("src.agents.test_generation.generate_tests_for_function")
+    def test_global_llm_budget_stops_loops(self, mock_gen, mock_sandbox, mock_detect):
+        def fake_detect(fp, feedback=None, llm_call_tracker=None):
+            if llm_call_tracker is not None:
+                llm_call_tracker["count"] += 1
+            return {
+                "agent_name": "bug_detection",
+                "summary": "Issue 1: add\n- WHY it matters: x\n- WHICH LINE(S): 2\n- POSSIBLE FIX: x",
+                "details": {
+                    "raw_findings": "",
+                    "proposed_fixes": [{"function": "add", "line_start": 1, "line_end": 2, "original_snippet": "    return a + b", "replacement_snippet": "    return a - b", "rationale": "bad"}],
+                    "patched_code": "def add(a, b):\n    return a - b\n",
+                    "patch_status": "applied",
+                    "patch_error": None,
+                    "bug_detected": True,
+                },
+                "confidence": None,
+            }
+
+        mock_detect.side_effect = fake_detect
+        mock_gen.return_value = "def test_add():\n    assert add(2, 3) == 5\n"
+        mock_sandbox.side_effect = [_sandbox_pass(), _sandbox_fail("AssertionError in test_add")]
+
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
+            f.write("def add(a, b):\n    return a + b\n")
+            src_path = f.name
+        try:
+            with patch("src.agents.review_agent.LLMReviewVerifier.verify", return_value=None):
+                res = run_pipeline(src_path)
+        finally:
+            os.unlink(src_path)
+
+        self.assertEqual(res["repair_attempts"], 0)
+        self.assertEqual(res["exit_reason"], "llm_budget_exceeded")
+
+    @patch("src.agents.test_generation.execute_tests_in_sandbox")
+    @patch("src.agents.test_generation.generate_tests_for_function")
+    def test_patched_run_skipped_when_no_fix_proposed(self, mock_gen, mock_sandbox):
+        mock_gen.return_value = "def test_add():\n    assert add(2, 3) == 5\n"
+        mock_sandbox.return_value = _sandbox_pass()
+
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
+            f.write("def add(a, b):\n    return a + b\n")
+            src_path = f.name
+        try:
+            with patch("graph.analyze_and_explain", return_value={
+                "agent_name": "bug_detection",
+                "summary": "No real issues found.",
+                "details": {"raw_findings": f"No real issues found in {src_path}.", "proposed_fixes": [], "patched_code": None, "patch_status": "no_fix_proposed", "patch_error": None},
+                "confidence": 1.0,
+            }), patch("src.agents.review_agent.LLMReviewVerifier.verify", return_value=None):
+                res = run_pipeline(src_path)
+        finally:
+            os.unlink(src_path)
+
+        mock_sandbox.assert_called_once()
+        self.assertEqual(res["sandbox_results_patched"]["status"], "SKIPPED")
+        self.assertEqual(res["fix_status"], "no_fix_proposed")
+
+    @patch("src.agents.test_generation.execute_tests_in_sandbox")
+    @patch("src.agents.test_generation.refine_failing_tests")
+    @patch("src.agents.test_generation.generate_tests_for_function")
+    def test_broken_test_refines_within_max_test_attempts(self, mock_gen, mock_refine, mock_sandbox):
+        mock_gen.return_value = "def test_add():\n    assert undefined_fn(2, 3) == 5\n"
+        mock_refine.return_value = "def test_add():\n    assert add(2, 3) == 5\n"
+        mock_sandbox.side_effect = [
+            {"status": "FAILED", "exit_code": 1, "passed_count": 0, "failed_count": 1, "duration": 0.1, "stdout": "NameError: name 'undefined_fn' is not defined", "stderr": "", "error_traceback": "NameError: name 'undefined_fn' is not defined", "executed_in_container": True, "cleanup_verified": True},
+            _sandbox_pass(),
+        ]
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
+            f.write("def add(a, b):\n    return a + b\n")
+            src_path = f.name
+        try:
+            with patch("graph.analyze_and_explain", return_value={
+                "agent_name": "bug_detection",
+                "summary": "No real issues found.",
+                "details": {"raw_findings": f"No real issues found in {src_path}.", "proposed_fixes": [], "patched_code": None, "patch_status": "no_fix_proposed", "patch_error": None},
+                "confidence": 1.0,
+            }), patch("src.agents.review_agent.LLMReviewVerifier.verify", return_value=None):
+                res = run_pipeline(src_path)
+        finally:
+            os.unlink(src_path)
+
+        mock_refine.assert_called_once()
+        self.assertEqual(res["test_attempts"], MAX_TEST_ATTEMPTS)
+        self.assertEqual(res["sandbox_results_original"]["status"], "PASSED")
+
+
+class TestAnalyzeEndpointIntegration(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(app)
+
+    @patch("src.agents.test_generation.execute_tests_in_sandbox")
+    @patch("src.agents.test_generation.generate_tests_for_function")
+    def test_inline_code_uses_server_temp_name_cleans_up_and_returns_backward_compat_fields(
+        self, mock_gen, mock_sandbox
+    ):
+        observed_paths = []
+
+        def fake_sandbox(src_path, test_code, timeout_seconds=30, sandbox_filename=None):
+            observed_paths.append(src_path)
+            return _sandbox_pass()
+
+        mock_gen.return_value = "def test_mul():\n    assert mul(2, 4) == 8\n"
+        mock_sandbox.side_effect = fake_sandbox
+
+        with patch("graph.analyze_and_explain", return_value={
+            "agent_name": "bug_detection",
+            "summary": "No real issues found.",
+            "details": {"raw_findings": "No real issues found.", "proposed_fixes": [], "patched_code": None, "patch_status": "no_fix_proposed", "patch_error": None},
+            "confidence": 1.0,
+        }), patch("src.agents.review_agent.LLMReviewVerifier.verify", return_value=None):
+            resp = self.client.post(
+                "/api/v1/analyze",
+                json={
+                    "filepath": "../../../../evil_traversal.py",
+                    "code": "def mul(a, b):\n    return a * b\n",
+                    "language": "python",
+                },
+            )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        for legacy_key in ("filepath", "status", "agent_response", "review", "security_response", "attempts"):
+            self.assertIn(legacy_key, data)
+        for new_key in (
+            "proposed_fix",
+            "patched_code",
+            "patch_status",
+            "fix_status",
+            "sandbox_results_original",
+            "sandbox_results_patched",
+            "security_diff",
+            "repair_attempts",
+            "exit_reason",
+        ):
+            self.assertIn(new_key, data)
+        self.assertEqual(len(observed_paths), 1)
+        self.assertTrue(os.path.basename(observed_paths[0]).startswith("cg_target_"))
+        self.assertFalse(os.path.exists(observed_paths[0]))
+        self.assertFalse(os.path.exists(os.path.dirname(observed_paths[0])))
+
+    @patch("src.api.routers.analyze.ANALYZE_TIMEOUT_SECONDS", 0.05)
+    @patch("graph.run_pipeline")
+    def test_per_route_analyze_timeout_returns_504_partial_results_and_cleans_up(self, mock_pipeline):
+        import time
+
+        def slow_pipeline(path, progress_state=None):
+            if progress_state is not None:
+                progress_state["attempts"] = 1
+                progress_state["patch_status"] = "no_fix_proposed"
+            time.sleep(0.25)
+            return {}
+
+        mock_pipeline.side_effect = slow_pipeline
+        resp = self.client.post(
+            "/api/v1/analyze",
+            json={"filepath": "slow.py", "code": "def f(): return 1\n"},
+        )
+        self.assertEqual(resp.status_code, 504)
+        body = resp.json()
+        self.assertEqual(body["pipeline_status"], "timed_out")
+        self.assertEqual(body["exit_reason"], "route_timeout_exceeded")
+
+
+if __name__ == "__main__":
+    unittest.main()

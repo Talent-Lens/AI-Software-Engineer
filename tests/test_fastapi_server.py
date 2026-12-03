@@ -85,6 +85,10 @@ def test_analyze_endpoint():
     assert "agent_response" in data
     assert "review" in data
     assert "security_response" in data
+    assert "test_generation" in data
+    assert "sandbox_results" in data
+    assert "test_analysis" in data
+    assert "review_approved" in data
 
 
 def test_websocket_ping_pong():

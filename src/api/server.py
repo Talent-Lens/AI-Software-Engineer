@@ -11,7 +11,7 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from src.api.routers import health, analyze, retrieval, eval as eval_router, agents, feedback, analytics, github, telemetry, chat, benchmark, auth
+from src.api.routers import health, analyze, retrieval, eval as eval_router, agents, feedback, analytics, github, telemetry, chat, benchmark, auth, jobs, repos
 from src.api.websockets import manager, stream_pipeline_execution
 from src.db.session import init_db
 from src.telemetry.middleware import TelemetryMiddleware
@@ -96,6 +96,7 @@ app.add_middleware(TelemetryMiddleware)
 
 
 REQUEST_TIMEOUT_SECONDS = float(os.getenv("REQUEST_TIMEOUT_SECONDS", "30"))
+PER_ROUTE_TIMEOUT_EXEMPT_PREFIXES = ("/api/v1/analyze", "/api/v1/tests/generate")
 
 
 @app.exception_handler(Exception)
@@ -107,7 +108,10 @@ async def global_exception_handler(request: Request, exc: Exception):
 @app.middleware("http")
 async def request_timeout_and_readonly_404_middleware(request: Request, call_next):
     try:
-        response = await asyncio.wait_for(call_next(request), timeout=REQUEST_TIMEOUT_SECONDS)
+        if any(request.url.path.startswith(p) for p in PER_ROUTE_TIMEOUT_EXEMPT_PREFIXES):
+            response = await call_next(request)
+        else:
+            response = await asyncio.wait_for(call_next(request), timeout=REQUEST_TIMEOUT_SECONDS)
     except asyncio.TimeoutError:
         logger.error("Request timed out after %.1fs: %s %s", REQUEST_TIMEOUT_SECONDS, request.method, request.url.path)
         return JSONResponse({"detail": "Request timed out"}, status_code=504)
@@ -135,6 +139,8 @@ app.include_router(telemetry.router, prefix="/api/v1")
 app.include_router(chat.router, prefix="/api/v1")
 app.include_router(benchmark.router, prefix="/api/v1")
 app.include_router(auth.router, prefix="/api/v1")
+app.include_router(jobs.router, prefix="/api/v1")
+app.include_router(repos.router, prefix="/api/v1")
 
 # Direct alias routes for GitHub callbacks to prevent 404 regardless of URL prefix configured in GitHub App
 app.add_api_route("/github/callback", github.github_app_callback, methods=["GET"], include_in_schema=False)

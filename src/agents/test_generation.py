@@ -1,17 +1,31 @@
 """
-Test Generation Agent — given a Python file, extracts functions, generates
-pytest test cases, executes them in an isolated subprocess sandbox, and
-self-corrects test cases if stack trace errors occur until tests pass cleanly (TASK-E3).
+Test Generation Agent — extracts Python functions, generates pytest test cases,
+executes them in an isolated Docker sandbox, classifies failures safely, and
+refines only fixable test-code issues without masking implementation bugs (TASK-E3).
 """
 
+from __future__ import annotations
+
+import ast
+import concurrent.futures
+import logging
 import os
 import re
-import ollama
-from src.indexing.chunker import chunk_file
-from src.schema import Chunk
-from src.sandbox.runner import execute_tests_in_sandbox
+from typing import Any
 
-MODEL_NAME = "qwen2.5:7b"
+import ollama
+import requests
+
+from src.indexing.chunker import chunk_file
+from src.sandbox.runner import execute_tests_in_sandbox
+from src.schema import Chunk
+
+logger = logging.getLogger("ai_engineer.test_generation")
+
+MODEL_NAME = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
+GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+DEFAULT_LLM_TIMEOUT = float(os.getenv("TEST_GEN_LLM_TIMEOUT", "15"))
 
 
 def get_function_chunks(filepath: str) -> list[Chunk]:
@@ -22,50 +36,184 @@ def get_function_chunks(filepath: str) -> list[Chunk]:
 
 def _clean_code_output(text: str) -> str:
     """Extracts raw python code from markdown fenced code blocks if present."""
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
     match = re.search(r"```(?:python|py)?\n(.*?)```", text, re.DOTALL)
     if match:
         return match.group(1).strip()
-    # Strip backticks if single block
     lines = text.strip().splitlines()
-    filtered = [l for l in lines if not l.strip().startswith("```")]
+    filtered = [line for line in lines if not line.strip().startswith("```")]
     return "\n".join(filtered).strip()
 
 
-def generate_tests_for_function(func_code: str, func_name: str) -> str:
-    """Tool: sends one function's code to the LLM, asks for pytest test cases."""
-    prompt = f"""Write pytest test cases for this Python function. Cover:
-1. A normal/expected input case
-2. At least one edge case
+def validate_generated_test_code(test_code: str) -> tuple[bool, str | None]:
+    """
+    Validates that generated test code is non-empty, not a failure comment,
+    contains at least one pytest/unittest test definition, and parses as valid Python.
+    """
+    if not test_code or not test_code.strip():
+        return False, "Generated test code is empty."
+    stripped = test_code.strip()
+    if stripped.startswith("# Test generation failed:"):
+        return False, stripped.lstrip("# ").strip()
+    try:
+        tree = ast.parse(stripped)
+    except SyntaxError as err:
+        return False, f"Generated test code has a syntax error: {err}"
+
+    has_test = any(
+        (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"))
+        or (isinstance(node, ast.ClassDef) and node.name.startswith("Test"))
+        for node in ast.walk(tree)
+    )
+    if not has_test:
+        return False, "Generated code contains no pytest test_ functions or Test classes."
+    return True, None
+
+
+def _is_ollama_available_or_mocked() -> bool:
+    """Returns True if ollama.chat is mocked in tests or local Ollama daemon is reachable."""
+    if getattr(ollama.chat, "__module__", "").startswith("unittest.mock") or hasattr(
+        ollama.chat, "assert_called"
+    ):
+        return True
+    try:
+        resp = requests.get("http://localhost:11434/api/tags", timeout=0.5)
+        return resp.status_code == 200
+    except Exception:
+        return False
+
+
+def _call_ollama_with_timeout(prompt: str, timeout: float = DEFAULT_LLM_TIMEOUT) -> str:
+    def _invoke() -> Any:
+        return ollama.chat(
+            model=MODEL_NAME,
+            messages=[{"role": "user", "content": prompt}],
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(_invoke)
+        response = future.result(timeout=timeout)
+
+    if isinstance(response, dict):
+        return response.get("message", {}).get("content", "")
+    return getattr(getattr(response, "message", None), "content", str(response))
+
+
+def _call_groq_for_tests(prompt: str, timeout: float = DEFAULT_LLM_TIMEOUT) -> str | None:
+    api_key = (os.getenv("GROQ_API_KEY") or "").strip()
+    if not api_key:
+        return None
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    models = []
+    for candidate in (GROQ_MODEL, "openai/gpt-oss-120b", "openai/gpt-oss-20b"):
+        if candidate not in models:
+            models.append(candidate)
+    last_err = ""
+    for model_id in models:
+        payload = {
+            "model": model_id,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.1,
+        }
+        resp = requests.post(GROQ_API_URL, headers=headers, json=payload, timeout=timeout)
+        if resp.status_code == 200:
+            data = resp.json()
+            return data["choices"][0]["message"]["content"]
+        last_err = f"Groq API returned HTTP {resp.status_code}: {resp.text[:200]}"
+        if resp.status_code not in (404, 429):
+            break
+    raise RuntimeError(last_err)
+
+
+def _invoke_test_llm(prompt: str, timeout: float = DEFAULT_LLM_TIMEOUT) -> str:
+    """
+    Calls Ollama (when reachable or mocked) with Groq fallback and strict timeouts.
+    Raises RuntimeError if no LLM provider succeeds.
+    """
+    errors: list[str] = []
+
+    if _is_ollama_available_or_mocked():
+        try:
+            raw = _call_ollama_with_timeout(prompt, timeout=timeout)
+            cleaned = _clean_code_output(raw)
+            if cleaned:
+                return cleaned
+        except Exception as err:
+            errors.append(f"Ollama error: {err}")
+    else:
+        errors.append("Local Ollama daemon is not reachable on localhost:11434.")
+
+    groq_key = (os.getenv("GROQ_API_KEY") or "").strip()
+    if groq_key:
+        try:
+            raw = _call_groq_for_tests(prompt, timeout=timeout)
+            if raw:
+                cleaned = _clean_code_output(raw)
+                if cleaned:
+                    return cleaned
+        except Exception as err:
+            errors.append(f"Groq fallback error: {err}")
+
+    raise RuntimeError("; ".join(errors) if errors else "No LLM provider available for test generation.")
+
+
+def generate_tests_for_function(
+    func_code: str,
+    func_name: str,
+    context_notes: str = "",
+    llm_call_tracker: dict[str, int] | None = None,
+) -> str:
+    """
+    Tool: sends ONE original function's code (including its docstring/comments and name)
+    to the LLM and asks for pytest test cases.
+
+    INVARIANT: Test generation MUST inspect ONLY the original function source,
+    docstring/comments, and function name — NEVER patched_code or proposed fixes.
+    """
+    prefix_block = f"{context_notes}\n\n" if context_notes else ""
+    prompt = f"""{prefix_block}Write pytest unit test cases for this Python function to verify its intended specification/contract implied by its function name `{func_name}`, parameters, and docstring/comments — NOT by copying a potentially buggy implementation body.
+Important: The existing implementation below may contain a logic or semantic bug. Write assertions for what the function SHOULD do based on its name and docstring, so tests catch real bugs instead of validating buggy behavior.
+
+Cover:
+1. A normal/expected input case matching the intended behavior of `{func_name}`
+2. At least one edge case (zero, negative numbers, empty values, floats, etc.)
 3. At least one case that should raise an error, if applicable
 
-Function:
+Function `{func_name}`:
 ```python
 {func_code}
 ```
 
-Return only valid Python test code using pytest conventions (test_ prefixed functions), no explanation text."""
+Important constraints:
+- Do NOT write placeholder imports like `from your_module import ...` or `import target`; `{func_name}` is automatically imported into scope by the test runner.
+- Return only valid Python test code using pytest conventions (test_ prefixed functions), no explanation text."""
 
     try:
-        response = ollama.chat(
-            model=MODEL_NAME,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        if isinstance(response, dict):
-            raw = response.get("message", {}).get("content", "")
-        else:
-            raw = getattr(getattr(response, "message", None), "content", str(response))
-        return _clean_code_output(raw)
+        if llm_call_tracker is not None:
+            llm_call_tracker["count"] = llm_call_tracker.get("count", 0) + 1
+        return _invoke_test_llm(prompt)
     except Exception as e:
         return f"# Test generation failed: {e}"
 
 
 def refine_failing_tests(
-    func_code: str, func_name: str, failing_test_code: str, error_traceback: str
+    func_code: str,
+    func_name: str,
+    failing_test_code: str,
+    error_traceback: str,
+    llm_call_tracker: dict[str, int] | None = None,
 ) -> str:
-    """Sends failing test code + stack trace back to LLM to self-correct until tests pass."""
-    prompt = f"""The generated pytest code for function `{func_name}` failed during subprocess sandbox execution.
+    """
+    Sends failing test code + stack trace back to LLM to fix test-infrastructure
+    issues (imports, syntax, fixtures, call signatures) without altering valid assertions
+    to hide implementation bugs.
+    """
+    prompt = f"""The generated pytest code for function `{func_name}` failed during Docker sandbox execution due to a test-setup, syntax, import, or call-signature error.
 
-Function Source:
+Original Function Source:
 ```python
 {func_code}
 ```
@@ -80,88 +228,1068 @@ Sandbox Error Traceback:
 {error_traceback}
 ```
 
-Please fix the test code so that all pytest assertions pass cleanly without errors.
+Fix ONLY the test setup, imports, syntax, fixtures, or function call signature so the test executes properly.
+Do NOT weaken or alter expected behavior assertions just to make a buggy implementation pass.
 Return ONLY valid Python test code, no explanation text."""
 
     try:
-        response = ollama.chat(
-            model=MODEL_NAME,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        if isinstance(response, dict):
-            raw = response.get("message", {}).get("content", "")
-        else:
-            raw = getattr(getattr(response, "message", None), "content", str(response))
-        return _clean_code_output(raw)
-    except Exception as e:
+        if llm_call_tracker is not None:
+            llm_call_tracker["count"] = llm_call_tracker.get("count", 0) + 1
+        return _invoke_test_llm(prompt)
+    except Exception:
         return failing_test_code
 
 
-def analyze_and_generate(filepath: str, max_attempts: int = 3) -> dict:
+def _extract_context_notes(
+    func_name: str,
+    bug_context: dict[str, Any] | None = None,
+    security_context: dict[str, Any] | None = None,
+) -> str:
+    notes: list[str] = []
+    if bug_context:
+        raw = str((bug_context.get("details") or {}).get("raw_findings") or "")
+        summary = str(bug_context.get("summary") or "")
+        if func_name in raw or func_name in summary:
+            notes.append(f"Bug detector flagged potential issues near `{func_name}`.")
+    if security_context:
+        scorecard = (security_context.get("details") or {}).get("scorecard") or {}
+        vulns = scorecard.get("vulnerabilities") or []
+        if vulns:
+            notes.append(f"Security auditor reported {len(vulns)} vulnerability finding(s) in this file.")
+    return " ".join(notes)
+
+
+def classify_sandbox_failure(
+    func_name: str,
+    source_filepath: str,
+    test_code: str,
+    sandbox_res: dict[str, Any],
+    bug_context: dict[str, Any] | None = None,
+    security_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """
-    Public entry point. Extracts functions from file, generates pytest tests,
-    executes them live in isolated subprocess sandbox, and self-corrects on failure.
+    Deterministically classifies sandbox test outcomes into:
+      - passed: tests actually ran in Docker container and passed (exit_code == 0, passed_count > 0)
+      - generation_error: invalid/unparseable or missing test code before execution
+      - timeout: container execution timed out
+      - sandbox_error: Docker unavailable, image failure, or container not executed
+      - test_code_error: syntax/import/collection/signature error in the generated test itself (refinable)
+      - possible_implementation_bug: runtime crash in source file or assertion failure corroborated by findings
+      - ambiguous_assertion_failure: assertion failure without an external ground-truth oracle
+    """
+    status = str(sandbox_res.get("status", "ERROR")).upper()
+    exit_code = int(sandbox_res.get("exit_code", -1))
+    passed_count = int(sandbox_res.get("passed_count", 0) or 0)
+    failed_count = int(sandbox_res.get("failed_count", 0) or 0)
+    executed_in_container = bool(sandbox_res.get("executed_in_container", False))
+    combined = "\n".join(
+        str(x)
+        for x in (
+            sandbox_res.get("error_traceback") or "",
+            sandbox_res.get("stdout") or "",
+            sandbox_res.get("stderr") or "",
+        )
+    )
+
+    is_valid, valid_err = validate_generated_test_code(test_code)
+    if not is_valid:
+        return {
+            "classification": "generation_error",
+            "refinable": False,
+            "reason": valid_err or "Invalid generated test code.",
+        }
+
+    if status == "PASSED" and executed_in_container and exit_code == 0 and passed_count > 0:
+        return {
+            "classification": "passed",
+            "refinable": False,
+            "reason": f"{passed_count} test(s) passed inside the Docker sandbox.",
+        }
+
+    if status == "TIMEOUT":
+        return {
+            "classification": "timeout",
+            "refinable": False,
+            "reason": sandbox_res.get("error_traceback") or "Docker sandbox execution timed out.",
+        }
+
+    if not executed_in_container or exit_code < 0:
+        return {
+            "classification": "sandbox_error",
+            "refinable": False,
+            "reason": sandbox_res.get("stderr") or sandbox_res.get("error_traceback") or "Container did not execute.",
+        }
+
+    source_basename = os.path.basename(source_filepath)
+    source_stem = os.path.splitext(source_basename)[0]
+    test_filename = f"test_{source_stem}.py"
+
+    # Detect missing third-party or sibling project dependencies before classifying as test_code_error
+    missing_mod_match = re.search(r"No module named ['\"]([^'\"]+)['\"]", combined)
+    if not missing_mod_match:
+        missing_mod_match = re.search(
+            r"cannot import name ['\"][^'\"]+['\"] from ['\"]([^'\"]+)['\"]",
+            combined,
+        )
+    if missing_mod_match and ("ModuleNotFoundError" in combined or "ImportError" in combined):
+        missing_module = missing_mod_match.group(1)
+        root_module = missing_module.split(".")[0]
+        if root_module not in (source_stem, f"test_{source_stem}"):
+            return {
+                "classification": "dependency_unavailable",
+                "refinable": False,
+                "missing_module": missing_module,
+                "reason": (
+                    f"Dependency not available in sandbox: missing module '{missing_module}'. "
+                    "Not retrying test refinement to preserve sandbox isolation."
+                ),
+            }
+
+    # Pytest collection / usage / syntax / import / missing-tests errors -> test code problem
+    test_infra_markers = (
+        "SyntaxError",
+        "IndentationError",
+        "TabError",
+        "ModuleNotFoundError",
+        "ImportError",
+        "NameError",
+        "FixtureLookupError",
+        "collected 0 items",
+        "ERROR collecting",
+    )
+    signature_error_markers = (
+        "missing 1 required positional argument",
+        "missing ",
+        "positional argument",
+        "unexpected keyword argument",
+        "takes 0 positional arguments",
+    )
+
+    if exit_code in (2, 3, 4, 5) or any(m in combined for m in test_infra_markers):
+        return {
+            "classification": "test_code_error",
+            "refinable": True,
+            "reason": "Generated test failed to compile, import, collect, or reference valid symbols.",
+        }
+
+    if "TypeError:" in combined and any(m in combined for m in signature_error_markers):
+        return {
+            "classification": "test_code_error",
+            "refinable": True,
+            "reason": "Generated test called the target function with an incompatible signature.",
+        }
+
+    # Distinguish whether an exception originated in the source file vs an AssertionError in test file
+    is_assertion_failure = "AssertionError" in combined or bool(
+        re.search(r"^\s*E\s+assert\b", combined, re.MULTILINE)
+    )
+    source_exception = (
+        bool(re.search(rf"(?:^|[\s/\\]){re.escape(source_basename)}:\d+:", combined, re.MULTILINE))
+        and not is_assertion_failure
+    )
+    has_static_bug_evidence = False
+    if bug_context:
+        raw_findings = str((bug_context.get("details") or {}).get("raw_findings") or "")
+        if "ISSUE " in raw_findings and (func_name in raw_findings or not func_name):
+            has_static_bug_evidence = True
+    if security_context:
+        sec_scorecard = (security_context.get("details") or {}).get("scorecard") or {}
+        if sec_scorecard.get("vulnerabilities"):
+            has_static_bug_evidence = True
+
+    if source_exception or (failed_count > 0 and has_static_bug_evidence):
+        return {
+            "classification": "possible_implementation_bug",
+            "refinable": False,
+            "reason": (
+                f"Possible implementation bug in `{func_name}`: test executed in Docker and failed "
+                f"with {'a runtime exception in source code' if source_exception else 'an assertion failure corroborated by static findings'}. "
+                "Preserving test without rewriting assertions."
+            ),
+        }
+
+    if test_filename in combined or "AssertionError" in combined or status == "FAILED":
+        return {
+            "classification": "ambiguous_assertion_failure",
+            "refinable": False,
+            "reason": (
+                f"Test for `{func_name}` failed on an assertion without an external behavioral oracle. "
+                "Cannot reliably verify whether the generated expectation or the source implementation is wrong; "
+                "not rewriting assertions to force a pass."
+            ),
+        }
+
+    return {
+        "classification": "sandbox_error",
+        "refinable": False,
+        "reason": sandbox_res.get("error_traceback") or "Unexpected sandbox execution error.",
+    }
+
+
+def generate_test_suite_for_file(
+    filepath: str,
+    bug_context: dict[str, Any] | None = None,
+    security_context: dict[str, Any] | None = None,
+    llm_call_tracker: dict[str, int] | None = None,
+    context_prefix: str = "",
+) -> dict[str, Any]:
+    """
+    Single-pass test generation for all Python functions in the ORIGINAL `filepath`.
+    INVARIANT: Never reads or receives patched_code; generates tests from original
+    function source, docstring/comments, and function name only.
     """
     if not os.path.exists(filepath):
         return {
-            "agent_name": "test_generation",
+            "status": "ERROR",
+            "filepath": filepath,
+            "language": "unknown",
+            "function_count": 0,
+            "per_function": {},
+            "function_code": {},
+            "generation_errors": {"_file": f"File non-existent: {filepath}"},
             "summary": f"File non-existent: {filepath}",
-            "details": {"filepath": filepath},
-            "confidence": 0.0,
+        }
+
+    ext = os.path.splitext(filepath)[1].lower()
+    if ext != ".py":
+        return {
+            "status": "SKIPPED",
+            "filepath": filepath,
+            "language": ext.lstrip(".") or "unknown",
+            "function_count": 0,
+            "per_function": {},
+            "function_code": {},
+            "generation_errors": {},
+            "summary": f"Test generation skipped: only Python (.py) files are supported for pytest execution (got '{ext or 'none'}').",
         }
 
     try:
         functions = get_function_chunks(filepath)
     except Exception as e:
         return {
-            "agent_name": "test_generation",
+            "status": "ERROR",
+            "filepath": filepath,
+            "language": "python",
+            "function_count": 0,
+            "per_function": {},
+            "function_code": {},
+            "generation_errors": {"_chunker": f"Failed to extract functions: {e}"},
             "summary": f"Failed to extract functions: {e}",
-            "details": {"filepath": filepath},
-            "confidence": 0.0,
         }
 
     if not functions:
         return {
-            "agent_name": "test_generation",
-            "summary": f"No functions found in {filepath}.",
-            "details": {"filepath": filepath},
-            "confidence": 1.0,
+            "status": "SKIPPED",
+            "filepath": filepath,
+            "language": "python",
+            "function_count": 0,
+            "per_function": {},
+            "function_code": {},
+            "generation_errors": {},
+            "summary": f"No functions found in {filepath}; skipping test generation.",
         }
 
-    all_verified_tests = []
-    per_function_results = {}
-    sandbox_results = {}
-    passed_funcs = 0
+    per_function: dict[str, str] = {}
+    function_code: dict[str, str] = {}
+    generation_errors: dict[str, str] = {}
 
     for func in functions:
+        function_code[func.name] = func.code
+        # Generate strictly from original func.code (including docstrings/comments) & func.name
+        generated = generate_tests_for_function(
+            func.code,
+            func.name,
+            context_notes=context_prefix,
+            llm_call_tracker=llm_call_tracker,
+        )
+        is_valid, err_msg = validate_generated_test_code(generated)
+        per_function[func.name] = generated
+        if not is_valid:
+            generation_errors[func.name] = err_msg or "Invalid test code generated."
+
+    if len(generation_errors) == len(functions):
+        gen_status = "ERROR"
+    elif generation_errors:
+        gen_status = "PARTIAL_ERROR"
+    else:
+        gen_status = "GENERATED"
+
+    return {
+        "status": gen_status,
+        "filepath": filepath,
+        "language": "python",
+        "function_count": len(functions),
+        "per_function": per_function,
+        "function_code": function_code,
+        "generation_errors": generation_errors,
+        "summary": _format_test_summary(per_function, {}, generation_errors),
+    }
+
+
+def _format_test_summary(
+    per_function: dict[str, str],
+    sandbox_results: dict[str, dict[str, Any]],
+    generation_errors: dict[str, str] | None = None,
+) -> str:
+    generation_errors = generation_errors or {}
+    blocks: list[str] = []
+    for func_name, code in per_function.items():
+        if func_name in generation_errors:
+            blocks.append(f"# Test generation error for {func_name}: {generation_errors[func_name]}\n{code}")
+        else:
+            sres = sandbox_results.get(func_name)
+            if sres and sres.get("status") == "PASSED" and sres.get("executed_in_container"):
+                blocks.append(f"# Verified pytest suite for {func_name}\n{code}")
+            elif sres:
+                blocks.append(f"# Unverified test suite for {func_name} (Status: {sres.get('status')})\n{code}")
+            else:
+                blocks.append(f"# Generated pytest suite for {func_name} (Pending sandbox)\n{code}")
+    return "\n\n".join(blocks) if blocks else "No tests generated."
+
+
+def execute_generated_suites_in_sandbox(
+    filepath: str,
+    per_function_tests: dict[str, str],
+    generation_errors: dict[str, str] | None = None,
+    timeout_seconds: int = 30,
+    sandbox_filename: str | None = None,
+    repo_root: str | None = None,
+    target_relpath: str | None = None,
+    dependency_files: list[str] | None = None,
+) -> dict[str, Any]:
+    """
+    Executes valid generated test suites in Docker sandbox once per function and
+    returns an aggregated execution report.
+    """
+    generation_errors = generation_errors or {}
+
+    if not per_function_tests:
+        return {
+            "status": "SKIPPED",
+            "exit_code": 0,
+            "passed_count": 0,
+            "failed_count": 0,
+            "duration": 0.0,
+            "stdout": "",
+            "stderr": "",
+            "error_traceback": None,
+            "executed_in_container": False,
+            "cleanup_verified": True,
+            "per_function": {},
+        }
+
+    per_func_sandbox: dict[str, dict[str, Any]] = {}
+    total_passed = 0
+    total_failed = 0
+    total_duration = 0.0
+    stdout_parts: list[str] = []
+    stderr_parts: list[str] = []
+    tracebacks: list[str] = []
+    any_executed_in_container = False
+    all_cleanups_verified = True
+    any_infra_error = False
+    statuses: list[str] = []
+    last_exit_code = 0
+
+    for func_name, test_code in per_function_tests.items():
+        if func_name in generation_errors:
+            err = generation_errors[func_name]
+            sres = {
+                "status": "ERROR",
+                "exit_code": -1,
+                "passed_count": 0,
+                "failed_count": 0,
+                "duration": 0.0,
+                "stdout": "",
+                "stderr": err,
+                "error_traceback": err,
+                "executed_in_container": False,
+                "cleanup_verified": True,
+            }
+        else:
+            sb_kwargs: dict[str, Any] = {
+                "timeout_seconds": timeout_seconds,
+                "sandbox_filename": sandbox_filename,
+            }
+            if repo_root:
+                sb_kwargs["repo_root"] = repo_root
+            if target_relpath:
+                sb_kwargs["target_relpath"] = target_relpath
+            if dependency_files:
+                sb_kwargs["dependency_files"] = dependency_files
+            sres = execute_tests_in_sandbox(
+                filepath,
+                test_code,
+                **sb_kwargs,
+            )
+
+        per_func_sandbox[func_name] = sres
+        if sres.get("is_infra_error"):
+            any_infra_error = True
+        statuses.append(str(sres.get("status", "ERROR")))
+        total_passed += int(sres.get("passed_count", 0) or 0)
+        total_failed += int(sres.get("failed_count", 0) or 0)
+        total_duration += float(sres.get("duration", 0.0) or 0.0)
+        if sres.get("executed_in_container"):
+            any_executed_in_container = True
+        if sres.get("cleanup_verified") is False:
+            all_cleanups_verified = False
+        if sres.get("exit_code", 0) != 0:
+            last_exit_code = int(sres.get("exit_code", -1))
+        if sres.get("stdout"):
+            stdout_parts.append(f"[{func_name}]\n{sres['stdout'].strip()}")
+        if sres.get("stderr"):
+            stderr_parts.append(f"[{func_name}] {sres['stderr'].strip()}")
+        if sres.get("error_traceback"):
+            tracebacks.append(f"[{func_name}]\n{sres['error_traceback'].strip()}")
+
+    if "TIMEOUT" in statuses:
+        agg_status = "TIMEOUT"
+    elif "ERROR" in statuses and not any_executed_in_container:
+        agg_status = "ERROR"
+    elif "FAILED" in statuses:
+        agg_status = "FAILED"
+    elif "ERROR" in statuses:
+        agg_status = "ERROR"
+    elif statuses and all(s == "PASSED" for s in statuses) and any_executed_in_container and total_passed > 0:
+        agg_status = "PASSED"
+    else:
+        agg_status = "ERROR"
+
+    return {
+        "status": agg_status,
+        "exit_code": 0 if agg_status == "PASSED" else last_exit_code,
+        "passed_count": total_passed,
+        "failed_count": total_failed,
+        "duration": round(total_duration, 3),
+        "stdout": "\n\n".join(stdout_parts),
+        "stderr": "\n".join(stderr_parts),
+        "error_traceback": "\n\n".join(tracebacks) if tracebacks else None,
+        "executed_in_container": any_executed_in_container,
+        "cleanup_verified": all_cleanups_verified,
+        "is_infra_error": any_infra_error,
+        "per_function": per_func_sandbox,
+    }
+
+
+def analyze_test_execution_results(
+    filepath: str,
+    test_generation_state: dict[str, Any],
+    sandbox_results: dict[str, Any],
+    bug_context: dict[str, Any] | None = None,
+    security_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Analyzes sandbox execution results and classifies failures safely.
+    Distinguishes test-code errors from possible implementation bugs and ambiguous
+    assertion failures without falsifying pass counts.
+    """
+    gen_status = test_generation_state.get("status", "ERROR")
+    per_function = test_generation_state.get("per_function") or {}
+    gen_errors = test_generation_state.get("generation_errors") or {}
+    per_func_sandbox = sandbox_results.get("per_function") or {}
+
+    if gen_status == "SKIPPED":
+        return {
+            "verdict": "skipped",
+            "failure_classification": "skipped",
+            "per_function": {},
+            "refinable_functions": [],
+            "possible_bug_functions": [],
+            "ambiguous_functions": [],
+            "requires_manual_review": False,
+            "summary": test_generation_state.get("summary", "Test execution skipped."),
+        }
+
+    if gen_status == "ERROR" and not per_function:
+        return {
+            "verdict": "generation_error",
+            "failure_classification": "generation_error",
+            "per_function": {},
+            "refinable_functions": [],
+            "possible_bug_functions": [],
+            "ambiguous_functions": [],
+            "requires_manual_review": True,
+            "summary": test_generation_state.get("summary", "Test generation failed."),
+        }
+
+    per_func_analysis: dict[str, dict[str, Any]] = {}
+    refinable_functions: list[str] = []
+    possible_bug_functions: list[str] = []
+    ambiguous_functions: list[str] = []
+    dependency_unavailable_functions: list[str] = []
+    missing_modules: list[str] = []
+    has_timeout = False
+    has_sandbox_error = False
+    has_gen_error = False
+    passed_funcs = 0
+
+    for func_name, test_code in per_function.items():
+        if func_name in gen_errors:
+            info = {
+                "classification": "generation_error",
+                "refinable": False,
+                "reason": gen_errors[func_name],
+            }
+            has_gen_error = True
+        else:
+            sres = per_func_sandbox.get(func_name, {})
+            info = classify_sandbox_failure(
+                func_name=func_name,
+                source_filepath=filepath,
+                test_code=test_code,
+                sandbox_res=sres,
+                bug_context=bug_context,
+                security_context=security_context,
+            )
+            cls = info["classification"]
+            if cls == "passed":
+                passed_funcs += 1
+            elif cls == "test_code_error":
+                refinable_functions.append(func_name)
+            elif cls == "dependency_unavailable":
+                dependency_unavailable_functions.append(func_name)
+                mod = info.get("missing_module")
+                if mod and mod not in missing_modules:
+                    missing_modules.append(mod)
+            elif cls == "possible_implementation_bug":
+                possible_bug_functions.append(func_name)
+            elif cls == "ambiguous_assertion_failure":
+                ambiguous_functions.append(func_name)
+            elif cls == "timeout":
+                has_timeout = True
+            elif cls in ("sandbox_error",):
+                has_sandbox_error = True
+            elif cls == "generation_error":
+                has_gen_error = True
+
+        per_func_analysis[func_name] = info
+
+    total_funcs = len(per_function)
+    executed_in_container = bool(sandbox_results.get("executed_in_container", False))
+
+    if has_timeout:
+        verdict = "timeout"
+        top_class = "timeout"
+        summary = "Docker sandbox execution timed out; container was terminated and cleaned up."
+    elif has_sandbox_error and not executed_in_container:
+        verdict = "sandbox_error"
+        top_class = "sandbox_error"
+        summary = sandbox_results.get("stderr") or "Docker sandbox execution could not run."
+    elif possible_bug_functions:
+        verdict = "possible_implementation_bug"
+        top_class = "possible_implementation_bug"
+        summary = (
+            f"Possible implementation bug detected in {', '.join(possible_bug_functions)}; "
+            "failing tests were preserved without rewriting assertions."
+        )
+    elif dependency_unavailable_functions:
+        verdict = "dependency_unavailable"
+        top_class = "dependency_unavailable"
+        mods_text = ", ".join(missing_modules) if missing_modules else "external dependency"
+        summary = (
+            f"Dependency not available in sandbox ({mods_text}) for "
+            f"{', '.join(dependency_unavailable_functions)}."
+        )
+    elif refinable_functions:
+        verdict = "test_code_error"
+        top_class = "test_code_error"
+        summary = f"Test syntax/import/signature issue in {', '.join(refinable_functions)}."
+    elif ambiguous_functions:
+        verdict = "ambiguous_assertion_failure"
+        top_class = "ambiguous_assertion_failure"
+        summary = (
+            f"Assertion failure in {', '.join(ambiguous_functions)} without an external oracle; "
+            "requires manual review."
+        )
+    elif has_gen_error or has_sandbox_error:
+        verdict = "generation_error" if (has_gen_error and not has_sandbox_error) else "sandbox_error"
+        top_class = verdict
+        summary = (
+            "Test generation failed before container execution."
+            if verdict == "generation_error"
+            else "Docker sandbox execution encountered errors."
+        )
+    elif total_funcs > 0 and passed_funcs == total_funcs and executed_in_container:
+        verdict = "passed"
+        top_class = "passed"
+        summary = (
+            f"All {sandbox_results.get('passed_count', 0)} generated test(s) across "
+            f"{passed_funcs}/{total_funcs} function(s) passed inside the Docker sandbox."
+        )
+    else:
+        verdict = "error"
+        top_class = "sandbox_error"
+        summary = "Tests did not execute cleanly in Docker."
+
+    return {
+        "verdict": verdict,
+        "failure_classification": top_class,
+        "per_function": per_func_analysis,
+        "refinable_functions": refinable_functions,
+        "dependency_unavailable_functions": dependency_unavailable_functions,
+        "missing_modules": missing_modules,
+        "possible_bug_functions": possible_bug_functions,
+        "ambiguous_functions": ambiguous_functions,
+        "passed_functions": passed_funcs,
+        "total_functions": total_funcs,
+        "requires_manual_review": bool(
+            refinable_functions
+            or dependency_unavailable_functions
+            or possible_bug_functions
+            or ambiguous_functions
+            or has_timeout
+            or has_sandbox_error
+            or has_gen_error
+        ),
+        "summary": summary,
+    }
+
+
+def _function_flagged_by_detect(func_name: str, bug_context: dict[str, Any] | None) -> bool:
+    if not bug_context:
+        return False
+    details = bug_context.get("details") or {}
+    for fix in details.get("proposed_fixes") or []:
+        if isinstance(fix, dict) and str(fix.get("function", "")).strip() == func_name:
+            return True
+    raw_findings = str(details.get("raw_findings") or "")
+    return "ISSUE " in raw_findings and func_name in raw_findings
+
+
+def _extract_failing_test_names(traceback_text: str) -> list[str]:
+    names = re.findall(r"(test_[A-Za-z0-9_]+)", traceback_text or "")
+    seen: list[str] = []
+    for n in names:
+        if n not in seen:
+            seen.append(n)
+    return seen
+
+
+def analyze_dual_sandbox_results(
+    filepath: str,
+    test_generation_state: dict[str, Any],
+    sandbox_results_original: dict[str, Any],
+    sandbox_results_patched: dict[str, Any] | None = None,
+    patch_status: str = "no_fix_proposed",
+    bug_context: dict[str, Any] | None = None,
+    security_context: dict[str, Any] | None = None,
+    security_diff: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Deterministic combined-evidence classifier comparing original vs patched Docker runs.
+    Never uses an LLM to assign test-vs-code blame and never rewrites assertions.
+    """
+    if sandbox_results_original.get("is_infra_error") or (
+        sandbox_results_patched and sandbox_results_patched.get("is_infra_error")
+    ):
+        return {
+            "verdict": "error",
+            "classification": "infra_error",
+            "failure_classification": "infra_error",
+            "fix_status": "unverified",
+            "loop_target": None,
+            "repair_feedback": None,
+            "per_function": {},
+            "refinable_functions": [],
+            "dependency_unavailable_functions": [],
+            "missing_modules": [],
+            "possible_bug_functions": [],
+            "ambiguous_functions": [],
+            "passed_functions": 0,
+            "total_functions": len(test_generation_state.get("per_function") or {}),
+            "requires_manual_review": True,
+            "summary": sandbox_results_original.get("stderr")
+            or (sandbox_results_patched or {}).get("stderr")
+            or "Sandbox backend unavailable (infra error).",
+        }
+
+    if patch_status != "applied" or not sandbox_results_patched:
+        single = analyze_test_execution_results(
+            filepath=filepath,
+            test_generation_state=test_generation_state,
+            sandbox_results=sandbox_results_original,
+            bug_context=bug_context,
+            security_context=security_context,
+        )
+        verdict = single["verdict"]
+        if patch_status == "not_applicable":
+            fix_status = "not_applicable"
+        elif patch_status == "no_fix_proposed":
+            fix_status = "no_fix_proposed"
+        else:
+            fix_status = "unverified"
+
+        return {
+            **single,
+            "classification": verdict,
+            "fix_status": fix_status,
+            "loop_target": "generate_tests" if single.get("refinable_functions") else None,
+            "repair_feedback": None,
+        }
+
+    gen_status = test_generation_state.get("status", "ERROR")
+    per_function = test_generation_state.get("per_function") or {}
+    gen_errors = test_generation_state.get("generation_errors") or {}
+
+    if gen_status == "SKIPPED":
+        return {
+            "verdict": "skipped",
+            "classification": "skipped",
+            "failure_classification": "skipped",
+            "fix_status": "unverified",
+            "loop_target": None,
+            "repair_feedback": None,
+            "per_function": {},
+            "refinable_functions": [],
+            "dependency_unavailable_functions": [],
+            "missing_modules": [],
+            "possible_bug_functions": [],
+            "ambiguous_functions": [],
+            "passed_functions": 0,
+            "total_functions": 0,
+            "requires_manual_review": False,
+            "summary": test_generation_state.get("summary", "Test execution skipped."),
+        }
+
+    if gen_status == "ERROR" and not per_function:
+        return {
+            "verdict": "generation_error",
+            "classification": "generation_error",
+            "failure_classification": "generation_error",
+            "fix_status": "unverified",
+            "loop_target": None,
+            "repair_feedback": None,
+            "per_function": {},
+            "refinable_functions": [],
+            "dependency_unavailable_functions": [],
+            "missing_modules": [],
+            "possible_bug_functions": [],
+            "ambiguous_functions": [],
+            "passed_functions": 0,
+            "total_functions": 0,
+            "requires_manual_review": True,
+            "summary": test_generation_state.get("summary", "Test generation failed."),
+        }
+
+    orig_per_func = sandbox_results_original.get("per_function") or {}
+    patch_per_func = sandbox_results_patched.get("per_function") or {}
+    has_new_high_crit = bool((security_diff or {}).get("has_new_high_or_critical", False))
+
+    per_func_analysis: dict[str, dict[str, Any]] = {}
+    refinable_functions: list[str] = []
+    dep_unavail_functions: list[str] = []
+    missing_modules: list[str] = []
+    regression_functions: list[str] = []
+    insufficient_functions: list[str] = []
+    ambiguous_functions: list[str] = []
+    verified_functions: list[str] = []
+    no_regression_functions: list[str] = []
+    feedback_lines: list[str] = []
+
+    has_timeout = False
+    has_sandbox_error = False
+    has_gen_error = False
+
+    for func_name, test_code in per_function.items():
+        if func_name in gen_errors:
+            has_gen_error = True
+            per_func_analysis[func_name] = {
+                "classification": "generation_error",
+                "refinable": False,
+                "reason": gen_errors[func_name],
+            }
+            continue
+
+        orig_res = orig_per_func.get(func_name, {})
+        patch_res = patch_per_func.get(func_name, {})
+
+        orig_cls = classify_sandbox_failure(
+            func_name, filepath, test_code, orig_res, bug_context, security_context
+        )
+        patch_cls = classify_sandbox_failure(
+            func_name, filepath, test_code, patch_res, bug_context, security_context
+        )
+
+        # 1. Timeout / Sandbox infra errors in either run
+        if orig_cls["classification"] == "timeout" or patch_cls["classification"] == "timeout":
+            has_timeout = True
+            per_func_analysis[func_name] = {
+                "classification": "timeout",
+                "refinable": False,
+                "reason": "Sandbox execution timed out.",
+            }
+            continue
+        if orig_cls["classification"] == "sandbox_error" or patch_cls["classification"] == "sandbox_error":
+            has_sandbox_error = True
+            per_func_analysis[func_name] = {
+                "classification": "sandbox_error",
+                "refinable": False,
+                "reason": orig_cls["reason"] if orig_cls["classification"] == "sandbox_error" else patch_cls["reason"],
+            }
+            continue
+
+        # 2. Dependency unavailable in either run
+        for c in (orig_cls, patch_cls):
+            if c["classification"] == "dependency_unavailable":
+                dep_unavail_functions.append(func_name)
+                mod = c.get("missing_module")
+                if mod and mod not in missing_modules:
+                    missing_modules.append(mod)
+                per_func_analysis[func_name] = c
+                break
+        if func_name in per_func_analysis:
+            continue
+
+        # 3. Collection/syntax/import/signature error in test (either run) -> broken_test
+        if orig_cls["classification"] == "test_code_error" or patch_cls["classification"] == "test_code_error":
+            refinable_functions.append(func_name)
+            per_func_analysis[func_name] = {
+                "classification": "broken_test",
+                "refinable": True,
+                "reason": orig_cls["reason"] if orig_cls["classification"] == "test_code_error" else patch_cls["reason"],
+            }
+            continue
+
+        orig_passed = orig_res.get("status") == "PASSED" and orig_res.get("executed_in_container") and (orig_res.get("passed_count", 0) or 0) > 0
+        patch_passed = patch_res.get("status") == "PASSED" and patch_res.get("executed_in_container") and (patch_res.get("passed_count", 0) or 0) > 0
+        orig_failed = orig_res.get("status") == "FAILED" and orig_res.get("executed_in_container")
+        patch_failed = patch_res.get("status") == "FAILED" and patch_res.get("executed_in_container")
+
+        # 4. Dual-run behavioral matrix
+        if orig_failed and patch_passed:
+            verified_functions.append(func_name)
+            per_func_analysis[func_name] = {
+                "classification": "fix_verified",
+                "refinable": False,
+                "reason": f"Original failed and patched passed ({patch_res.get('passed_count', 0)} test(s)) inside Docker.",
+            }
+        elif orig_passed and patch_passed:
+            no_regression_functions.append(func_name)
+            per_func_analysis[func_name] = {
+                "classification": "fix_no_regression",
+                "refinable": False,
+                "reason": "Both original and patched code passed generated tests (no regression, bug not demonstrated by tests).",
+            }
+        elif orig_passed and patch_failed:
+            regression_functions.append(func_name)
+            tb = patch_res.get("error_traceback") or patch_res.get("stdout") or patch_res.get("stderr") or "Patched test failed"
+            failing_tests = _extract_failing_test_names(tb)
+            feedback_lines.append(
+                f"Regression in `{func_name}` (failing test(s): {', '.join(failing_tests) or 'unknown'}):\n{tb}"
+            )
+            per_func_analysis[func_name] = {
+                "classification": "fix_regression",
+                "refinable": False,
+                "failing_tests": failing_tests,
+                "reason": f"Original passed but patched failed ({', '.join(failing_tests) or 'assertion/runtime failure'}).",
+            }
+        elif orig_failed and patch_failed:
+            tb = patch_res.get("error_traceback") or patch_res.get("stdout") or patch_res.get("stderr") or "Both failed"
+            failing_tests = _extract_failing_test_names(tb)
+            if _function_flagged_by_detect(func_name, bug_context):
+                insufficient_functions.append(func_name)
+                feedback_lines.append(
+                    f"Fix insufficient for flagged function `{func_name}` (failing test(s): {', '.join(failing_tests) or 'unknown'}):\n{tb}"
+                )
+                per_func_analysis[func_name] = {
+                    "classification": "fix_insufficient",
+                    "refinable": False,
+                    "failing_tests": failing_tests,
+                    "reason": f"Flagged function `{func_name}` still fails tests after patching.",
+                }
+            else:
+                ambiguous_functions.append(func_name)
+                per_func_analysis[func_name] = {
+                    "classification": "ambiguous_failure",
+                    "refinable": False,
+                    "failing_tests": failing_tests,
+                    "reason": f"Both original and patched failed for `{func_name}`, which was not flagged by detect; no external oracle.",
+                }
+        else:
+            has_sandbox_error = True
+            per_func_analysis[func_name] = {
+                "classification": "sandbox_error",
+                "refinable": False,
+                "reason": "Incomplete container execution across original/patched runs.",
+            }
+
+    total_funcs = len(per_function)
+    both_ran = bool(
+        sandbox_results_original.get("executed_in_container")
+        and sandbox_results_patched.get("executed_in_container")
+    )
+
+    if has_timeout:
+        classification = "timeout"
+        fix_status = "unverified"
+        loop_target = None
+        summary = "Docker sandbox execution timed out; container was terminated and cleaned up."
+    elif has_sandbox_error and not both_ran:
+        classification = "sandbox_error"
+        fix_status = "unverified"
+        loop_target = None
+        summary = "Docker sandbox execution failed before completing original and patched runs."
+    elif dep_unavail_functions:
+        classification = "dependency_unavailable"
+        fix_status = "unverified"
+        loop_target = None
+        mods_text = ", ".join(missing_modules) if missing_modules else "external dependency"
+        summary = f"Dependency not available in sandbox ({mods_text}) for {', '.join(dep_unavail_functions)}."
+    elif refinable_functions:
+        classification = "broken_test"
+        fix_status = "unverified"
+        loop_target = "generate_tests"
+        summary = f"Generated test has syntax/import/signature error for {', '.join(refinable_functions)}."
+    elif regression_functions:
+        classification = "fix_regression"
+        fix_status = "rejected"
+        loop_target = "detect"
+        summary = f"Patched code introduced a test regression in {', '.join(regression_functions)}."
+    elif insufficient_functions:
+        classification = "fix_insufficient"
+        fix_status = "unverified"
+        loop_target = "detect"
+        summary = f"Patch did not resolve failing tests for flagged function(s): {', '.join(insufficient_functions)}."
+    elif ambiguous_functions:
+        classification = "ambiguous_failure"
+        fix_status = "unverified"
+        loop_target = None
+        summary = f"Original and patched both failed for {', '.join(ambiguous_functions)} without detect evidence; manual review required."
+    elif has_new_high_crit:
+        classification = "fix_security_regression"
+        fix_status = "rejected"
+        loop_target = None
+        summary = "Patch introduced new HIGH/CRITICAL security finding(s) and cannot be marked verified."
+    elif has_gen_error or has_sandbox_error:
+        classification = "generation_error" if has_gen_error else "sandbox_error"
+        fix_status = "unverified"
+        loop_target = None
+        summary = "Test generation or sandbox execution encountered errors."
+    elif verified_functions and both_ran and (sandbox_results_patched.get("passed_count", 0) or 0) > 0:
+        classification = "fix_verified"
+        fix_status = "verified"
+        loop_target = None
+        summary = (
+            f"Fix verified: original failed and patched passed ({sandbox_results_patched.get('passed_count', 0)} test(s)) "
+            "inside Docker with no new high/critical security findings."
+        )
+    elif no_regression_functions and both_ran and (sandbox_results_patched.get("passed_count", 0) or 0) > 0:
+        classification = "fix_no_regression"
+        fix_status = "no_regression"
+        loop_target = None
+        summary = "Both original and patched code passed tests (no regression detected; bug was not reproduced by tests)."
+    else:
+        classification = "sandbox_error"
+        fix_status = "unverified"
+        loop_target = None
+        summary = "Unable to verify fix across Docker container runs."
+
+    return {
+        "verdict": classification,
+        "classification": classification,
+        "failure_classification": classification,
+        "fix_status": fix_status,
+        "loop_target": loop_target,
+        "repair_feedback": "\n\n".join(feedback_lines) if feedback_lines else None,
+        "per_function": per_func_analysis,
+        "refinable_functions": refinable_functions,
+        "dependency_unavailable_functions": dep_unavail_functions,
+        "missing_modules": missing_modules,
+        "possible_bug_functions": insufficient_functions or regression_functions,
+        "ambiguous_functions": ambiguous_functions,
+        "passed_functions": len(verified_functions) + len(no_regression_functions),
+        "total_functions": total_funcs,
+        "requires_manual_review": fix_status not in ("verified", "no_regression"),
+        "summary": summary,
+    }
+
+
+def analyze_and_generate(filepath: str, max_attempts: int = 3) -> dict:
+    """
+    Standalone entry point used by `/api/v1/tests/generate`.
+    Extracts functions from file, generates pytest tests, executes them in the
+    Docker sandbox, and refines failing tests up to `max_attempts` (stopping
+    immediately on sandbox/Docker errors, generation failures, or timeouts).
+    """
+    gen_state = generate_test_suite_for_file(filepath)
+    if gen_state["status"] in ("ERROR", "SKIPPED") and not gen_state["per_function"]:
+        return {
+            "agent_name": "test_generation",
+            "summary": gen_state["summary"],
+            "details": {
+                "filepath": filepath,
+                "status": gen_state["status"],
+                "function_count": 0,
+                "passed_functions": 0,
+                "per_function": {},
+                "sandbox_results": {},
+                "executed_in_container": False,
+            },
+            "confidence": 1.0 if gen_state["status"] == "SKIPPED" else 0.0,
+        }
+
+    per_function_results: dict[str, str] = {}
+    sandbox_results: dict[str, dict[str, Any]] = {}
+    generation_errors = dict(gen_state.get("generation_errors") or {})
+    function_code = gen_state.get("function_code") or {}
+    passed_funcs = 0
+
+    for func_name, initial_tests in gen_state["per_function"].items():
+        if func_name in generation_errors:
+            err = generation_errors[func_name]
+            per_function_results[func_name] = initial_tests
+            sandbox_results[func_name] = {
+                "status": "ERROR",
+                "exit_code": -1,
+                "passed_count": 0,
+                "failed_count": 0,
+                "duration": 0.0,
+                "stdout": "",
+                "stderr": err,
+                "error_traceback": err,
+                "executed_in_container": False,
+                "attempts": 1,
+            }
+            continue
+
         attempt = 1
-        current_tests = generate_tests_for_function(func.code, func.name)
+        current_tests = initial_tests
         sandbox_res = execute_tests_in_sandbox(filepath, current_tests)
 
-        # Self-correction loop: retry up to max_attempts if tests fail
-        while sandbox_res["status"] != "PASSED" and attempt < max_attempts:
+        while (
+            sandbox_res.get("status") == "FAILED"
+            and sandbox_res.get("executed_in_container")
+            and attempt < max_attempts
+        ):
             attempt += 1
-            traceback_info = sandbox_res.get("error_traceback") or sandbox_res.get("stderr") or "Test failure"
+            traceback_info = (
+                sandbox_res.get("error_traceback")
+                or sandbox_res.get("stderr")
+                or "Test failure"
+            )
             current_tests = refine_failing_tests(
-                func_code=func.code,
-                func_name=func.name,
+                func_code=function_code.get(func_name, ""),
+                func_name=func_name,
                 failing_test_code=current_tests,
                 error_traceback=traceback_info,
             )
+            is_valid, err_msg = validate_generated_test_code(current_tests)
+            if not is_valid:
+                generation_errors[func_name] = err_msg or "Refinement produced invalid test code."
+                break
             sandbox_res = execute_tests_in_sandbox(filepath, current_tests)
 
         sandbox_res["attempts"] = attempt
-        sandbox_results[func.name] = sandbox_res
-        per_function_results[func.name] = current_tests
+        sandbox_results[func_name] = sandbox_res
+        per_function_results[func_name] = current_tests
 
-        if sandbox_res["status"] == "PASSED":
+        if sandbox_res.get("status") == "PASSED" and sandbox_res.get("executed_in_container"):
             passed_funcs += 1
-            all_verified_tests.append(f"# Verified pytest suite for {func.name}\n{current_tests}")
-        else:
-            all_verified_tests.append(f"# Unverified test suite for {func.name} (Status: {sandbox_res['status']})\n{current_tests}")
 
-    summary = "\n\n".join(all_verified_tests) if all_verified_tests else "No tests generated."
-    confidence = round(passed_funcs / len(functions), 2) if functions else 0.0
+    total_funcs = len(gen_state["per_function"])
+    summary = _format_test_summary(per_function_results, sandbox_results, generation_errors)
+    confidence = round(passed_funcs / total_funcs, 2) if total_funcs else 0.0
 
     return {
         "agent_name": "test_generation",
@@ -169,9 +1297,12 @@ def analyze_and_generate(filepath: str, max_attempts: int = 3) -> dict:
         "details": {
             "per_function": per_function_results,
             "sandbox_results": sandbox_results,
-            "function_count": len(functions),
+            "function_count": total_funcs,
             "passed_functions": passed_funcs,
             "filepath": filepath,
+            "executed_in_container": any(
+                bool(r.get("executed_in_container")) for r in sandbox_results.values()
+            ),
         },
         "confidence": confidence,
     }

@@ -1,7 +1,7 @@
 """
-Subprocess Execution Sandbox — runs generated unit test suites in an isolated
-temporary directory sandbox, capturing execution status, stdout/stderr,
-and failure tracebacks.
+Subprocess Execution Sandbox — runs generated unit test suites inside an
+isolated, ephemeral Docker container sandbox with strict resource limits,
+network isolation, read-only root filesystem, and zero host secret leakage.
 """
 
 from __future__ import annotations
@@ -10,9 +10,132 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
+import uuid
+
+SANDBOX_IMAGE = "codesandbox-runner:latest"
+DOCKERFILE_NAME = "sandbox.Dockerfile"
+
+SANDBOX_SECURITY_PROFILE = {
+    "engine": "docker",
+    "image": SANDBOX_IMAGE,
+    "network": "none",
+    "memory": "256m",
+    "cpus": "0.5",
+    "pids_limit": "64",
+    "user": "1000:1000",
+    "read_only": True,
+    "tmpfs": "/tmp:rw,noexec,nosuid,size=64m",
+}
+
+
+def _resolve_docker_binary() -> str:
+    """
+    Locates the Docker CLI executable, searching system PATH and standard
+    installation paths on Windows, Linux, and macOS.
+    """
+    path = shutil.which("docker")
+    if path:
+        return path
+
+    candidates = [
+        os.path.expandvars(r"%LOCALAPPDATA%\Programs\DockerDesktop\resources\bin\docker.exe"),
+        r"C:\Program Files\Docker\Docker\resources\bin\docker.exe",
+        "/usr/local/bin/docker",
+        "/usr/bin/docker",
+    ]
+    for c in candidates:
+        if os.path.isfile(c):
+            d = os.path.dirname(c)
+            if d not in os.environ.get("PATH", ""):
+                os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+            return c
+
+    raise RuntimeError(
+        "Docker CLI not found. Docker must be installed and running to securely execute tests in isolation."
+    )
+
+
+def check_docker_available(docker_bin: str | None = None) -> None:
+    """
+    Verifies that the Docker daemon is active and responsive.
+    Raises RuntimeError if Docker is not available.
+    """
+    if docker_bin is None:
+        docker_bin = _resolve_docker_binary()
+
+    try:
+        res = subprocess.run(
+            [docker_bin, "info"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if res.returncode != 0:
+            err = res.stderr.strip() or "Docker daemon is not running or accessible."
+            raise RuntimeError(f"Docker daemon is not accessible: {err}")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("Docker daemon check timed out after 10 seconds.")
+    except Exception as e:
+        if isinstance(e, RuntimeError):
+            raise
+        raise RuntimeError(f"Failed to communicate with Docker daemon: {e}")
+
+
+def ensure_sandbox_image(
+    docker_bin: str | None = None,
+    image_name: str = SANDBOX_IMAGE,
+) -> None:
+    """
+    Checks if the sandbox Docker image exists locally.
+    If not, builds it automatically from sandbox.Dockerfile.
+    """
+    if docker_bin is None:
+        docker_bin = _resolve_docker_binary()
+
+    inspect_res = subprocess.run(
+        [docker_bin, "image", "inspect", image_name],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if inspect_res.returncode == 0:
+        return
+
+    # Find sandbox.Dockerfile in repository root
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    dockerfile_path = os.path.join(repo_root, DOCKERFILE_NAME)
+    if not os.path.exists(dockerfile_path):
+        dockerfile_path = os.path.abspath(DOCKERFILE_NAME)
+        if not os.path.exists(dockerfile_path):
+            raise RuntimeError(
+                f"Cannot build sandbox image: {DOCKERFILE_NAME} not found at {dockerfile_path}"
+            )
+        repo_root = os.path.dirname(dockerfile_path)
+
+    build_res = subprocess.run(
+        [docker_bin, "build", "-f", dockerfile_path, "-t", image_name, repo_root],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    if build_res.returncode != 0:
+        raise RuntimeError(
+            f"Failed to build sandbox image {image_name}: {build_res.stderr.strip()}"
+        )
+
+
+def _cleanup_container(docker_bin: str, container_name: str) -> bool:
+    """Force-stops and removes a sandbox container, returning True if cleanup calls completed cleanly."""
+    ok = True
+    for action in ("kill", "rm"):
+        cmd = [docker_bin, action] + (["-f"] if action == "rm" else []) + [container_name]
+        try:
+            subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        except Exception:
+            ok = False
+    return ok
 
 
 def _parse_test_output(stdout: str, stderr: str, exit_code: int) -> tuple[int, int, str | None]:
@@ -25,7 +148,6 @@ def _parse_test_output(stdout: str, stderr: str, exit_code: int) -> tuple[int, i
     passed = 0
     failed = 0
 
-    # Match pytest summary line e.g., '2 passed, 1 failed in 0.12s' or '3 passed in 0.05s'
     pytest_passed = re.search(r"(\d+)\s+passed", combined)
     pytest_failed = re.search(r"(\d+)\s+(?:failed|error|errors)", combined)
 
@@ -34,7 +156,6 @@ def _parse_test_output(stdout: str, stderr: str, exit_code: int) -> tuple[int, i
     if pytest_failed:
         failed = int(pytest_failed.group(1))
 
-    # Match unittest summary line e.g., 'Ran 3 tests in 0.002s ... OK' or 'FAILED (failures=1, errors=1)'
     if not pytest_passed and not pytest_failed:
         unittest_ran = re.search(r"Ran (\d+) test", combined)
         if unittest_ran:
@@ -47,7 +168,6 @@ def _parse_test_output(stdout: str, stderr: str, exit_code: int) -> tuple[int, i
             failed = failures + errors
             passed = max(0, total_ran - failed)
 
-    # Extract traceback if exit_code != 0
     traceback = None
     if exit_code != 0:
         tb_lines = []
@@ -57,150 +177,82 @@ def _parse_test_output(stdout: str, stderr: str, exit_code: int) -> tuple[int, i
                 capture = True
             if capture:
                 tb_lines.append(line)
-                if len(tb_lines) >= 30:
+                if len(tb_lines) >= 40:
                     break
         traceback = "\n".join(tb_lines) if tb_lines else combined.strip()
 
     return passed, failed, traceback
 
 
+def _error_result(message: str, duration: float = 0.0, cleanup_verified: bool = True) -> dict:
+    """Builds a uniform ERROR result without falsely claiming container execution or passing tests."""
+    return {
+        "status": "ERROR",
+        "exit_code": -1,
+        "passed_count": 0,
+        "failed_count": 0,
+        "duration": duration,
+        "stdout": "",
+        "stderr": message,
+        "error_traceback": message,
+        "executed_in_container": False,
+        "cleanup_verified": cleanup_verified,
+        "security_profile": dict(SANDBOX_SECURITY_PROFILE),
+    }
+
+
 def execute_tests_in_sandbox(
     source_filepath: str,
     test_code: str,
     timeout_seconds: int = 30,
+    sandbox_filename: str | None = None,
+    repo_root: str | None = None,
+    target_relpath: str | None = None,
+    dependency_files: list[str] | None = None,
+    backend: Any | None = None,
 ) -> dict:
     """
-    Executes `test_code` against `source_filepath` inside an isolated temporary directory.
-
-    Returns dict:
-      {
-        "status": "PASSED" | "FAILED" | "ERROR" | "TIMEOUT",
-        "exit_code": int,
-        "passed_count": int,
-        "failed_count": int,
-        "duration": float,
-        "stdout": str,
-        "stderr": str,
-        "error_traceback": str | None
-      }
+    Executes `test_code` against `source_filepath` (plus optional `dependency_files`
+    preserving package layout) using the configured SandboxBackend (docker | remote | auto).
+    Retries infra errors with backoff without consuming MAX_TEST_ATTEMPTS.
     """
+    from src.config.settings import get_settings
+    from src.sandbox.backends import (
+        SandboxSpec,
+        record_sandbox_metric,
+        select_sandbox_backend,
+    )
+
+    settings = get_settings()
+    enable_sandbox_env = os.environ.get("ENABLE_SANDBOX", str(settings.enable_sandbox)).strip().lower()
+    if enable_sandbox_env in ("false", "0", "no"):
+        return {**_error_result("Sandbox execution is disabled"), "is_infra_error": True, "backend": "disabled"}
+
     if not os.path.exists(source_filepath):
-        return {
-            "status": "ERROR",
-            "exit_code": -1,
-            "passed_count": 0,
-            "failed_count": 0,
-            "duration": 0.0,
-            "stdout": "",
-            "stderr": f"Source file does not exist: {source_filepath}",
-            "error_traceback": f"Source file does not exist: {source_filepath}",
-        }
+        return {**_error_result(f"Source file does not exist: {source_filepath}"), "is_infra_error": False, "backend": "none"}
 
-    with tempfile.TemporaryDirectory(prefix="test_sandbox_") as tmpdir:
-        source_filename = os.path.basename(source_filepath)
-        sandbox_source_path = os.path.join(tmpdir, source_filename)
-        shutil.copy2(source_filepath, sandbox_source_path)
+    if not test_code or not test_code.strip():
+        return {**_error_result("No test code provided for sandbox execution"), "is_infra_error": False, "backend": "none"}
 
-        # Create __init__.py in sandbox so python imports resolve
-        with open(os.path.join(tmpdir, "__init__.py"), "w", encoding="utf-8") as f:
-            f.write("# Sandbox package\n")
+    active_backend = backend or select_sandbox_backend()
+    spec = SandboxSpec(
+        source_filepath=source_filepath,
+        test_code=test_code,
+        sandbox_filename=sandbox_filename,
+        repo_root=repo_root,
+        target_relpath=target_relpath,
+        dependency_files=list(dependency_files or []),
+        timeout_seconds=timeout_seconds,
+    )
 
-        module_name = os.path.splitext(source_filename)[0]
-        test_filename = f"test_{module_name}.py"
-        sandbox_test_path = os.path.join(tmpdir, test_filename)
+    max_retries = max(0, int(settings.sandbox_infra_max_retries))
+    retries_used = 0
+    result = active_backend.run(spec)
+    while result.is_infra_error and retries_used < max_retries:
+        retries_used += 1
+        backoff = min(2.0 ** (retries_used - 1) * 0.5, 4.0)
+        time.sleep(backoff)
+        result = active_backend.run(spec)
 
-        # Prepend import statement if not already present in generated code
-        header = f"import sys\nimport os\nsys.path.insert(0, r'{tmpdir}')\n"
-        if f"import {module_name}" not in test_code and f"from {module_name}" not in test_code:
-            header += f"from {module_name} import *\n"
-
-        # Universal entry point footer so tests can run via pytest or direct python unittest execution
-        footer = (
-            "\n\nif __name__ == '__main__':\n"
-            "    import unittest, types, sys\n"
-            "    suite = unittest.TestSuite()\n"
-            "    for name, obj in list(globals().items()):\n"
-            "        if name.startswith('test_') and isinstance(obj, types.FunctionType):\n"
-            "            suite.addTest(unittest.FunctionTestCase(obj))\n"
-            "        elif isinstance(obj, type) and issubclass(obj, unittest.TestCase):\n"
-            "            suite.addTest(unittest.makeSuite(obj))\n"
-            "    runner = unittest.TextTestRunner(verbosity=2)\n"
-            "    result = runner.run(suite)\n"
-            "    sys.exit(0 if result.wasSuccessful() else 1)\n"
-        )
-
-        full_test_code = header + "\n" + test_code + footer
-
-        with open(sandbox_test_path, "w", encoding="utf-8") as f:
-            f.write(full_test_code)
-
-        start_time = time.time()
-        env = os.environ.copy()
-        env["PYTHONPATH"] = tmpdir + os.pathsep + env.get("PYTHONPATH", "")
-
-        # Try pytest first, fallback to direct python runner
-        cmd = [sys.executable, "-m", "pytest", test_filename, "-v", "--tb=short"]
-
-        try:
-            process = subprocess.run(
-                cmd,
-                cwd=tmpdir,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-            )
-            stdout, stderr, exit_code = process.stdout, process.stderr, process.returncode
-
-            # Fallback to direct Python runner if pytest is not installed
-            if exit_code in (4, 127) or "No module named pytest" in stderr or "No module named pytest" in stdout:
-                cmd_direct = [sys.executable, test_filename]
-                process = subprocess.run(
-                    cmd_direct,
-                    cwd=tmpdir,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_seconds,
-                )
-                stdout, stderr, exit_code = process.stdout, process.stderr, process.returncode
-
-        except subprocess.TimeoutExpired:
-            duration = round(time.time() - start_time, 3)
-            return {
-                "status": "TIMEOUT",
-                "exit_code": -1,
-                "passed_count": 0,
-                "failed_count": 0,
-                "duration": duration,
-                "stdout": "",
-                "stderr": f"Execution timed out after {timeout_seconds} seconds.",
-                "error_traceback": f"Test sandbox execution timed out after {timeout_seconds} seconds.",
-            }
-        except Exception as e:
-            duration = round(time.time() - start_time, 3)
-            return {
-                "status": "ERROR",
-                "exit_code": -1,
-                "passed_count": 0,
-                "failed_count": 0,
-                "duration": duration,
-                "stdout": "",
-                "stderr": str(e),
-                "error_traceback": str(e),
-            }
-
-        duration = round(time.time() - start_time, 3)
-        passed_count, failed_count, traceback = _parse_test_output(stdout, stderr, exit_code)
-        status = "PASSED" if exit_code == 0 else ("FAILED" if failed_count > 0 or exit_code == 1 else "ERROR")
-
-        return {
-            "status": status,
-            "exit_code": exit_code,
-            "passed_count": passed_count,
-            "failed_count": failed_count,
-            "duration": duration,
-            "stdout": stdout,
-            "stderr": stderr,
-            "error_traceback": traceback,
-        }
+    record_sandbox_metric(result, retries=retries_used)
+    return result.to_legacy_dict()

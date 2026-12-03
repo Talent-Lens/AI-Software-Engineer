@@ -12,7 +12,7 @@ import { UnifiedWorkspace } from './components/UnifiedWorkspace';
 import { QuickTourModal } from './components/QuickTourModal';
 import { AuthPage } from './components/AuthPage';
 import { ActiveTab, CodeFile, PipelineExecutionState, UIMode, AuthState, UserPublic } from './types';
-import { fetchHealthStatus, fetchCurrentUser, logoutUser } from './services/api';
+import { fetchHealthStatus, fetchCurrentUser, logoutUser, analyzeCode } from './services/api';
 
 const defaultSampleFiles: CodeFile[] = [
   {
@@ -225,13 +225,13 @@ export const App: React.FC = () => {
       },
       test_generator: {
         id: 'test_generator',
-        name: 'Pytest Test Sandbox',
-        description: 'Executes unit tests in an isolated subprocess to confirm fix correctness.',
+        name: 'Pytest Docker Sandbox',
+        description: 'Generates unit tests and executes them inside an isolated Docker container.',
         category: 'sandbox',
         status: 'idle',
-        durationMs: 155,
-        outputPayload: { tests_run: 3, tests_passed: 3, sandbox_exit_code: 0 },
-        logs: ['[Sandbox] Spawning subprocess pytest...', '[Subprocess] test_execution PASSED [100%]']
+        durationMs: 0,
+        outputPayload: { status: 'idle', executed_in_container: false },
+        logs: ['Waiting for pipeline execution...']
       },
       doc_verifier: {
         id: 'doc_verifier',
@@ -275,51 +275,266 @@ export const App: React.FC = () => {
     setAuthState({ user: null, isAuthenticated: false, isLoading: false });
   };
 
-  const handleRunPipeline = () => {
-    setPipelineState(prev => ({
-      ...prev,
-      isExecuting: true,
-      logs: [...prev.logs, `[${new Date().toLocaleTimeString()}] Triggering LangGraph Pipeline...`]
-    }));
+  const handleRunPipeline = async (targetFile?: CodeFile) => {
+    const fileToAnalyze = targetFile || selectedFile;
+    if (!fileToAnalyze) {
+      setPipelineState(prev => ({
+        ...prev,
+        isExecuting: false,
+        logs: [...prev.logs, `[${new Date().toLocaleTimeString()}] No file selected for analysis.`],
+      }));
+      return;
+    }
 
-    const stages = ['retrieval', 'detect', 'syntax_check', 'security_audit', 'line_verifier', 'test_generator', 'doc_verifier'];
-    
-    stages.forEach((stageId, index) => {
-      setTimeout(() => {
-        setPipelineState(prev => {
-          const updatedNodes = { ...prev.nodes };
-          
-          if (index > 0) {
-            const prevId = stages[index - 1];
-            updatedNodes[prevId] = { ...updatedNodes[prevId], status: 'success' };
-          }
-          
-          updatedNodes[stageId] = { ...updatedNodes[stageId], status: 'running' };
+    const filePath = fileToAnalyze.path || fileToAnalyze.name;
 
-          return {
-            ...prev,
-            activeNodeId: stageId,
-            nodes: updatedNodes,
-            logs: [...prev.logs, `[Pipeline] Node '${updatedNodes[stageId].name}' started execution.`]
-          };
-        });
-      }, (index + 1) * 700);
+    setPipelineState(prev => {
+      const resetNodes = { ...prev.nodes };
+      Object.keys(resetNodes).forEach(key => {
+        resetNodes[key] = {
+          ...resetNodes[key],
+          status: key === 'detect' ? 'running' : 'idle',
+          durationMs: 0,
+          outputPayload: {},
+          logs: key === 'detect' ? [`Analyzing ${filePath}...`] : ['Pending...'],
+        };
+      });
+      return {
+        ...prev,
+        isExecuting: true,
+        activeNodeId: 'detect',
+        nodes: resetNodes,
+        logs: [
+          ...prev.logs,
+          `[${new Date().toLocaleTimeString()}] Triggering integrated backend LangGraph + Docker pipeline for ${filePath}...`,
+        ],
+      };
     });
 
-    setTimeout(() => {
+    try {
+      const res = await analyzeCode(
+        filePath,
+        undefined,
+        fileToAnalyze.originalCode,
+        fileToAnalyze.language
+      );
+
+      const sandboxRes = res.sandbox_results || {
+        status: 'ERROR' as const,
+        exit_code: -1,
+        passed_count: 0,
+        failed_count: 0,
+        duration: 0,
+        stdout: '',
+        stderr: 'No sandbox result returned by backend.',
+        executed_in_container: false,
+      };
+      const sandboxOrig = res.sandbox_results_original || sandboxRes;
+      const sandboxPatched = res.sandbox_results_patched;
+      const testGen = res.test_generation || {};
+      const testAnalysis = res.test_analysis || {};
+      const reviewObj = res.review || {};
+      const secScorecard = res.security_response?.details?.scorecard || res.security_response || {};
+      const secDiff = res.security_diff || {};
+      const ranInContainer = Boolean(sandboxRes.executed_in_container);
+      const containerPassed = Boolean(
+        ranInContainer && sandboxRes.status === 'PASSED' && (sandboxRes.passed_count || 0) > 0
+      );
+      const patchStatus = res.patch_status || 'no_fix_proposed';
+      const fixStatus = res.fix_status || testAnalysis.fix_status || patchStatus;
+      const repairAttempts = res.repair_attempts ?? 0;
+
+      const testNodeStatus: 'success' | 'error' | 'idle' =
+        containerPassed && fixStatus !== 'rejected'
+          ? 'success'
+          : sandboxRes.status === 'SKIPPED' || testAnalysis.classification === 'dependency_unavailable' || testAnalysis.verdict === 'dependency_unavailable'
+          ? 'idle'
+          : 'error';
+
+      const testLogs: string[] = [];
+      testLogs.push(`[Fix Status] ${fixStatus} (patch_status=${patchStatus}, repair_attempt=${repairAttempts}/2)`);
+      if (testAnalysis.summary) testLogs.push(`[Result Analysis] ${testAnalysis.summary}`);
+      if (sandboxOrig?.executed_in_container) {
+        testLogs.push(`[Docker Original] status=${sandboxOrig.status}, passed=${sandboxOrig.passed_count}, failed=${sandboxOrig.failed_count}`);
+      }
+      if (sandboxPatched?.executed_in_container) {
+        testLogs.push(`[Docker Patched] status=${sandboxPatched.status}, passed=${sandboxPatched.passed_count}, failed=${sandboxPatched.failed_count}`);
+      }
+      if (sandboxRes.stdout) testLogs.push(`[Docker stdout] ${sandboxRes.stdout}`);
+      if (sandboxRes.stderr) testLogs.push(`[Docker stderr] ${sandboxRes.stderr}`);
+      if (sandboxRes.error_traceback) testLogs.push(`[Traceback] ${sandboxRes.error_traceback}`);
+
+      const resolvedProposedFix =
+        patchStatus === 'applied' && res.patched_code
+          ? res.patched_code
+          : fileToAnalyze.originalCode;
+
+      const backendVulns = Array.isArray(secScorecard.vulnerabilities)
+        ? secScorecard.vulnerabilities.map((v: any) => ({
+            severity: String(v.severity || 'LOW').toUpperCase() as any,
+            title: v.title || 'Security Issue',
+            line: Number(v.line_number || 1),
+            rule: v.owasp_category || 'OWASP',
+            description: v.description,
+            remediation: v.remediation,
+          }))
+        : fileToAnalyze.securityIssues;
+
+      const hasBackendBug = Boolean(
+        res.agent_response?.details?.bug_detected ||
+        (res.proposed_fix && res.proposed_fix.length > 0) ||
+        fixStatus === 'verified' ||
+        testAnalysis.classification === 'fix_insufficient'
+      );
+
+      const updatedFile: CodeFile = {
+        ...fileToAnalyze,
+        proposedFix: resolvedProposedFix,
+        hasBug: hasBackendBug,
+        hasSecurityRisk: backendVulns.length > 0,
+        securityIssues: backendVulns,
+        testGeneration: testGen,
+        sandboxResults: sandboxRes,
+        sandboxResultsOriginal: sandboxOrig,
+        sandboxResultsPatched: sandboxPatched,
+        testAnalysis,
+        securityDiff: secDiff,
+        proposedFixEntries: res.proposed_fix || [],
+        patchStatus,
+        patchError: res.patch_error || null,
+        fixStatus,
+        repairAttempts,
+        exitReason: res.exit_reason,
+        reviewApproved: Boolean(res.review_approved ?? reviewObj.approved),
+        pipelineStatus: res.pipeline_status || res.status,
+        backendErrors: res.errors || [],
+        contextStatus: res.context_status,
+        contextReason: res.context_reason,
+        sandboxStatus: res.sandbox_status,
+        sandboxReason: res.sandbox_reason,
+      };
+
+      setFiles(prev => prev.map(f => (f.id === updatedFile.id ? updatedFile : f)));
+      setSelectedFile(prev => (prev && prev.id === updatedFile.id ? updatedFile : updatedFile));
+
       setPipelineState(prev => {
-        const finalNodes = { ...prev.nodes };
-        stages.forEach(id => {
-          finalNodes[id] = { ...finalNodes[id], status: 'success' };
-        });
+        const updatedNodes = { ...prev.nodes };
+        updatedNodes.retrieval = {
+          ...updatedNodes.retrieval,
+          status: 'success',
+          outputPayload: { filepath: filePath, mode: 'integrated_pipeline' },
+          logs: [`Target resolved: ${filePath}`],
+        };
+        updatedNodes.detect = {
+          ...updatedNodes.detect,
+          status: res.agent_response?.details?.error ? 'error' : 'success',
+          outputPayload: res.agent_response || {},
+          logs: [res.agent_response?.summary || 'Bug detection completed.'],
+        };
+        updatedNodes.syntax_check = {
+          ...updatedNodes.syntax_check,
+          status: reviewObj.syntax_validation?.valid === false ? 'error' : 'success',
+          outputPayload: reviewObj.syntax_validation || { approved: reviewObj.approved },
+          logs: reviewObj.issues?.length ? reviewObj.issues : ['Syntax validation passed.'],
+        };
+        updatedNodes.line_verifier = {
+          ...updatedNodes.line_verifier,
+          status: reviewObj.grounding?.valid === false ? 'error' : (reviewObj.approved === false ? 'error' : 'success'),
+          outputPayload: reviewObj.grounding || { approved: reviewObj.approved },
+          logs: reviewObj.issues?.length ? reviewObj.issues : ['Line grounding verified.'],
+        };
+        updatedNodes.security_audit = {
+          ...updatedNodes.security_audit,
+          status: secScorecard.status === 'FAIL' || secDiff.has_new_high_or_critical ? 'error' : 'success',
+          outputPayload: { scorecard: secScorecard, security_diff: secDiff },
+          logs: [
+            res.security_response?.summary || 'SAST security audit completed.',
+            `New patch findings: ${(secDiff.new_findings_introduced_by_patch || []).length}`,
+          ],
+        };
+        updatedNodes.test_generator = {
+          ...updatedNodes.test_generator,
+          status: testNodeStatus,
+          durationMs: Math.round(((sandboxOrig.duration || 0) + (sandboxPatched?.duration || 0)) * 1000),
+          outputPayload: {
+            fix_status: fixStatus,
+            patch_status: patchStatus,
+            repair_attempts: repairAttempts,
+            exit_reason: res.exit_reason,
+            original: sandboxOrig,
+            patched: sandboxPatched,
+            classification: testAnalysis.classification || testAnalysis.verdict,
+            test_attempts: res.test_attempts || 0,
+          },
+          logs: testLogs,
+        };
+        updatedNodes.doc_verifier = {
+          ...updatedNodes.doc_verifier,
+          status: 'idle',
+          outputPayload: { status: 'not_part_of_analyze_graph' },
+          logs: ['Docstring verification is available via /api/v1/docstrings/generate.'],
+        };
+
         return {
           ...prev,
           isExecuting: false,
-          nodes: finalNodes,
-          logs: [...prev.logs, `[Pipeline Complete] All agent verification stages completed.`]
+          activeNodeId: 'test_generator',
+          nodes: updatedNodes,
+          logs: [
+            ...prev.logs,
+            `[Pipeline Complete] Status=${res.pipeline_status || res.status}, Sandbox=${sandboxRes.status}, Verdict=${testAnalysis.verdict || 'unknown'}`,
+          ],
         };
       });
-    }, (stages.length + 1) * 700);
+    } catch (err: any) {
+      const errMsg = err?.message || 'Backend analysis request failed.';
+      const errorSandbox = {
+        status: 'ERROR' as const,
+        exit_code: -1,
+        passed_count: 0,
+        failed_count: 0,
+        duration: 0,
+        stdout: '',
+        stderr: errMsg,
+        error_traceback: errMsg,
+        executed_in_container: false,
+      };
+      const errorAnalysis = {
+        verdict: 'sandbox_error',
+        failure_classification: 'sandbox_error',
+        requires_manual_review: true,
+        summary: `Backend analysis failed: ${errMsg}. Tests did not run in Docker.`,
+      };
+      const updatedFile: CodeFile = {
+        ...fileToAnalyze,
+        sandboxResults: errorSandbox,
+        testAnalysis: errorAnalysis,
+        pipelineStatus: 'failed',
+        backendErrors: [errMsg],
+      };
+
+      setFiles(prev => prev.map(f => (f.id === updatedFile.id ? updatedFile : f)));
+      setSelectedFile(prev => (prev && prev.id === updatedFile.id ? updatedFile : updatedFile));
+
+      setPipelineState(prev => {
+        const updatedNodes = { ...prev.nodes };
+        updatedNodes.detect = { ...updatedNodes.detect, status: 'error', logs: [errMsg] };
+        updatedNodes.test_generator = {
+          ...updatedNodes.test_generator,
+          status: 'error',
+          durationMs: 0,
+          outputPayload: { status: 'ERROR', executed_in_container: false, error: errMsg },
+          logs: [errMsg],
+        };
+        return {
+          ...prev,
+          isExecuting: false,
+          activeNodeId: 'test_generator',
+          nodes: updatedNodes,
+          logs: [...prev.logs, `[Pipeline Error] ${errMsg}`],
+        };
+      });
+    }
   };
 
   const handleUploadCustomFile = (newFile: CodeFile) => {
@@ -345,7 +560,7 @@ export const App: React.FC = () => {
     setFiles(defaultSampleFiles);
     setSelectedFile(defaultSampleFiles[0]);
     setCurrentView('workspace');
-    handleRunPipeline();
+    handleRunPipeline(defaultSampleFiles[0]);
   };
 
   if (authState.isLoading) {
@@ -398,7 +613,7 @@ export const App: React.FC = () => {
         setActiveModel={setActiveModel}
         isBackendConnected={isBackendConnected}
         isExecuting={pipelineState.isExecuting}
-        onRunPipeline={handleRunPipeline}
+        onRunPipeline={() => handleRunPipeline()}
         selectedFileName={selectedFile?.name}
         activeView={currentView}
         onSelectView={setCurrentView}

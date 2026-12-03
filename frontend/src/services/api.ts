@@ -1,4 +1,4 @@
-import { EvalReport, BenchmarkTestCase, UserFeedbackRequest, RepoBenchmarkResponse } from '../types';
+import { EvalReport, BenchmarkTestCase, UserFeedbackRequest, RepoBenchmarkResponse, BackendAnalysisResult } from '../types';
 
 function formatApiBaseUrl(raw: string | undefined): string {
   if (!raw) return '';
@@ -32,19 +32,28 @@ export async function fetchHealthStatus(): Promise<{ status: string; version: st
   }
 }
 
-export async function analyzeCode(filepath: string, query?: string): Promise<any> {
-  try {
-    const res = await fetch(`${API_BASE_URL}/api/v1/analyze`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ filepath, query }),
-    });
-    if (!res.ok) throw new Error(`Analysis failed: ${res.statusText}`);
-    return await res.json();
-  } catch (err) {
-    console.warn('API call failed, using mock state:', err);
-    return null;
+export async function analyzeCode(
+  filepath: string,
+  query?: string,
+  code?: string,
+  language?: string
+): Promise<BackendAnalysisResult> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/analyze`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filepath, query, code, language }),
+  });
+  if (!res.ok) {
+    let errorDetail = `Analysis failed with HTTP ${res.status}`;
+    try {
+      const errJson = await res.json();
+      if (errJson.detail) {
+        errorDetail = typeof errJson.detail === 'string' ? errJson.detail : JSON.stringify(errJson.detail);
+      }
+    } catch (_) {}
+    throw new Error(errorDetail);
   }
+  return await res.json();
 }
 
 export function normalizeEvalReport(data: any): EvalReport {
@@ -762,3 +771,27 @@ export async function createGitHubPullRequest(payload: CreatePRPayload): Promise
 
 
 
+
+export async function fetchJobStatus(jobId: string): Promise<any> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/jobs/${encodeURIComponent(jobId)}`);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch job ${jobId}: HTTP ${res.status}`);
+  }
+  return await res.json();
+}
+
+export async function runIntegrationCheck(
+  repoRoot: string,
+  patches: { path: string; patched_code: string }[],
+  timeoutSeconds: number = 30
+): Promise<{ applied: string[]; conflicts: { path: string; reason: string }[]; has_tests: boolean; tests_passed: boolean | null; output: string }> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/jobs/integration-check`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repo_root: repoRoot, patches, timeout_seconds: timeoutSeconds }),
+  });
+  if (!res.ok) {
+    throw new Error(`Integration check failed: HTTP ${res.status}`);
+  }
+  return await res.json();
+}

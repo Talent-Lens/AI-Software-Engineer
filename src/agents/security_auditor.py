@@ -25,7 +25,7 @@ from src.schema import AgentResponse, Chunk, RetrievalResult
 # ---------------------------------------------------------------------------
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-DEFAULT_GROQ_MODEL = "qwen-2.5-coder-32b"  # or llama-3.3-70b-versatile
+DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
 DEFAULT_OLLAMA_MODEL = "qwen2.5:7b"
 DEFAULT_OLLAMA_TIMEOUT = 15.0
 
@@ -1216,11 +1216,13 @@ If no vulnerabilities are found, return {"vulnerabilities": []}."""
         code_text: str,
         filename: str = "<unknown>",
         timeout: float | None = None,
+        context_prefix: str = "",
     ) -> list[Vulnerability]:
         if not code_text.strip():
             return []
 
-        prompt = f"Filename: {filename}\nSource Code:\n```python\n{code_text}\n```"
+        prefix_block = f"{context_prefix}\n\n" if context_prefix else ""
+        prompt = f"{prefix_block}Filename: {filename}\nSource Code:\n```python\n{code_text}\n```"
 
         # Attempt 1: Call Groq API if API Key is available
         if self.groq_api_key:
@@ -1520,6 +1522,7 @@ def audit_code_string(
     codebase_graph: Any = None,
     depth_limit: int = 3,
     ollama_timeout: float | None = None,
+    context_prefix: str = "",
 ) -> dict[str, Any]:
     """
     Audits a raw string of Python code using both AST rules and Groq LLM auditor.
@@ -1534,7 +1537,7 @@ def audit_code_string(
     ast_vulns = scanner.scan()
 
     llm_auditor = GroqSecurityAuditor(groq_api_key=groq_api_key, ollama_timeout=ollama_timeout)
-    llm_vulns = llm_auditor.audit_code(code_text, filename=filename)
+    llm_vulns = llm_auditor.audit_code(code_text, filename=filename, context_prefix=context_prefix)
 
     scorecard = calculate_security_scorecard(ast_vulns, llm_vulns, filepath=filename)
 
@@ -1593,6 +1596,7 @@ def audit_file(
     codebase_graph: Any = None,
     depth_limit: int = 3,
     ollama_timeout: float | None = None,
+    context_prefix: str = "",
 ) -> dict[str, Any]:
     """
     Audits a Python source file path for OWASP Top 10 vulnerabilities.
@@ -1624,6 +1628,7 @@ def audit_file(
         codebase_graph=codebase_graph,
         depth_limit=depth_limit,
         ollama_timeout=ollama_timeout,
+        context_prefix=context_prefix,
     )
 
 
@@ -1708,6 +1713,92 @@ def audit_retrieved_chunks(
             "retrieved_chunk_count": len(chunks),
         },
         "confidence": 1.0 if scorecard.status == "PASS" else round(scorecard.score / 100.0, 2),
+    }
+
+
+def _normalize_vuln_entry(vuln: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": vuln.get("id", ""),
+        "owasp_category": vuln.get("owasp_category", ""),
+        "title": vuln.get("title", ""),
+        "severity": str(vuln.get("severity", "Low")),
+        "line_number": vuln.get("line_number", 0),
+        "code_snippet": str(vuln.get("code_snippet", "")).strip(),
+        "description": vuln.get("description", ""),
+        "remediation": vuln.get("remediation", ""),
+    }
+
+
+def diff_security_scorecards(
+    original_sec: dict[str, Any],
+    patched_sec: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Compares original and patched SAST security responses.
+    Records findings_original, findings_patched, new_findings_introduced_by_patch,
+    resolved_findings, and whether any new HIGH/CRITICAL finding was introduced.
+    """
+    orig_vulns_raw = (
+        (original_sec or {}).get("details", {}).get("scorecard", {}).get("vulnerabilities", [])
+    )
+    findings_original = [_normalize_vuln_entry(v) for v in orig_vulns_raw if isinstance(v, dict)]
+
+    if not patched_sec:
+        return {
+            "findings_original": findings_original,
+            "findings_patched": [],
+            "new_findings_introduced_by_patch": [],
+            "resolved_findings": [],
+            "has_new_high_or_critical": False,
+            "patched_scanned": False,
+        }
+
+    patched_vulns_raw = (
+        patched_sec.get("details", {}).get("scorecard", {}).get("vulnerabilities", [])
+    )
+    findings_patched = [_normalize_vuln_entry(v) for v in patched_vulns_raw if isinstance(v, dict)]
+
+    def _sig(v: dict[str, Any]) -> tuple[str, str, str]:
+        return (
+            normalize_vulnerability_category(str(v.get("owasp_category", ""))),
+            str(v.get("title", "")).strip().lower(),
+            str(v.get("code_snippet", "")).strip(),
+        )
+
+    from collections import Counter
+
+    orig_counts = Counter(_sig(v) for v in findings_original)
+    patched_counts = Counter(_sig(v) for v in findings_patched)
+
+    new_findings: list[dict[str, Any]] = []
+    seen_new: Counter[tuple[str, str, str]] = Counter()
+    for v in findings_patched:
+        k = _sig(v)
+        extra = patched_counts[k] - orig_counts[k]
+        if extra > seen_new[k]:
+            new_findings.append(v)
+            seen_new[k] += 1
+
+    resolved_findings: list[dict[str, Any]] = []
+    seen_res: Counter[tuple[str, str, str]] = Counter()
+    for v in findings_original:
+        k = _sig(v)
+        removed = orig_counts[k] - patched_counts[k]
+        if removed > seen_res[k]:
+            resolved_findings.append(v)
+            seen_res[k] += 1
+
+    has_new_high_or_critical = any(
+        str(v.get("severity", "")).upper() in ("HIGH", "CRITICAL") for v in new_findings
+    )
+
+    return {
+        "findings_original": findings_original,
+        "findings_patched": findings_patched,
+        "new_findings_introduced_by_patch": new_findings,
+        "resolved_findings": resolved_findings,
+        "has_new_high_or_critical": has_new_high_or_critical,
+        "patched_scanned": True,
     }
 
 

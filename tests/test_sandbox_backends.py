@@ -1,0 +1,228 @@
+"""Phase 2 tests: SandboxBackend selection, health checks, infra retries, status honesty, and cross-file layout."""
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from src.config.settings import get_settings
+from src.sandbox.backends import (
+    DockerBackend,
+    RemoteBackend,
+    SandboxBackend,
+    SandboxResult,
+    SandboxSpec,
+    get_sandbox_health,
+    select_sandbox_backend,
+)
+from src.sandbox.backends.docker_backend import _materialize_sandbox_workspace
+from src.sandbox.runner import execute_tests_in_sandbox
+
+
+def test_backend_selection_modes(monkeypatch):
+    get_settings.cache_clear()
+    monkeypatch.setenv("SANDBOX_BACKEND", "docker")
+    assert isinstance(select_sandbox_backend(), DockerBackend)
+
+    get_settings.cache_clear()
+    monkeypatch.setenv("SANDBOX_BACKEND", "remote")
+    monkeypatch.setenv("SANDBOX_REMOTE_URL", "http://sandbox.local:9000")
+    assert isinstance(select_sandbox_backend(), RemoteBackend)
+
+    get_settings.cache_clear()
+    monkeypatch.setenv("SANDBOX_BACKEND", "auto")
+    monkeypatch.setenv("SANDBOX_REMOTE_URL", "http://sandbox.local:9000")
+    with patch.object(RemoteBackend, "health_check", return_value={"available": True, "backend": "remote", "reason": "ok"}):
+        assert isinstance(select_sandbox_backend(), RemoteBackend)
+
+    with patch.object(RemoteBackend, "health_check", return_value={"available": False, "backend": "remote", "reason": "down"}):
+        assert isinstance(select_sandbox_backend(), DockerBackend)
+    get_settings.cache_clear()
+
+
+def test_health_check_fallback_when_docker_missing(monkeypatch):
+    get_settings.cache_clear()
+    monkeypatch.setenv("SANDBOX_BACKEND", "docker")
+    monkeypatch.setenv("ENABLE_SANDBOX", "true")
+    with patch("src.sandbox.runner._resolve_docker_binary", side_effect=RuntimeError("Docker CLI not found")):
+        hc = get_sandbox_health()
+    assert hc["available"] is False
+    assert "Docker CLI not found" in hc["reason"]
+    get_settings.cache_clear()
+
+
+def test_infra_error_retries_and_does_not_consume_test_attempts(tmp_path: Path, monkeypatch):
+    get_settings.cache_clear()
+    monkeypatch.setenv("SANDBOX_INFRA_MAX_RETRIES", "2")
+    src = tmp_path / "mod.py"
+    src.write_text("def f(x):\n    return x + 1\n", encoding="utf-8")
+
+    class FlakyInfraBackend(SandboxBackend):
+        name = "flaky"
+
+        def __init__(self):
+            self.calls = 0
+
+        def health_check(self):
+            return {"available": False, "backend": "flaky", "reason": "down"}
+
+        def run(self, spec: SandboxSpec) -> SandboxResult:
+            self.calls += 1
+            return SandboxResult(
+                status="ERROR",
+                stderr="Runner unreachable",
+                error_traceback="Runner unreachable",
+                is_infra_error=True,
+                executed_in_container=False,
+                backend="flaky",
+            )
+
+    backend = FlakyInfraBackend()
+    with patch("time.sleep", return_value=None):
+        res = execute_tests_in_sandbox(str(src), "def test_f(): assert f(1) == 2", backend=backend)
+
+    assert backend.calls == 3  # 1 initial + 2 infra retries
+    assert res["is_infra_error"] is True
+    assert res["executed_in_container"] is False
+
+    # Verify in full pipeline that infra error does not consume MAX_TEST_ATTEMPTS
+    from graph import run_pipeline
+
+    fake_detect = {
+        "agent_name": "bug_detection",
+        "summary": "Issue 1: bad.\nWHY: bug.\nFIX: fix it.",
+        "details": {
+            "raw_findings": "",
+            "filepath": str(src),
+            "proposed_fixes": [{"line_start": 2, "line_end": 2, "replacement": "    return x + 2"}],
+            "patched_code": "def f(x):\n    return x + 2\n",
+            "patch_status": "applied",
+            "patch_error": None,
+            "bug_detected": True,
+        },
+        "confidence": 0.9,
+    }
+    fake_review = {
+        "agent_name": "review_agent",
+        "approved": True,
+        "issues": [],
+        "reviewed_summary": fake_detect["summary"],
+        "llm_available": False,
+    }
+
+    with (
+        patch("graph.analyze_and_explain", return_value=fake_detect),
+        patch("graph.review_bug_detection_output", return_value=fake_review),
+        patch("graph.audit_file", return_value={"agent_name": "security_auditor", "summary": "ok", "details": {"scorecard": {"status": "PASS", "score": 100}}}),
+        patch("src.agents.test_generation.generate_test_suite_for_file", return_value={
+            "status": "GENERATED",
+            "per_function": {"f": "def test_f(): assert f(1) == 2"},
+            "function_code": {"f": "def f(x): return x + 1"},
+            "generation_errors": {},
+            "summary": "1 test",
+        }),
+        patch("src.sandbox.backends.select_sandbox_backend", return_value=backend),
+        patch("time.sleep", return_value=None),
+    ):
+        final = run_pipeline(str(src))
+
+    assert final["test_attempts"] == 1  # Never retried test generation on infra error!
+    assert final["sandbox_status"] == "unavailable"
+    assert final["fix_status"] == "unverified"
+    assert final["patched_code"] is not None  # Patch still returned!
+    assert final["agent_response"]["confidence"] <= 0.5
+    get_settings.cache_clear()
+
+
+def test_verified_impossible_without_both_container_runs(tmp_path: Path):
+    src = tmp_path / "calc.py"
+    src.write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+
+    from graph import run_pipeline
+
+    fake_detect = {
+        "agent_name": "bug_detection",
+        "summary": "Issue 1: wrong op.\nWHY: bug.\nFIX: use +.",
+        "details": {
+            "raw_findings": "",
+            "filepath": str(src),
+            "proposed_fixes": [{"line_start": 2, "line_end": 2, "replacement": "    return a + b"}],
+            "patched_code": "def add(a, b):\n    return a + b\n",
+            "patch_status": "applied",
+            "patch_error": None,
+            "bug_detected": True,
+        },
+        "confidence": 0.9,
+    }
+    fake_review = {"agent_name": "review_agent", "approved": True, "issues": [], "llm_available": False}
+
+    # Simulate original executed=False even though patched claims PASSED
+    orig_fake = {
+        "status": "FAILED",
+        "exit_code": 1,
+        "passed_count": 0,
+        "failed_count": 1,
+        "executed_in_container": False,
+        "cleanup_verified": True,
+        "per_function": {"add": {"status": "FAILED", "executed_in_container": False}},
+    }
+    patch_fake = {
+        "status": "PASSED",
+        "exit_code": 0,
+        "passed_count": 1,
+        "failed_count": 0,
+        "executed_in_container": True,
+        "cleanup_verified": True,
+        "per_function": {"add": {"status": "PASSED", "executed_in_container": True}},
+    }
+
+    with (
+        patch("graph.analyze_and_explain", return_value=fake_detect),
+        patch("graph.review_bug_detection_output", return_value=fake_review),
+        patch("graph.audit_file", return_value={"agent_name": "security_auditor", "summary": "ok", "details": {"scorecard": {"status": "PASS", "score": 100}}}),
+        patch("src.agents.test_generation.generate_test_suite_for_file", return_value={
+            "status": "GENERATED",
+            "per_function": {"add": "def test_add(): assert add(2, 3) == 5"},
+            "function_code": {"add": "def add(a, b): return a - b"},
+            "generation_errors": {},
+            "summary": "1 test",
+        }),
+        patch("src.agents.test_generation.execute_generated_suites_in_sandbox", side_effect=[orig_fake, patch_fake]),
+    ):
+        final = run_pipeline(str(src))
+
+    assert final["fix_status"] != "verified"
+    assert final["sandbox_status"] != "verified"
+
+
+def test_cross_file_layout_resolves_local_imports_without_import_error(tmp_path: Path):
+    repo = tmp_path / "repo"
+    pkg = repo / "app"
+    sub = pkg / "sub"
+    sub.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("from .helpers import mul\n", encoding="utf-8")
+    (pkg / "helpers.py").write_text("def mul(a, b):\n    return a * b\n", encoding="utf-8")
+    target = sub / "service.py"
+    target.write_text("from app.helpers import mul\n\ndef compute(x):\n    return mul(x, 2)\n", encoding="utf-8")
+
+    spec = SandboxSpec(
+        source_filepath=str(target),
+        test_code="from app.sub.service import compute\n\ndef test_compute():\n    assert compute(3) == 6\n",
+        repo_root=str(repo),
+        target_relpath="app/sub/service.py",
+        dependency_files=["app/__init__.py", "app/helpers.py"],
+    )
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    test_filename, _ = _materialize_sandbox_workspace(str(ws), spec)
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", test_filename, "-v"],
+        cwd=str(ws),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    assert "1 passed" in proc.stdout

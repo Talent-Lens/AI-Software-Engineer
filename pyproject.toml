@@ -21,6 +21,11 @@ executionEnvironments = [
 ]
 
 [tool.pytest.ini_options]
+timeout = 60
 markers = [
     "integration: marks tests as slow integration tests",
+    "live_llm: marks tests requiring a live LLM service (Ollama/Groq)",
+    "live_docker: marks tests requiring a live Docker daemon",
+    "live_chroma: marks tests requiring a live ChromaDB server or model download",
+    "network: marks tests requiring external network access",
 ]

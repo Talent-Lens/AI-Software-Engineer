@@ -9,7 +9,7 @@ import os
 from typing import Any
 from src.indexing.chunker import chunk_file
 from src.indexing.git_indexer import GitIncrementalIndexer, SUPPORTED_EXTENSIONS
-from src.indexing.vector_store import get_collection
+from src.indexing.vector_store import get_collection, make_repo_collection_name
 
 
 def get_repository_files(folder_path: str) -> list[str]:
@@ -23,11 +23,20 @@ def get_repository_files(folder_path: str) -> list[str]:
     return repo_files
 
 
-def index_repository(folder_path: str, reset: True = True, collection_name: str = "repo_index") -> Any:
+def index_repository(
+    folder_path: str,
+    reset: bool = True,
+    collection_name: str | None = None,
+    tenant_id: str = "default",
+    repo_id: str | None = None,
+    collection: Any | None = None,
+) -> Any:
     """
-    Performs full repository indexing from scratch.
+    Performs full repository indexing from scratch into a tenant/repo-scoped collection.
     """
-    collection = get_collection(name=collection_name, reset=reset)
+    eff_repo_id = repo_id or os.path.basename(os.path.abspath(folder_path)) or "default"
+    eff_col_name = collection_name or make_repo_collection_name(tenant_id, eff_repo_id)
+    collection = collection or get_collection(name=eff_col_name, reset=reset)
     repo_files = get_repository_files(folder_path)
 
     all_chunks = []
@@ -69,18 +78,22 @@ def index_repository(folder_path: str, reset: True = True, collection_name: str 
 def index_repository_incremental(
     folder_path: str,
     since_commit: str | None = None,
-    collection_name: str = "repo_index",
+    collection_name: str | None = None,
     collection: Any | None = None,
     retriever: Any | None = None,
+    tenant_id: str = "default",
+    repo_id: str | None = None,
 ) -> dict[str, Any]:
     """
     Performs incremental repository re-indexing using Git diffs.
     Only updates modified, added, deleted, or renamed files.
     """
+    eff_repo_id = repo_id or os.path.basename(os.path.abspath(folder_path)) or "default"
+    eff_col_name = collection_name or make_repo_collection_name(tenant_id, eff_repo_id)
     indexer = GitIncrementalIndexer(
         repo_path=folder_path,
         collection=collection,
-        collection_name=collection_name,
+        collection_name=eff_col_name,
     )
     return indexer.index_incremental(since_commit=since_commit, retriever=retriever)
 

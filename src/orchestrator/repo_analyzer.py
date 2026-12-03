@@ -1,0 +1,643 @@
+"""
+Repository Orchestrator — prioritized file selection, bounded parallel LangGraph
+execution, shared LLM/sandbox semaphores, global budget, caching, deduplication,
+and static-only fallback on budget exhaustion.
+"""
+from __future__ import annotations
+
+import ast
+import concurrent.futures
+import hashlib
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence
+
+from src.config.settings import get_settings
+from src.context.repository_context import RepositoryContextService
+from src.orchestrator.job_store import JobStore
+
+logger = logging.getLogger("ai_engineer.orchestrator")
+
+SUPPORTED_CODE_EXTENSIONS = {
+    ".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".go", ".rs", ".cpp", ".c", ".sql",
+}
+
+IGNORED_DIR_PARTS = {
+    "node_modules", "venv", ".venv", ".git", "dist", "build", "__pycache__",
+    ".pytest_cache", ".mypy_cache", "vendor", "third_party", "target",
+}
+
+GENERATED_SUFFIXES = (".min.js", ".min.css", "_pb2.py", ".pb.go", ".g.dart", ".lock")
+
+SECURITY_SENSITIVE_KEYWORDS = (
+    "auth", "login", "passwd", "password", "secret", "token", "jwt", "session",
+    "sql", "db", "query", "exec", "eval", "pickle", "upload", "admin", "api",
+    "crypto", "oauth", "webhook", "sanitize", "parse",
+)
+
+SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+
+
+def _is_binary_file(path: Path) -> bool:
+    try:
+        with open(path, "rb") as f:
+            chunk = f.read(2048)
+        return b"\x00" in chunk
+    except Exception:
+        return True
+
+
+def _compute_file_hash(path: Path) -> str:
+    try:
+        data = path.read_bytes()
+    except Exception:
+        data = b""
+    return hashlib.sha256(data).hexdigest()
+
+
+def _static_only_scan(filepath: str, relpath: str) -> Dict[str, Any]:
+    """Fallback static-only AST/regex scan used ONLY when LLM/wall-clock budget is exhausted."""
+    from src.agents.security_auditor import SecurityASTScanner
+
+    try:
+        content = Path(filepath).read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        content = ""
+
+    security_issues: List[Dict[str, Any]] = []
+    bug_issues: List[Dict[str, Any]] = []
+
+    if relpath.endswith(".py") and content.strip():
+        try:
+            scanner = SecurityASTScanner(content, filename=relpath)
+            scanner.visit(ast.parse(content))
+            for finding in scanner.findings:
+                security_issues.append({
+                    "title": finding.title,
+                    "rule": finding.owasp_category,
+                    "severity": finding.severity,
+                    "line": finding.line_number,
+                    "description": finding.description,
+                    "remediation": finding.remediation,
+                })
+        except Exception:
+            pass
+
+        for idx, line in enumerate(content.splitlines(), start=1):
+            stripped = line.strip()
+            if stripped == "except:" or stripped.startswith("except:"):
+                bug_issues.append({
+                    "rule": "BARE_EXCEPT",
+                    "line": idx,
+                    "message": "Bare except clause catches SystemExit and KeyboardInterrupt silently.",
+                })
+
+    return {
+        "filepath": relpath,
+        "name": os.path.basename(relpath),
+        "path": relpath,
+        "language": "python" if relpath.endswith(".py") else os.path.splitext(relpath)[1].lstrip("."),
+        "analysis_mode": "static-only",
+        "context_status": "unavailable",
+        "context_reason": "Budget exhausted; static-only fallback.",
+        "sandbox_status": "skipped",
+        "sandbox_reason": "Budget exhausted; static-only fallback.",
+        "fix_status": "no_fix_proposed",
+        "patch_status": "no_fix_proposed",
+        "proposed_fix": [],
+        "patched_code": None,
+        "original_code": content,
+        "has_security_risk": bool(security_issues),
+        "has_bug": bool(bug_issues),
+        "security_issues": security_issues,
+        "bug_issues": bug_issues,
+        "llm_calls_used": 0,
+        "cached": False,
+    }
+
+
+class GlobalJobBudget:
+    """Thread-safe shared budget across all parallel file workers."""
+
+    def __init__(self, max_llm_calls: int, max_wall_clock_seconds: float) -> None:
+        self.max_llm_calls = max(0, int(max_llm_calls))
+        self.max_wall_clock_seconds = max(1.0, float(max_wall_clock_seconds))
+        self.start_time = time.monotonic()
+        self._lock = threading.Lock()
+        self.llm_calls_used = 0
+
+    def remaining_llm_calls(self) -> int:
+        with self._lock:
+            return max(0, self.max_llm_calls - self.llm_calls_used)
+
+    def consume_llm_calls(self, count: int) -> None:
+        with self._lock:
+            self.llm_calls_used += max(0, int(count))
+
+    def is_exhausted(self) -> Optional[str]:
+        if time.monotonic() - self.start_time >= self.max_wall_clock_seconds:
+            return "wall_clock_budget_exceeded"
+        with self._lock:
+            if self.llm_calls_used >= self.max_llm_calls:
+                return "llm_budget_exceeded"
+        return None
+
+
+def select_and_prioritize_files(
+    repo_root: str | Path,
+    candidate_relpaths: Optional[Sequence[str]] = None,
+    max_files: Optional[int] = None,
+    max_file_bytes: Optional[int] = None,
+) -> tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
+    """
+    Select and risk-rank repository files, skipping vendored, generated, minified,
+    binary, and oversized files. Returns (selected_entries, skipped_entries).
+    """
+    settings = get_settings()
+    limit = max_files if max_files is not None else settings.max_repo_files
+    byte_limit = max_file_bytes if max_file_bytes is not None else settings.max_file_bytes
+    root = Path(repo_root).resolve()
+
+    discovered: List[Path] = []
+    skipped: List[Dict[str, str]] = []
+
+    if candidate_relpaths is not None:
+        for rel in candidate_relpaths:
+            p = (root / rel).resolve()
+            if p.is_file():
+                discovered.append(p)
+    else:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in IGNORED_DIR_PARTS]
+            for fname in filenames:
+                discovered.append(Path(dirpath) / fname)
+
+    # First pass: filter out ignored/binary/oversized
+    eligible: List[tuple[Path, str, int]] = []
+    for p in discovered:
+        try:
+            rel = str(p.relative_to(root)).replace("\\", "/")
+        except ValueError:
+            rel = str(p).replace("\\", "/")
+        lower = rel.lower()
+
+        if any(f"/{part}/" in f"/{lower}" for part in IGNORED_DIR_PARTS):
+            skipped.append({"path": rel, "reason": "vendored_or_ignored_dir"})
+            continue
+        if lower.endswith(GENERATED_SUFFIXES):
+            skipped.append({"path": rel, "reason": "generated_or_minified"})
+            continue
+        ext = os.path.splitext(lower)[1]
+        if ext not in SUPPORTED_CODE_EXTENSIONS:
+            skipped.append({"path": rel, "reason": "unsupported_extension"})
+            continue
+        try:
+            size = p.stat().st_size
+        except OSError:
+            skipped.append({"path": rel, "reason": "unreadable"})
+            continue
+        if size == 0:
+            skipped.append({"path": rel, "reason": "empty_file"})
+            continue
+        if size > byte_limit:
+            skipped.append({"path": rel, "reason": f"exceeds_max_file_bytes ({size} > {byte_limit})"})
+            continue
+        if _is_binary_file(p):
+            skipped.append({"path": rel, "reason": "binary_file"})
+            continue
+        eligible.append((p, rel, size))
+
+    # Compute simple import centrality for Python files
+    import_counts: Dict[str, int] = {}
+    for p, rel, _ in eligible:
+        if rel.endswith(".py"):
+            try:
+                src = p.read_text(encoding="utf-8", errors="ignore")
+                for m in re.findall(r"(?:from|import)\s+([a-zA-Z0-9_.]+)", src):
+                    mod_stem = m.split(".")[-1]
+                    import_counts[mod_stem] = import_counts.get(mod_stem, 0) + 1
+            except Exception:
+                pass
+
+    scored: List[Dict[str, Any]] = []
+    for p, rel, size in eligible:
+        lower = rel.lower()
+        stem = os.path.splitext(os.path.basename(lower))[0]
+        score = 0.0
+        if any(kw in lower for kw in SECURITY_SENSITIVE_KEYWORDS):
+            score += 50.0
+        if any(ep in lower for ep in ("app.py", "main.py", "server.py", "graph.py", "index.")):
+            score += 30.0
+        if lower.endswith(".py"):
+            score += 15.0
+        if "test" in lower:
+            score -= 20.0
+        score += min(25.0, float(import_counts.get(stem, 0)) * 5.0)
+        score += min(10.0, size / 2000.0)
+        scored.append({
+            "abspath": str(p),
+            "relpath": rel,
+            "size": size,
+            "priority_score": round(score, 2),
+        })
+
+    scored.sort(key=lambda x: (-x["priority_score"], x["relpath"]))
+    selected = scored[:limit]
+    for extra in scored[limit:]:
+        skipped.append({"path": extra["relpath"], "reason": f"budget_file_limit (max_files={limit})"})
+
+    return selected, skipped
+
+
+def dedupe_and_sort_findings(file_results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Deduplicate findings by root cause across files (surfacing related_locations)
+    and sort by severity descending.
+    """
+    grouped: Dict[tuple[str, str], Dict[str, Any]] = {}
+
+    for fres in file_results:
+        fpath = fres.get("path") or fres.get("filepath") or ""
+        for sec in fres.get("security_issues") or []:
+            title = str(sec.get("title") or sec.get("rule") or "Security Issue").strip()
+            rule = str(sec.get("rule") or "").strip()
+            key = ("security", f"{rule.lower()}::{title.lower()}")
+            loc = {"file": fpath, "line": sec.get("line", sec.get("line_number", 1))}
+            if key not in grouped:
+                grouped[key] = {
+                    "kind": "security",
+                    "title": title,
+                    "rule": rule,
+                    "severity": str(sec.get("severity") or "MEDIUM").upper(),
+                    "primary_file": fpath,
+                    "line": loc["line"],
+                    "description": sec.get("description", ""),
+                    "related_locations": [loc],
+                }
+            else:
+                if loc not in grouped[key]["related_locations"]:
+                    grouped[key]["related_locations"].append(loc)
+
+        for bug in fres.get("bug_issues") or []:
+            rule = str(bug.get("rule") or "BUG").strip()
+            msg = str(bug.get("message") or "").strip()
+            key = ("bug", f"{rule.lower()}::{msg.lower()[:80]}")
+            loc = {"file": fpath, "line": bug.get("line", 1)}
+            if key not in grouped:
+                grouped[key] = {
+                    "kind": "bug",
+                    "title": rule,
+                    "rule": rule,
+                    "severity": "MEDIUM",
+                    "primary_file": fpath,
+                    "line": loc["line"],
+                    "description": msg,
+                    "related_locations": [loc],
+                }
+            else:
+                if loc not in grouped[key]["related_locations"]:
+                    grouped[key]["related_locations"].append(loc)
+
+    findings = list(grouped.values())
+    findings.sort(key=lambda f: (SEVERITY_ORDER.get(f["severity"], 99), f["primary_file"], int(f.get("line") or 0)))
+    return findings
+
+
+def run_integration_check(
+    repo_root: str | Path,
+    patches: List[Dict[str, str]],
+    timeout_seconds: int = 30,
+) -> Dict[str, Any]:
+    """
+    Apply all accepted patches in an isolated scratch copy of `repo_root`,
+    detect conflicts, and run the repo's own pytest suite if present.
+    """
+    root = Path(repo_root).resolve()
+    applied: List[str] = []
+    conflicts: List[Dict[str, str]] = []
+
+    with tempfile.TemporaryDirectory(prefix="cg_integ_") as tmpdir:
+        scratch = Path(tmpdir) / "repo"
+        shutil.copytree(
+            root,
+            scratch,
+            ignore=shutil.ignore_patterns(".git", "node_modules", "venv", ".venv", "__pycache__"),
+        )
+
+        seen_paths: set[str] = set()
+        for p in patches:
+            rel = str(p.get("path") or p.get("relpath") or "").replace("\\", "/").lstrip("/")
+            code = p.get("patched_code")
+            if not rel or code is None:
+                continue
+            if rel in seen_paths:
+                conflicts.append({"path": rel, "reason": "Multiple patches target the same file."})
+                continue
+            seen_paths.add(rel)
+            dst = (scratch / rel).resolve()
+            try:
+                dst.relative_to(scratch.resolve())
+            except ValueError:
+                conflicts.append({"path": rel, "reason": "Path escapes repository root."})
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(code, encoding="utf-8")
+            applied.append(rel)
+
+        # Check if repo has tests
+        has_tests = any(scratch.rglob("test_*.py")) or any(scratch.rglob("*_test.py"))
+        tests_passed: Optional[bool] = None
+        output = ""
+        if has_tests and not conflicts:
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-m", "pytest", "-q", "--tb=short"],
+                    cwd=str(scratch),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                )
+                tests_passed = proc.returncode == 0
+                output = (proc.stdout + "\n" + proc.stderr).strip()[:2000]
+            except subprocess.TimeoutExpired:
+                tests_passed = False
+                output = f"Integration pytest timed out after {timeout_seconds}s."
+            except Exception as err:
+                tests_passed = False
+                output = f"Integration pytest error: {err}"
+
+        return {
+            "applied": applied,
+            "conflicts": conflicts,
+            "has_tests": has_tests,
+            "tests_passed": tests_passed,
+            "output": output,
+        }
+
+
+class RepoAnalyzer:
+    """
+    Bounded parallel orchestrator running the per-file LangGraph pipeline
+    with shared semaphores, global budget, caching, and static-only fallback.
+    """
+
+    def __init__(
+        self,
+        job_store: Optional[JobStore] = None,
+        pipeline_runner: Optional[Callable[..., Dict[str, Any]]] = None,
+    ) -> None:
+        self.settings = get_settings()
+        self.job_store = job_store or JobStore()
+        self._pipeline_runner = pipeline_runner
+        self.llm_semaphore = threading.Semaphore(max(1, self.settings.global_llm_concurrency))
+        self.sandbox_semaphore = threading.Semaphore(max(1, self.settings.global_sandbox_concurrency))
+
+    def _run_one_file(
+        self,
+        entry: Dict[str, Any],
+        repo_id: str,
+        tenant_id: str,
+        commit_sha: Optional[str],
+        context_service: RepositoryContextService,
+        budget: GlobalJobBudget,
+        job_id: str,
+    ) -> Dict[str, Any]:
+        abspath = entry["abspath"]
+        relpath = entry["relpath"]
+
+        if self.job_store.is_cancelled(job_id):
+            return {
+                "filepath": relpath,
+                "name": os.path.basename(relpath),
+                "path": relpath,
+                "analysis_mode": "cancelled",
+                "context_status": "unavailable",
+                "sandbox_status": "skipped",
+                "fix_status": "no_fix_proposed",
+                "security_issues": [],
+                "bug_issues": [],
+                "cached": False,
+            }
+
+        file_hash = _compute_file_hash(Path(abspath))
+        cache_key = hashlib.sha256(
+            f"{tenant_id}|{repo_id}|{file_hash}|{commit_sha or 'head'}|{self.settings.pipeline_version}".encode("utf-8")
+        ).hexdigest()
+
+        cached = self.job_store.get_cached_file_result(cache_key)
+        if cached is not None:
+            cached_copy = dict(cached)
+            cached_copy["cached"] = True
+            cached_copy["path"] = relpath
+            cached_copy["filepath"] = relpath
+            return cached_copy
+
+        exhausted = budget.is_exhausted()
+        if exhausted:
+            res = _static_only_scan(abspath, relpath)
+            res["static_only_reason"] = exhausted
+            return res
+
+        runner_fn = self._pipeline_runner
+        if runner_fn is None:
+            from graph import run_pipeline
+            runner_fn = run_pipeline
+
+        # Run LangGraph pipeline under shared LLM semaphore & per-file timeout
+        with self.llm_semaphore:
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            fut = ex.submit(
+                runner_fn,
+                abspath,
+                None,
+                repo_id,
+                tenant_id,
+                context_service,
+            )
+            try:
+                raw = fut.result(timeout=self.settings.per_file_timeout_seconds)
+                ex.shutdown(wait=False)
+            except concurrent.futures.TimeoutError:
+                ex.shutdown(wait=False)
+                res = _static_only_scan(abspath, relpath)
+                res["static_only_reason"] = f"per_file_timeout ({self.settings.per_file_timeout_seconds}s)"
+                return res
+            except Exception as err:
+                ex.shutdown(wait=False)
+                logger.warning("Pipeline failed for %s: %s", relpath, err)
+                res = _static_only_scan(abspath, relpath)
+                res["static_only_reason"] = f"pipeline_error: {err}"
+                return res
+
+        budget.consume_llm_calls(int(raw.get("llm_calls_used", 0) or 0))
+        content = Path(abspath).read_text(encoding="utf-8", errors="ignore")
+
+        sec_vulns = (
+            (raw.get("security_response") or {})
+            .get("details", {})
+            .get("scorecard", {})
+            .get("vulnerabilities", [])
+        )
+        security_issues = [
+            {
+                "title": v.get("title", "Security Issue"),
+                "rule": v.get("owasp_category", v.get("rule", "")),
+                "severity": v.get("severity", "MEDIUM"),
+                "line": v.get("line_number", v.get("line", 1)),
+                "description": v.get("description", ""),
+                "remediation": v.get("remediation", ""),
+            }
+            for v in sec_vulns
+        ]
+        agent_resp = raw.get("agent_response") or {}
+        proposed_fixes = list(raw.get("proposed_fix") or [])
+        bug_issues = []
+        if (agent_resp.get("details") or {}).get("bug_detected") or proposed_fixes:
+            bug_issues.append({
+                "rule": "LLM_BUG_DETECTION",
+                "line": (proposed_fixes[0].get("line_start", 1) if proposed_fixes else 1),
+                "message": agent_resp.get("summary", "Bug detected"),
+            })
+
+        formatted = {
+            "id": f"file-{repo_id}-{hashlib.md5(relpath.encode()).hexdigest()[:8]}",
+            "filepath": relpath,
+            "name": os.path.basename(relpath),
+            "path": relpath,
+            "language": "python" if relpath.endswith(".py") else os.path.splitext(relpath)[1].lstrip("."),
+            "analysis_mode": "langgraph",
+            "context_status": raw.get("context_status", "unavailable"),
+            "context_reason": raw.get("context_reason", ""),
+            "sandbox_status": raw.get("sandbox_status", "skipped"),
+            "sandbox_reason": raw.get("sandbox_reason", ""),
+            "fix_status": raw.get("fix_status", "no_fix_proposed"),
+            "patch_status": raw.get("patch_status", "no_fix_proposed"),
+            "proposed_fix": raw.get("patched_code") or content,
+            "proposed_fixes": proposed_fixes,
+            "patched_code": raw.get("patched_code"),
+            "original_code": content,
+            "has_security_risk": bool(security_issues),
+            "has_bug": bool(bug_issues),
+            "security_issues": security_issues,
+            "bug_issues": bug_issues,
+            "agent_response": agent_resp,
+            "review": raw.get("review") or {},
+            "security_response": raw.get("security_response") or {},
+            "sandbox_results_original": raw.get("sandbox_results_original") or {},
+            "sandbox_results_patched": raw.get("sandbox_results_patched") or {},
+            "llm_calls_used": int(raw.get("llm_calls_used", 0) or 0),
+            "cached": False,
+        }
+        self.job_store.set_cached_file_result(cache_key, formatted)
+        return formatted
+
+    def analyze_directory(
+        self,
+        repo_root: str | Path,
+        repo_id: str,
+        tenant_id: str = "default",
+        candidate_relpaths: Optional[Sequence[str]] = None,
+        max_files: Optional[int] = None,
+        commit_sha: Optional[str] = None,
+        collection: Any | None = None,
+        job_id: Optional[str] = None,
+        run_integration: bool = False,
+    ) -> Dict[str, Any]:
+        """Run full orchestrated analysis over `repo_root`."""
+        jid = job_id or f"job_{uuid.uuid4().hex[:12]}"
+        selected, skipped = select_and_prioritize_files(
+            repo_root=repo_root,
+            candidate_relpaths=candidate_relpaths,
+            max_files=max_files,
+        )
+
+        existing = self.job_store.get_job(jid)
+        if existing is None:
+            self.job_store.create_job(jid, repo_id=repo_id, tenant_id=tenant_id, total_files=len(selected))
+        self.job_store.update_job_status(jid, "running", total_files=len(selected))
+
+        ctx_svc = RepositoryContextService(
+            repo_id=repo_id,
+            repo_root=repo_root,
+            collection=collection,
+            commit_sha=commit_sha,
+            tenant_id=tenant_id,
+        )
+        budget = GlobalJobBudget(
+            max_llm_calls=self.settings.job_llm_budget,
+            max_wall_clock_seconds=self.settings.job_wall_clock_seconds,
+        )
+
+        file_results: List[Dict[str, Any]] = []
+        max_workers = max(1, min(self.settings.max_parallel_files, len(selected) or 1))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            future_to_entry = {
+                pool.submit(
+                    self._run_one_file,
+                    entry,
+                    repo_id,
+                    tenant_id,
+                    commit_sha,
+                    ctx_svc,
+                    budget,
+                    jid,
+                ): entry
+                for entry in selected
+            }
+            for fut in concurrent.futures.as_completed(future_to_entry):
+                res = fut.result()
+                file_results.append(res)
+                self.job_store.append_partial_result(jid, res)
+
+        deduped = dedupe_and_sort_findings(file_results)
+        analyzed_count = sum(1 for r in file_results if r.get("analysis_mode") == "langgraph" and not r.get("cached"))
+        cached_count = sum(1 for r in file_results if r.get("cached"))
+        static_count = sum(1 for r in file_results if r.get("analysis_mode") == "static-only")
+
+        integration_result = None
+        if run_integration:
+            patches = [
+                {"path": r["path"], "patched_code": r["patched_code"]}
+                for r in file_results
+                if r.get("patched_code")
+            ]
+            if patches:
+                integration_result = run_integration_check(repo_root, patches)
+
+        final_status = "cancelled" if self.job_store.is_cancelled(jid) else "completed"
+        report = {
+            "status": "success" if final_status == "completed" else final_status,
+            "job_id": jid,
+            "repo_id": repo_id,
+            "tenant_id": tenant_id,
+            "files_analyzed": len(file_results),
+            "files": file_results,
+            "skipped_files": skipped,
+            "findings": deduped,
+            "coverage": {
+                "total_selected": len(selected),
+                "analyzed_langgraph": analyzed_count,
+                "cached": cached_count,
+                "static_only": static_count,
+                "skipped": len(skipped),
+            },
+            "budget": {
+                "llm_calls_used": budget.llm_calls_used,
+                "max_llm_calls": budget.max_llm_calls,
+                "elapsed_seconds": round(time.monotonic() - budget.start_time, 3),
+                "max_wall_clock_seconds": budget.max_wall_clock_seconds,
+            },
+            "integration_check": integration_result,
+        }
+        self.job_store.update_job_status(jid, final_status, final_report=report)
+        return report

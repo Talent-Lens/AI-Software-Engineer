@@ -570,3 +570,298 @@ def test_crossfile_checkout_resolves_pricing_and_verifies_in_sandbox(monkeypatch
     assert final["sandbox_results_patched"]["status"] == "PASSED"
     assert final["sandbox_status"] == "verified"
     assert final["fix_status"] == "verified"
+
+
+def test_review_grounding_reanchors_exact_and_whitespace_across_repair_pass():
+    from src.agents.review_agent import review_bug_detection_output
+
+    pricing = str(Path("tests/fixtures/crossfile_repo/pricing.py").resolve())
+    patched_code = Path(pricing).read_text(encoding="utf-8").replace(
+        "return None  # type: ignore[return-value]",
+        "return float(price)",
+    )
+
+    # Case 1: Reproduce exact live failure: snippet `'discount_pct <= 0'` is on line 7,
+    # while summary falsely cites `WHICH LINE(S): 8-9` (the return lines).
+    shifted_summary = (
+        "Issue 1: pricing.apply_discount\n"
+        "- WHY it matters: `discount_pct <= 0` returns None.\n"
+        "- WHICH LINE(S): 8-9\n"
+        "- POSSIBLE FIX: Return `float(price)`."
+    )
+    det_resp = {
+        "summary": shifted_summary,
+        "details": {
+            "raw_findings": "",
+            "filepath": pricing,
+            "patched_code": patched_code,
+            "patch_status": "applied",
+        },
+    }
+    with patch("src.agents.review_agent.LLMReviewVerifier.verify", return_value={"overall_verdict": "approve", "_review_provider": "groq", "_review_model": "openai/gpt-oss-120b", "comments": "ok"}):
+        rev = review_bug_detection_output(det_resp, filepath=pricing)
+
+    assert rev["approved"] is True, rev["issues"]
+    assert rev["reanchored"] is True
+    assert not any("Code grounding mismatch" in iss for iss in rev["issues"])
+    assert "7" in rev["reviewed_summary"]
+
+    # Case 2: Whitespace-normalized match (`return None # type: ignore[return-value]` vs two spaces on line 9)
+    ws_summary = (
+        "Issue 1: apply_discount\n"
+        "- WHY it matters: `return None # type: ignore[return-value]` crashes caller.\n"
+        "- WHICH LINE(S): 5\n"
+        "- POSSIBLE FIX: Return `float(price)`."
+    )
+    det_ws = {
+        "summary": ws_summary,
+        "details": {"raw_findings": "", "filepath": pricing, "patched_code": patched_code, "patch_status": "applied"},
+    }
+    with patch("src.agents.review_agent.LLMReviewVerifier.verify", return_value={"overall_verdict": "approve", "_review_provider": "groq", "_review_model": "openai/gpt-oss-120b", "comments": "ok"}):
+        rev_ws = review_bug_detection_output(det_ws, filepath=pricing)
+    assert rev_ws["approved"] is True, rev_ws["issues"]
+    assert rev_ws["reanchored"] is True
+    assert "9" in rev_ws["reviewed_summary"]
+
+    # Case 3: Multi-pass repair pipeline: repair pass cites `'discount_pct <= 0'` at shifted lines 5-6 ->
+    # must re-anchor to line 7, approve cleanly, and verify in sandbox.
+    import json
+    import subprocess
+    import sys
+    import graph as g_mod
+
+    partial_json = json.dumps({
+        "summary": "Issue 1: apply_discount\n- WHY it matters: discount_pct == 0 returns None.\n- WHICH LINE(S): 7-9\n- POSSIBLE FIX: Handle 0.",
+        "proposed_fixes": [{
+            "function": "apply_discount",
+            "line_start": 7,
+            "line_end": 9,
+            "original_snippet": "    if discount_pct <= 0:\n        # BUG: returns None instead of float(price), causing TypeError in callers\n        return None  # type: ignore[return-value]",
+            "replacement_snippet": "    if discount_pct == 0:\n        return float(price)\n    return None",
+            "rationale": "Partial 0 check only",
+        }],
+    })
+    repair_json = json.dumps({
+        "summary": "Issue 1: apply_discount\n- WHY it matters: `discount_pct <= 0` returns None.\n- WHICH LINE(S): 8-9\n- POSSIBLE FIX: Return float(price).",
+        "proposed_fixes": [{
+            "function": "apply_discount",
+            "line_start": 8,
+            "line_end": 9,
+            "original_snippet": "    if discount_pct <= 0:\n        # BUG: returns None instead of float(price), causing TypeError in callers\n        return None  # type: ignore[return-value]",
+            "replacement_snippet": "    if discount_pct <= 0:\n        return float(price)",
+            "rationale": "Handle all discount_pct <= 0",
+        }],
+    })
+
+    def _sb_local(src_path, t_code, **kw):
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="cg_sb_reanch_") as td:
+            tgt = Path(td) / "pricing.py"
+            tgt.write_text(Path(src_path).read_text(encoding="utf-8"), encoding="utf-8")
+            tf = Path(td) / "test_pricing.py"
+            tf.write_text("from pricing import apply_discount\n" + t_code, encoding="utf-8")
+            p = subprocess.run([sys.executable, "-m", "pytest", str(tf), "-q"], cwd=td, capture_output=True, text=True)
+            return {
+                "status": "PASSED" if p.returncode == 0 else "FAILED",
+                "exit_code": p.returncode,
+                "passed_count": 1 if p.returncode == 0 else 0,
+                "failed_count": 0 if p.returncode == 0 else 1,
+                "duration": 0.1,
+                "stdout": p.stdout,
+                "stderr": p.stderr,
+                "error_traceback": None if p.returncode == 0 else (p.stdout + p.stderr)[-400:],
+                "executed_in_container": True,
+                "cleanup_verified": True,
+            }
+
+    with patch("src.agents.bug_detection._is_ollama_available_or_mocked", return_value=True), \
+         patch("src.agents.bug_detection._call_ollama_structured", side_effect=[partial_json, repair_json]), \
+         patch("src.agents.review_agent.LLMReviewVerifier.verify", return_value={"overall_verdict": "approve", "_review_provider": "groq", "_review_model": "openai/gpt-oss-120b", "comments": "ok"}), \
+         patch("src.agents.security_auditor.GroqSecurityAuditor.audit_code", return_value=[]), \
+         patch("src.agents.test_generation._is_ollama_available_or_mocked", return_value=True), \
+         patch("src.agents.test_generation._call_ollama_with_timeout", return_value="def test_neg():\n    assert apply_discount(100.0, -5.0) == 100.0\n"), \
+         patch("src.agents.test_generation.execute_tests_in_sandbox", side_effect=_sb_local):
+        final = g_mod.run_pipeline(pricing)
+
+    assert final["repair_attempts"] == 1
+    assert final["review_status"] == "approved"
+    assert "7" in final["review"]["reviewed_summary"]
+    assert final["sandbox_status"] == "verified"
+    assert final["fix_status"] == "verified"
+
+
+def test_ambiguous_failure_identical_vs_differing_vs_verified_and_crossfile_flagged():
+    from src.agents.test_generation import analyze_dual_sandbox_results
+
+    def _sb(status, passed_names=(), failed_names=(), err="AssertionError: assert False"):
+        lines = [f"test_mod.py::{n} PASSED" for n in passed_names] + [
+            f"test_mod.py::{n} FAILED" for n in failed_names
+        ]
+        if failed_names:
+            lines.append(f"E   {err}")
+        return {
+            "status": status,
+            "exit_code": 0 if status == "PASSED" else 1,
+            "passed_count": len(passed_names),
+            "failed_count": len(failed_names),
+            "stdout": "\n".join(lines),
+            "stderr": "",
+            "error_traceback": f"E   {err}" if status == "FAILED" else None,
+            "executed_in_container": True,
+            "cleanup_verified": True,
+        }
+
+    # 1. Original fails and patched passes the exact same tests -> verified
+    orig_v = _sb("FAILED", passed_names=("test_norm",), failed_names=("test_zero",), err="TypeError: NoneType")
+    patch_v = _sb("PASSED", passed_names=("test_norm", "test_zero"))
+    res_v = analyze_dual_sandbox_results(
+        filepath="checkout.py",
+        test_generation_state={"status": "GENERATED", "per_function": {"calculate_total": "def test_norm(): pass\ndef test_zero(): pass"}, "generation_errors": {}},
+        sandbox_results_original={"executed_in_container": True, "passed_count": 1, "per_function": {"calculate_total": orig_v}},
+        sandbox_results_patched={"executed_in_container": True, "passed_count": 2, "per_function": {"calculate_total": patch_v}},
+        patch_status="applied",
+    )
+    assert res_v["classification"] == "fix_verified"
+    assert res_v["fix_status"] == "verified"
+
+    # 2. Both fail identically (unflagged) -> ambiguous_failure with identical_failure label
+    res_id = analyze_dual_sandbox_results(
+        filepath="mod.py",
+        test_generation_state={"status": "GENERATED", "per_function": {"f": "def test_a(): assert f() == 1"}, "generation_errors": {}},
+        sandbox_results_original={"executed_in_container": True, "per_function": {"f": _sb("FAILED", failed_names=("test_a",), err="AssertionError: assert 0 == 1")}},
+        sandbox_results_patched={"executed_in_container": True, "per_function": {"f": _sb("FAILED", failed_names=("test_a",), err="AssertionError: assert 0 == 1")}},
+        patch_status="applied",
+        bug_context={"details": {"proposed_fixes": [], "raw_findings": ""}},
+    )
+    assert res_id["classification"] == "ambiguous_failure"
+    assert res_id["per_function"]["f"]["failure_comparison"] == "identical_failure"
+    assert "identically" in res_id["summary"].lower()
+
+    # 3. Patched run differs in failing tests -> labeled with exact diff reason
+    res_diff = analyze_dual_sandbox_results(
+        filepath="mod.py",
+        test_generation_state={"status": "GENERATED", "per_function": {"f": "def test_a(): pass\ndef test_b(): pass"}, "generation_errors": {}},
+        sandbox_results_original={"executed_in_container": True, "per_function": {"f": _sb("FAILED", failed_names=("test_a", "test_b"), err="TypeError: NoneType")}},
+        sandbox_results_patched={"executed_in_container": True, "per_function": {"f": _sb("FAILED", passed_names=("test_a",), failed_names=("test_b",), err="AssertionError: assert 1 == 2")}},
+        patch_status="applied",
+        bug_context={"details": {"proposed_fixes": [], "raw_findings": ""}},
+    )
+    assert res_diff["classification"] == "ambiguous_failure"
+    assert res_diff["per_function"]["f"]["failure_comparison"] == "differing_failures"
+    assert res_diff["per_function"]["f"]["fixed_tests"] == ["test_a"]
+    assert "differs in failing tests" in res_diff["summary"].lower()
+
+    # 4. Cross-file checkout.py with fix in pricing.py must NOT be mislabeled ambiguous_failure -> fix_insufficient
+    res_cf = analyze_dual_sandbox_results(
+        filepath="checkout.py",
+        test_generation_state={"status": "GENERATED", "per_function": {"calculate_total": "def test_z(): pass"}, "generation_errors": {}},
+        sandbox_results_original={"executed_in_container": True, "per_function": {"calculate_total": orig_v}},
+        sandbox_results_patched={"executed_in_container": True, "per_function": {"calculate_total": _sb("FAILED", failed_names=("test_z",), err="AssertionError: wrong")}},
+        patch_status="applied",
+        bug_context={"details": {"filepath": "checkout.py", "root_cause_file": "pricing.py", "patch_status": "applied", "proposed_fixes": [{"function": "pricing.apply_discount"}], "raw_findings": ""}},
+    )
+    assert res_cf["classification"] == "fix_insufficient"
+    assert res_cf["loop_target"] == "detect"
+
+
+def test_wall_clock_budget_excludes_retry_after_waits_and_reports_both(monkeypatch, tmp_path: Path):
+    import graph as g_mod
+    from src.agents import llm_client
+    from src.orchestrator.repo_analyzer import GlobalJobBudget
+
+    get_settings.cache_clear()
+    reset_throttle_stats()
+
+    # Simulate 5.0s total elapsed where 4.7s was sleeping on Retry-After -> active compute 0.3s < 1.0s
+    clock = {"t": 100.0}
+    monkeypatch.setattr(g_mod.time, "monotonic", lambda: clock["t"])
+
+    budget = GlobalJobBudget(max_llm_calls=50, max_wall_clock_seconds=1.0)
+    st = g_mod.build_initial_state(str(tmp_path / "a.py"))
+    st["pipeline_start_time"] = clock["t"]
+
+    clock["t"] = 105.0
+    with llm_client._STATS_LOCK:
+        llm_client._THROTTLE_STATS["throttle_wait_seconds"] = 4.7
+
+    # Must NOT exhaust wall-clock budget due to provider wait time
+    assert g_mod._budget_exceeded_reason(st) is None
+    assert budget.is_exhausted() is None
+    snap = budget.timing_snapshot()
+    assert snap["wall_clock_seconds"] == 5.0
+    assert snap["throttle_wait_seconds"] == 4.7
+    assert snap["active_compute_seconds"] == 0.3
+
+    # Once active compute reaches budget (e.g. +1.5s without additional wait -> active=1.8s > 1.0s), exhausts
+    clock["t"] = 106.5
+    assert budget.is_exhausted() == "wall_clock_budget_exceeded"
+    reset_throttle_stats()
+    get_settings.cache_clear()
+
+
+def test_free_tier_llm_call_reduction_and_refinement_traceback(tmp_path: Path, monkeypatch):
+    import graph as g_mod
+    from src.agents.security_auditor import GroqSecurityAuditor
+
+    # 1. Static SQLi on db_queries.py -> security skips LLM & generate_tests skips LLM
+    db_q = str(Path("tests/fixtures/crossfile_repo/db_queries.py").resolve())
+    sec_llm_mock = MagicMock(return_value=[])
+    with patch.object(GroqSecurityAuditor, "audit_code", sec_llm_mock):
+        sec_out = g_mod.security_node({"filepath": db_q, "context_prefix": "", "patch_status": "no_fix_proposed"})
+    assert sec_llm_mock.call_count == 0
+    assert sec_out["security_response"]["details"]["scorecard"]["status"] == "FAIL"
+    assert sec_out["security_response"]["details"]["llm_skipped_reason"] == "static_ast_decided_fail"
+
+    tg_llm_mock = MagicMock()
+    with patch("src.agents.test_generation.generate_test_suite_for_file", tg_llm_mock):
+        tg_out = g_mod.generate_tests_node({
+            "filepath": db_q,
+            "patch_status": "no_fix_proposed",
+            "security_response": sec_out["security_response"],
+            "test_attempts": 0,
+            "llm_calls_used": 1,
+        })
+    assert tg_llm_mock.call_count == 0
+    assert tg_out["test_generation"]["status"] == "SKIPPED"
+
+    # 2. Review node reuses cached review on identical patched_code (0 extra LLM calls)
+    target = tmp_path / "mod.py"
+    target.write_text("def f(x):\n    return None\n", encoding="utf-8")
+    patched = "def f(x):\n    return x\n"
+    st = {
+        "filepath": str(target),
+        "patched_code": patched,
+        "patch_status": "applied",
+        "llm_calls_used": 1,
+        "agent_response": {
+            "summary": "Issue 1: f\n- WHY it matters: returns None\n- WHICH LINE(S): 2\n- POSSIBLE FIX: return x",
+            "details": {"raw_findings": "", "filepath": str(target), "patched_code": patched, "patch_status": "applied"},
+        },
+        "_reviewed_patch_cache": {},
+    }
+    verify_mock = MagicMock(return_value={"overall_verdict": "approve", "_review_provider": "groq", "_review_model": "openai/gpt-oss-120b", "comments": "ok"})
+    with patch("src.agents.review_agent.LLMReviewVerifier.verify", verify_mock):
+        r1 = g_mod.review_node(st)
+        st2 = {**st, "_reviewed_patch_cache": r1["_reviewed_patch_cache"], "llm_calls_used": r1["llm_calls_used"]}
+        r2 = g_mod.review_node(st2)
+    assert verify_mock.call_count == 1
+    assert r2["review"]["reused_cached_review"] is True
+    assert r2["llm_calls_used"] == r1["llm_calls_used"]
+
+    # 3. Refinement loop receives full pytest stdout + traceback AND ContextBundle notes
+    refine_mock = MagicMock(return_value="def test_f():\n    assert f(1) == 1\n")
+    with patch("src.agents.test_generation.refine_failing_tests", refine_mock):
+        g_mod.generate_tests_node({
+            "filepath": str(target),
+            "context_prefix": "=== REPOSITORY CONTEXT ===",
+            "test_attempts": 1,
+            "llm_calls_used": 2,
+            "test_generation": {"per_function": {"f": "def test_f(): assert bad() == 1"}, "function_code": {"f": "def f(x): return x"}, "generation_errors": {}},
+            "test_analysis": {"loop_target": "generate_tests", "refinable_functions": ["f"]},
+            "sandbox_results_original": {"per_function": {"f": {"status": "FAILED", "error_traceback": "NameError: bad", "stdout": "FAILED test_mod.py::test_f - NameError"}}},
+        })
+    assert refine_mock.call_count == 1
+    kw = refine_mock.call_args.kwargs
+    assert "NameError: bad" in kw["error_traceback"]
+    assert "FAILED test_mod.py::test_f" in kw["error_traceback"]
+    assert kw["context_notes"] == "=== REPOSITORY CONTEXT ==="

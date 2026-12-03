@@ -162,13 +162,13 @@ def generate_tests_for_function(
     docstring/comments, and function name — NEVER patched_code or proposed fixes.
     """
     prefix_block = f"{context_notes}\n\n" if context_notes else ""
-    prompt = f"""{prefix_block}Write pytest unit test cases for this Python function to verify its intended specification/contract implied by its function name `{func_name}`, parameters, and docstring/comments — NOT by copying a potentially buggy implementation body.
-Important: The existing implementation below may contain a logic or semantic bug. Write assertions for what the function SHOULD do based on its name and docstring, so tests catch real bugs instead of validating buggy behavior.
+    prompt = f"""{prefix_block}Write pytest unit test cases for this Python function to verify its intended specification/contract implied by its signature `{func_name}`, parameter types, docstring/comments, and any imported dependencies shown in the Repository Context above — NOT by copying a potentially buggy implementation body.
+Important: The existing implementation or a called dependency may contain a bug. Assert what `{func_name}` SHOULD return based strictly on its signature, docstring/comments, and Repository Context definitions.
 
 Cover:
-1. A normal/expected input case matching the intended behavior of `{func_name}`
-2. At least one edge case (zero, negative numbers, empty values, floats, etc.)
-3. At least one case that should raise an error, if applicable
+1. A normal/expected input case matching the exact parameter signature and intended behavior of `{func_name}`
+2. Edge case inputs clearly covered by the specification (e.g. zero or boundary values)
+3. Only assert raised exceptions (`pytest.raises(...)`) if explicitly documented in the docstring/comments or obvious Python runtime errors (never invent unrequested validation ValueError rules)
 
 Function `{func_name}`:
 ```python
@@ -176,7 +176,7 @@ Function `{func_name}`:
 ```
 
 Important constraints:
-- Do NOT write placeholder imports like `from your_module import ...` or `import target`; `{func_name}` is automatically imported into scope by the test runner.
+- Do NOT write placeholder imports like `from your_module import ...` or `import target`; `{func_name}` and sibling repository modules are available automatically in scope.
 - Return only valid Python test code using pytest conventions (test_ prefixed functions), no explanation text."""
 
     try:
@@ -195,13 +195,15 @@ def refine_failing_tests(
     failing_test_code: str,
     error_traceback: str,
     llm_call_tracker: dict[str, int] | None = None,
+    context_notes: str = "",
 ) -> str:
     """
     Sends failing test code + stack trace back to LLM to fix test-infrastructure
     issues (imports, syntax, fixtures, call signatures) without altering valid assertions
     to hide implementation bugs.
     """
-    prompt = f"""The generated pytest code for function `{func_name}` failed during Docker sandbox execution due to a test-setup, syntax, import, or call-signature error.
+    prefix_block = f"{context_notes}\n\n" if context_notes else ""
+    prompt = f"""{prefix_block}The generated pytest code for function `{func_name}` failed during Docker sandbox execution due to a test-setup, syntax, import, or call-signature error.
 
 Original Function Source:
 ```python
@@ -213,12 +215,12 @@ Failing Test Code:
 {failing_test_code}
 ```
 
-Sandbox Error Traceback:
+Actual Sandbox Pytest Output / Traceback:
 ```text
 {error_traceback}
 ```
 
-Fix ONLY the test setup, imports, syntax, fixtures, or function call signature so the test executes properly.
+Fix ONLY the test setup, imports, syntax, fixtures, or function call signature so the test executes cleanly against the real signatures shown above and in the Repository Context.
 Do NOT weaken or alter expected behavior assertions just to make a buggy implementation pass.
 Return ONLY valid Python test code, no explanation text."""
 
@@ -845,8 +847,21 @@ def _function_flagged_by_detect(func_name: str, bug_context: dict[str, Any] | No
     if not bug_context:
         return False
     details = bug_context.get("details") or {}
-    for fix in details.get("proposed_fixes") or []:
-        if isinstance(fix, dict) and str(fix.get("function", "")).strip() == func_name:
+    fixes = [f for f in (details.get("proposed_fixes") or []) if isinstance(f, dict)]
+    for fix in fixes:
+        fn = str(fix.get("function", "")).strip()
+        if fn == func_name or fn.endswith(f".{func_name}"):
+            return True
+    # Cross-file repair attribution: when detect applied a fix to an imported dependency
+    # (e.g. `pricing.apply_discount` while testing `checkout.py::calculate_total`), treat
+    # functions in the analyzed file as flagged so failing runs loop to detect/repair
+    # rather than stalling as unflagged `ambiguous_failure`.
+    target_fp = str(details.get("filepath") or "").replace("\\", "/")
+    root_fp = str(details.get("root_cause_abspath") or details.get("root_cause_file") or "").replace("\\", "/")
+    if fixes and details.get("patch_status") == "applied":
+        if root_fp and target_fp and os.path.basename(root_fp) != os.path.basename(target_fp):
+            return True
+        if root_fp and not target_fp:
             return True
     raw_findings = str(details.get("raw_findings") or "")
     return "ISSUE " in raw_findings and func_name in raw_findings
@@ -859,6 +874,44 @@ def _extract_failing_test_names(traceback_text: str) -> list[str]:
         if n not in seen:
             seen.append(n)
     return seen
+
+
+def _parse_pytest_case_outcomes(sres: dict[str, Any]) -> tuple[set[str], set[str], str]:
+    """
+    Extract `(passed_cases, failed_cases, failure_signature)` from pytest -v stdout/traceback
+    so dual sandbox comparisons can distinguish identical failures, differing failing tests,
+    and verified fixes across the exact same tests.
+    """
+    stdout = str(sres.get("stdout") or "")
+    tb = str(sres.get("error_traceback") or "")
+    stderr = str(sres.get("stderr") or "")
+    combined = f"{stdout}\n{tb}\n{stderr}"
+
+    passed: set[str] = set()
+    failed: set[str] = set()
+
+    for m in re.finditer(r"[\w./\\-]*::(test_[A-Za-z0-9_]+)\s+(PASSED|FAILED|ERROR)\b", combined):
+        tc, status = m.group(1), m.group(2)
+        if status == "PASSED":
+            passed.add(tc)
+        else:
+            failed.add(tc)
+    for m in re.finditer(r"^(?:FAILED|ERROR)\s+[\w./\\-]*::(test_[A-Za-z0-9_]+)\b", combined, re.MULTILINE):
+        failed.add(m.group(1))
+    if not failed:
+        for name in _extract_failing_test_names(tb or stdout):
+            if name not in passed:
+                failed.add(name)
+
+    # Normalized error signature (strips line numbers/memory addresses so identical exceptions match)
+    err_lines = [
+        ln.strip()
+        for ln in combined.splitlines()
+        if ln.strip().startswith("E   ") or any(k in ln for k in ("AssertionError", "TypeError", "ValueError", "KeyError", "IndexError", "ZeroDivisionError", "AttributeError", "RuntimeError"))
+    ]
+    sig_raw = " | ".join(err_lines[:4]) if err_lines else combined.strip().splitlines()[-1] if combined.strip() else ""
+    sig_norm = re.sub(r"0x[0-9a-fA-F]+", "0x...", re.sub(r"\s+", " ", sig_raw)).strip()
+    return passed, failed, sig_norm[:200]
 
 
 def analyze_dual_sandbox_results(
@@ -1051,55 +1104,111 @@ def analyze_dual_sandbox_results(
         orig_failed = orig_res.get("status") == "FAILED" and orig_res.get("executed_in_container")
         patch_failed = patch_res.get("status") == "FAILED" and patch_res.get("executed_in_container")
 
+        orig_passed_cases, orig_failed_cases, orig_sig = _parse_pytest_case_outcomes(orig_res)
+        patch_passed_cases, patch_failed_cases, patch_sig = _parse_pytest_case_outcomes(patch_res)
+
         # 4. Dual-run behavioral matrix
-        if orig_failed and patch_passed:
+        same_tests_now_pass = (
+            orig_failed
+            and patch_passed
+            and (
+                not orig_failed_cases
+                or orig_failed_cases.issubset(patch_passed_cases)
+                or patch_passed_cases == (orig_passed_cases | orig_failed_cases)
+                or not patch_passed_cases
+            )
+        )
+        if same_tests_now_pass:
             verified_functions.append(func_name)
             per_func_analysis[func_name] = {
                 "classification": "fix_verified",
                 "refinable": False,
-                "reason": f"Original failed and patched passed ({patch_res.get('passed_count', 0)} test(s)) inside Docker.",
+                "failure_comparison": "verified",
+                "fixed_tests": sorted(orig_failed_cases) if orig_failed_cases else [],
+                "reason": (
+                    f"Original failed ({', '.join(sorted(orig_failed_cases)) or 'tests'}) and patched passed "
+                    f"the same tests ({patch_res.get('passed_count', 0)} passed) inside Docker."
+                ),
             }
         elif orig_passed and patch_passed:
             no_regression_functions.append(func_name)
             per_func_analysis[func_name] = {
                 "classification": "fix_no_regression",
                 "refinable": False,
+                "failure_comparison": "no_regression",
                 "reason": "Both original and patched code passed generated tests (no regression, bug not demonstrated by tests).",
             }
         elif orig_passed and patch_failed:
             regression_functions.append(func_name)
             tb = patch_res.get("error_traceback") or patch_res.get("stdout") or patch_res.get("stderr") or "Patched test failed"
-            failing_tests = _extract_failing_test_names(tb)
+            failing_tests = sorted(patch_failed_cases) or _extract_failing_test_names(tb)
             feedback_lines.append(
                 f"Regression in `{func_name}` (failing test(s): {', '.join(failing_tests) or 'unknown'}):\n{tb}"
             )
             per_func_analysis[func_name] = {
                 "classification": "fix_regression",
                 "refinable": False,
+                "failure_comparison": "regression",
                 "failing_tests": failing_tests,
                 "reason": f"Original passed but patched failed ({', '.join(failing_tests) or 'assertion/runtime failure'}).",
             }
         elif orig_failed and patch_failed:
-            tb = patch_res.get("error_traceback") or patch_res.get("stdout") or patch_res.get("stderr") or "Both failed"
-            failing_tests = _extract_failing_test_names(tb)
+            orig_tb = orig_res.get("error_traceback") or orig_res.get("stdout") or orig_res.get("stderr") or ""
+            patch_tb = patch_res.get("error_traceback") or patch_res.get("stdout") or patch_res.get("stderr") or "Both failed"
+            fixed_tests = sorted(orig_failed_cases - patch_failed_cases)
+            new_failing = sorted(patch_failed_cases - orig_failed_cases)
+            still_failing = sorted(patch_failed_cases & orig_failed_cases)
+            failing_tests = sorted(patch_failed_cases) or _extract_failing_test_names(patch_tb)
+
+            same_fail_set = (orig_failed_cases == patch_failed_cases)
+            same_sig = (orig_sig == patch_sig)
+            if same_fail_set and same_sig:
+                failure_cmp = "identical_failure"
+                cmp_reason = (
+                    f"Both original and patched failed identically on "
+                    f"{', '.join(failing_tests) or 'generated test(s)'} ({patch_sig or 'identical failure'})."
+                )
+            else:
+                failure_cmp = "differing_failures"
+                parts: list[str] = []
+                if fixed_tests:
+                    parts.append(f"fixed={fixed_tests}")
+                if still_failing:
+                    parts.append(f"still_failing={still_failing}")
+                if new_failing:
+                    parts.append(f"new_failing={new_failing}")
+                if orig_sig != patch_sig:
+                    parts.append(f"orig_error='{orig_sig}' vs patch_error='{patch_sig}'")
+                cmp_reason = "Patched run differs in failing tests: " + "; ".join(parts) + "."
+
             if _function_flagged_by_detect(func_name, bug_context):
                 insufficient_functions.append(func_name)
                 feedback_lines.append(
-                    f"Fix insufficient for flagged function `{func_name}` (failing test(s): {', '.join(failing_tests) or 'unknown'}):\n{tb}"
+                    f"Fix insufficient for `{func_name}` ({cmp_reason}):\nOriginal failure:\n{orig_tb}\n\nPatched failure:\n{patch_tb}"
                 )
                 per_func_analysis[func_name] = {
                     "classification": "fix_insufficient",
                     "refinable": False,
+                    "failure_comparison": failure_cmp,
                     "failing_tests": failing_tests,
-                    "reason": f"Flagged function `{func_name}` still fails tests after patching.",
+                    "fixed_tests": fixed_tests,
+                    "remaining_failing_tests": still_failing,
+                    "new_failing_tests": new_failing,
+                    "diff_reason": cmp_reason,
+                    "reason": cmp_reason,
                 }
             else:
                 ambiguous_functions.append(func_name)
                 per_func_analysis[func_name] = {
                     "classification": "ambiguous_failure",
                     "refinable": False,
+                    "failure_comparison": failure_cmp,
                     "failing_tests": failing_tests,
-                    "reason": f"Both original and patched failed for `{func_name}`, which was not flagged by detect; no external oracle.",
+                    "fixed_tests": fixed_tests,
+                    "remaining_failing_tests": still_failing,
+                    "new_failing_tests": new_failing,
+                    "diff_reason": cmp_reason,
+                    "reason": f"{cmp_reason} `{func_name}` was not flagged by detect; no external oracle.",
                 }
         else:
             has_sandbox_error = True
@@ -1145,12 +1254,20 @@ def analyze_dual_sandbox_results(
         classification = "fix_insufficient"
         fix_status = "unverified"
         loop_target = "detect"
-        summary = f"Patch did not resolve failing tests for flagged function(s): {', '.join(insufficient_functions)}."
+        detail_msgs = " ".join(
+            str(per_func_analysis[fn].get("diff_reason") or per_func_analysis[fn].get("reason") or "")
+            for fn in insufficient_functions
+        ).strip()
+        summary = f"Patch did not resolve failing tests for {', '.join(insufficient_functions)}. {detail_msgs}".strip()
     elif ambiguous_functions:
         classification = "ambiguous_failure"
         fix_status = "unverified"
         loop_target = None
-        summary = f"Original and patched both failed for {', '.join(ambiguous_functions)} without detect evidence; manual review required."
+        detail_msgs = " ".join(
+            str(per_func_analysis[fn].get("reason") or "")
+            for fn in ambiguous_functions
+        ).strip()
+        summary = detail_msgs or f"Original and patched both failed for {', '.join(ambiguous_functions)} without detect evidence; manual review required."
     elif has_new_high_crit:
         classification = "fix_security_regression"
         fix_status = "rejected"

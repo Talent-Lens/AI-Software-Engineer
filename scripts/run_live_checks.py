@@ -62,6 +62,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run full live-service E2E (3x) and latency benchmarks.")
     parser.add_argument("--provider", choices=["groq", "ollama"], default="groq")
     parser.add_argument("--max-wait", type=float, default=60.0, help="Max total throttle wait seconds per run")
+    parser.add_argument("--max-wall-clock", type=float, default=None, help="Max active compute seconds per run (excludes Retry-After wait)")
     parser.add_argument("--baseline", default="", help="Optional baseline commit SHA (e.g. 427f474) or worktree path")
     parser.add_argument("--n", type=int, default=5, help="Benchmark iterations")
     args = parser.parse_args()
@@ -87,18 +88,21 @@ def main() -> int:
         json_path = raw_dir / f"e2e_run_{i}_{ts}.json"
         log_path = raw_dir / f"e2e_run_{i}.log"
         t0 = time.perf_counter()
+        e2e_cmd = [
+            sys.executable,
+            str(ROOT / "scripts" / "e2e_check.py"),
+            "--provider",
+            args.provider,
+            "--max-wait",
+            str(args.max_wait),
+            "--no-cache",
+            "--json-out",
+            str(json_path),
+        ]
+        if args.max_wall_clock is not None:
+            e2e_cmd.extend(["--max-wall-clock", str(args.max_wall_clock)])
         rc, output = _stream_and_tee(
-            [
-                sys.executable,
-                str(ROOT / "scripts" / "e2e_check.py"),
-                "--provider",
-                args.provider,
-                "--max-wait",
-                str(args.max_wait),
-                "--no-cache",
-                "--json-out",
-                str(json_path),
-            ],
+            e2e_cmd,
             log_path=log_path,
         )
         duration = round(time.perf_counter() - t0, 2)

@@ -1117,10 +1117,40 @@ def analyze_and_explain(
         with open(eff_filepath, "r", encoding="utf-8", errors="ignore") as rf:
             eff_source = rf.read()
     patch_res = apply_structured_fixes(eff_source, proposed_fixes)
-    for af in patch_res.get("applied_fixes") or []:
+    applied_list = patch_res.get("applied_fixes") or []
+    for af in applied_list:
         if isinstance(af, dict):
             af["file"] = resolved_rel
             af["resolved_file"] = resolved_rel
+
+    # Sync re-anchored line bounds back to proposed_fixes and re-anchor summary citations
+    if applied_list:
+        by_fn_orig = {
+            (str(af.get("function") or ""), str(af.get("replacement_snippet") or "")): af
+            for af in applied_list
+            if isinstance(af, dict)
+        }
+        for pf in proposed_fixes:
+            if isinstance(pf, dict):
+                matched_af = by_fn_orig.get((str(pf.get("function") or ""), str(pf.get("replacement_snippet") or "").replace("\r\n", "\n")))
+                if matched_af is None and len(applied_list) == 1 and len(proposed_fixes) == 1:
+                    matched_af = applied_list[0]
+                if matched_af:
+                    pf["line_start"] = matched_af["line_start"]
+                    pf["line_end"] = matched_af["line_end"]
+                    if matched_af.get("reanchored"):
+                        pf["reanchored"] = True
+
+    if os.path.isfile(eff_filepath):
+        try:
+            from src.agents.review_agent import verify_line_grounding
+
+            sum_g = verify_line_grounding(eff_filepath, llm_summary, auto_reanchor=True)
+            if sum_g.get("reanchored") and sum_g.get("corrected_text"):
+                llm_summary = sum_g["corrected_text"]
+        except Exception:
+            pass
+
     bug_detected = bool("ISSUE " in raw_findings or proposed_fixes)
     related_locations = [{"file": filepath, "line": 1}] if root_cause_rel else []
 

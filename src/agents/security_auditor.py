@@ -1583,6 +1583,8 @@ def audit_code_string(
     depth_limit: int = 3,
     ollama_timeout: float | None = None,
     context_prefix: str = "",
+    use_llm: bool = True,
+    skip_llm_if_ast_fail: bool = False,
 ) -> dict[str, Any]:
     """
     Audits a raw string of Python code using both AST rules and Groq LLM auditor.
@@ -1596,19 +1598,36 @@ def audit_code_string(
     )
     ast_vulns = scanner.scan()
 
-    llm_auditor = GroqSecurityAuditor(groq_api_key=groq_api_key, ollama_timeout=ollama_timeout)
-    llm_vulns = llm_auditor.audit_code(code_text, filename=filename, context_prefix=context_prefix)
+    ast_scorecard = calculate_security_scorecard(ast_vulns, [], filepath=filename)
+    llm_skipped_reason: str | None = None
+    if not use_llm:
+        llm_vulns: list[Vulnerability] = []
+        llm_skipped_reason = "ast_only_mode"
+    elif skip_llm_if_ast_fail and ast_scorecard.status == "FAIL":
+        llm_vulns = []
+        llm_skipped_reason = "static_ast_decided_fail"
+    else:
+        llm_auditor = GroqSecurityAuditor(groq_api_key=groq_api_key, ollama_timeout=ollama_timeout)
+        llm_vulns = llm_auditor.audit_code(code_text, filename=filename, context_prefix=context_prefix)
 
-    scorecard = calculate_security_scorecard(ast_vulns, llm_vulns, filepath=filename)
+    scorecard = (
+        ast_scorecard
+        if llm_skipped_reason is not None and not llm_vulns
+        else calculate_security_scorecard(ast_vulns, llm_vulns, filepath=filename)
+    )
+
+    details: dict[str, Any] = {
+        "scorecard": scorecard.to_dict(),
+        "markdown_scorecard": scorecard.to_markdown(),
+        "filepath": filename,
+    }
+    if llm_skipped_reason:
+        details["llm_skipped_reason"] = llm_skipped_reason
 
     return {
         "agent_name": "security_auditor",
         "summary": scorecard.summary,
-        "details": {
-            "scorecard": scorecard.to_dict(),
-            "markdown_scorecard": scorecard.to_markdown(),
-            "filepath": filename,
-        },
+        "details": details,
         "confidence": 1.0 if scorecard.status == "PASS" else round(scorecard.score / 100.0, 2),
     }
 
@@ -1657,6 +1676,8 @@ def audit_file(
     depth_limit: int = 3,
     ollama_timeout: float | None = None,
     context_prefix: str = "",
+    use_llm: bool = True,
+    skip_llm_if_ast_fail: bool = False,
 ) -> dict[str, Any]:
     """
     Audits a Python source file path for OWASP Top 10 vulnerabilities.
@@ -1689,6 +1710,8 @@ def audit_file(
         depth_limit=depth_limit,
         ollama_timeout=ollama_timeout,
         context_prefix=context_prefix,
+        use_llm=use_llm,
+        skip_llm_if_ast_fail=skip_llm_if_ast_fail,
     )
 
 

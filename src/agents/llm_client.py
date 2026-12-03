@@ -77,6 +77,12 @@ def get_throttle_stats() -> Dict[str, Any]:
         }
 
 
+def get_throttle_wait_seconds() -> float:
+    """Thread-safe cumulative seconds spent sleeping on provider Retry-After backoffs."""
+    with _STATS_LOCK:
+        return float(_THROTTLE_STATS["throttle_wait_seconds"])
+
+
 def get_model_limits(model_name: str) -> Dict[str, int]:
     settings = get_settings()
     custom: Dict[str, Dict[str, int]] = {}

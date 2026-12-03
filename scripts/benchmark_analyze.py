@@ -74,6 +74,7 @@ def main() -> int:
     parser.add_argument("--offline", action="store_true", help="Stub LLM & Docker to measure pure pipeline/context/cache overhead")
     parser.add_argument("--provider", choices=["groq", "ollama"], default="groq")
     parser.add_argument("--max-wait", type=float, default=60.0)
+    parser.add_argument("--max-wall-clock", type=float, default=None)
     parser.add_argument("--no-cache", action="store_true")
     parser.add_argument("--json-out", default="")
     args = parser.parse_args()
@@ -81,6 +82,9 @@ def main() -> int:
     if args.provider == "ollama":
         os.environ.pop("GROQ_API_KEY", None)
     os.environ["GROQ_MAX_RETRY_WAIT_SECONDS"] = str(args.max_wait)
+    if args.max_wall_clock is not None:
+        os.environ["MAX_PIPELINE_WALL_CLOCK_SECONDS"] = str(args.max_wall_clock)
+        os.environ["JOB_WALL_CLOCK_SECONDS"] = str(args.max_wall_clock)
     from src.config.settings import get_settings
     get_settings.cache_clear()
 

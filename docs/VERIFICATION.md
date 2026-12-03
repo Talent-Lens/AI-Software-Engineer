@@ -8,7 +8,7 @@ Verified on branch `fixess` (HEAD vs pre-refactor commit `427f474`, Python 3.9.1
 
 | Area / Claim | Status | Scope / Notes |
 |---|---|---|
-| **Default Test Suite (`pytest -m "not (live_llm or live_docker or live_chroma or network or semgrep or external_cli)"`)** | **PASS with mocks** | `323 passed, 1 skipped, 5 deselected, 0 failed, 0 errors` in 259.45s (skip: `tests/test_mcp_server.py` requires Python >= 3.10 `mcp` SDK) |
+| **Default Test Suite (`pytest -m "not (live_llm or live_docker or live_chroma or network or semgrep or external_cli)"`)** | **PASS with mocks** | `327 passed, 1 skipped, 5 deselected, 0 failed, 0 errors` in 266.80s (skip: `tests/test_mcp_server.py` requires Python >= 3.10 `mcp` SDK) |
 | **Task 1: Embedding model provenance & mismatch detection** | **PASS with mocks** | `tests/test_embedding_consistency.py` (`3 passed`): dim mismatch, same-dim different-name, legacy collection `needs_reindex`, `EMBEDDING_ALLOW_FALLBACK`, BM25 fallback |
 | **Task 1: Model pre-download script (`scripts/download_models.py`)** | **PASS** (script & Dockerfile added) | Bakes `EMBEDDING_MODEL` & `RERANKER_MODEL` into `MODEL_CACHE_DIR` |
 | **Task 2: Red test suite root-cause fixes** | **PASS** | Fixed `test_db_persistence.py` (attach `:memory:` as `benchmark`), `test_eval_suite.py` (`len(GOLDEN_BENCHMARK_DATASET)`), `test_model_router.py` (actual offline fallback chain), and marked 2 external CLI tests (`semgrep`, `external_cli`) |
@@ -47,7 +47,7 @@ Playwright                         | PASS   | playwright importable
 ---
 
 ## Go / No-Go Recommendation
-- **GO for staging / CI**: Default suite is **100% green (`323 passed, 1 skipped, 5 deselected, 0 failed, 0 errors`)**, embedding mismatch protection, dynamic `pipeline_version` cache invalidation, Windows Chroma handle release, HTTP 401 fast-abort, full wait-budget compliance, fail-closed HTTP-boundary review gate, cross-file `checkout.py -> pricing.py` sandbox verification, and SQLi AST coverage are verified.
+- **GO for staging / CI**: Default suite is **100% green (`327 passed, 1 skipped, 5 deselected, 0 failed, 0 errors`)**, embedding mismatch protection, dynamic `pipeline_version` cache invalidation, Windows Chroma handle release, HTTP 401 fast-abort, full wait-budget compliance, wait-excluded wall-clock budget, fail-closed HTTP-boundary review gate, automatic review line re-anchoring across repair passes, explicit dual-sandbox failure classification, free-tier LLM call reduction, and cross-file `checkout.py -> pricing.py` Docker sandbox verification are verified.
 - **Conditional NO-GO for production release** until the owner runs `scripts/e2e_check.py --provider groq --max-wait 60 --no-cache` and `scripts/run_live_checks.py` in their terminal (see `docs/RUNBOOK_LIVE_CHECKS.md`) and confirms live 3/3 E2E passes and Playwright browser checks.
 
 
@@ -135,5 +135,18 @@ python scripts/run_live_checks.py --provider groq --max-wait 60 --n 5 --baseline
 ### Full Suite Verification Command (Post-Edit)
 ```text
 $ python -m pytest tests/ -m "not (live_llm or live_docker or live_chroma or network or semgrep or external_cli)" -q --tb=short
-323 passed, 1 skipped, 5 deselected, 2 warnings in 259.45s (0:04:19)
+327 passed, 1 skipped, 5 deselected, 2 warnings in 266.80s (0:04:26)
 ```
+
+---
+
+## Sandbox Verification, Repair Re-Anchoring, Wait-Excluded Wall Clock & LLM Reduction Pass
+
+| Item | Status | Scope & Evidence |
+|---|---|---|
+| **1. Real Docker reproduction (`tests/fixtures/crossfile_repo`) & test/refinement fix** | **PASS against real `codesandbox-runner:latest`** | Reproduced `checkout.py` (original: `FAILED 2, passed 1` with `TypeError`; patched `pricing.py`: `PASSED 3, failed 0`) and `pricing.py` (original: `FAILED 1, passed 1`; patched: `PASSED 2, failed 0`) in Docker; tightened `generate_tests_for_function` prompt around real signatures/ContextBundle behavior (no invented exception rules); updated `generate_tests_node` + `refine_failing_tests` to pass full pytest traceback + `ContextBundle` notes |
+| **2. Review grounding & repair-path re-anchoring** | **PASS against real `pricing.py` & multi-pass repair** | Added `_locate_snippet_lines()` + `_rewrite_cited_lines()` + `verify_line_grounding(..., auto_reanchor=True)` (exact then whitespace-normalized; ignores replacement code on `POSSIBLE FIX:` lines while keeping standalone `auto_reanchor=False` strict); synced re-anchored line bounds back into `agent_response` in `analyze_and_explain` (`test_review_grounding_reanchors_exact_and_whitespace_across_repair_pass`) |
+| **3. Explicit `ambiguous_failure` vs `verified` / `identical_failure` / `differing_failures`** | **PASS with unit & cross-file tests** | Added `_parse_pytest_case_outcomes()` and cross-file `_function_flagged_by_detect()` attribution so cross-file fixes loop via `fix_insufficient` instead of stalling in `ambiguous_failure`; explicitly labels `verified`, `identical_failure`, and `differing_failures` with fixed/remaining/new test sets (`test_ambiguous_failure_identical_vs_differing_vs_verified_and_crossfile_flagged`) |
+| **4. Configurable wall-clock budget excluding `Retry-After` waits** | **PASS with mocked clock & throttle wait** | Added `get_throttle_wait_seconds()` subtracted in `_budget_exceeded_reason()`, `GlobalJobBudget.is_exhausted()`, and slice-based `_run_one_file` timeout handling; added `--max-wall-clock` across `e2e_check.py`, `benchmark_analyze.py`, and `run_live_checks.py`; reports both `active_compute_seconds` and `throttle_wait_seconds` (`test_wall_clock_budget_excludes_retry_after_waits_and_reports_both`, `test_per_file_timeout_falls_back_to_static_only`) |
+| **5. Free-tier LLM call reduction** | **PASS with mocks** | `security_node` skips LLM when static AST already returns `FAIL` (`db_queries.py`), uses `use_llm=False` on `patched_filepath`, and reuses `_cached_orig_security` across repair loops; `generate_tests_node` skips test generation when static security already returned `FAIL` with no patch; `review_node` caches semantic reviews in `_reviewed_patch_cache` by `sha256(patched_code)` (`test_free_tier_llm_call_reduction_and_refinement_traceback`) |
+| **6. Live E2E rerun (`python scripts/e2e_check.py --provider groq --max-wait 60 --no-cache`)** | **NOT RUN** | Missing prerequisite in agent process: `PREREQUISITE MISSING (LLM): No GROQ_API_KEY and Ollama unreachable at http://localhost:11434` (`docker ps` reachable) |

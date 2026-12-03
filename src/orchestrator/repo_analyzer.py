@@ -161,9 +161,12 @@ class GlobalJobBudget:
     """Thread-safe shared budget across all parallel file workers."""
 
     def __init__(self, max_llm_calls: int, max_wall_clock_seconds: float) -> None:
+        from src.agents.llm_client import get_throttle_wait_seconds
+
         self.max_llm_calls = max(0, int(max_llm_calls))
         self.max_wall_clock_seconds = max(1.0, float(max_wall_clock_seconds))
         self.start_time = time.monotonic()
+        self.start_throttle_wait = get_throttle_wait_seconds()
         self._lock = threading.Lock()
         self.llm_calls_used = 0
 
@@ -175,8 +178,20 @@ class GlobalJobBudget:
         with self._lock:
             self.llm_calls_used += max(0, int(count))
 
+    def timing_snapshot(self) -> Dict[str, float]:
+        from src.agents.llm_client import get_throttle_wait_seconds
+
+        wall_elapsed = max(0.0, time.monotonic() - self.start_time)
+        wait_elapsed = max(0.0, get_throttle_wait_seconds() - self.start_throttle_wait)
+        active_elapsed = max(0.0, wall_elapsed - wait_elapsed)
+        return {
+            "wall_clock_seconds": round(wall_elapsed, 3),
+            "throttle_wait_seconds": round(wait_elapsed, 3),
+            "active_compute_seconds": round(active_elapsed, 3),
+        }
+
     def is_exhausted(self) -> Optional[str]:
-        if time.monotonic() - self.start_time >= self.max_wall_clock_seconds:
+        if self.timing_snapshot()["active_compute_seconds"] >= self.max_wall_clock_seconds:
             return "wall_clock_budget_exceeded"
         with self._lock:
             if self.llm_calls_used >= self.max_llm_calls:
@@ -487,9 +502,14 @@ class RepoAnalyzer:
             from graph import run_pipeline
             runner_fn = run_pipeline
 
-        # Run LangGraph pipeline under shared LLM semaphore & per-file timeout
+        # Run LangGraph pipeline under shared LLM semaphore & active-compute per-file timeout
+        # (excluding time spent sleeping on provider Retry-After backoffs).
+        from src.agents.llm_client import get_throttle_wait_seconds
+
         with self.llm_semaphore:
             ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            file_start = time.monotonic()
+            file_wait_base = get_throttle_wait_seconds()
             fut = ex.submit(
                 runner_fn,
                 abspath,
@@ -499,7 +519,22 @@ class RepoAnalyzer:
                 context_service,
             )
             try:
-                raw = fut.result(timeout=self.settings.per_file_timeout_seconds)
+                active_limit = max(0.01, float(self.settings.per_file_timeout_seconds))
+                hard_ceiling = active_limit + max(float(self.settings.job_wall_clock_seconds), 600.0)
+                while True:
+                    wall_used = time.monotonic() - file_start
+                    wait_used = max(0.0, get_throttle_wait_seconds() - file_wait_base)
+                    active_used = max(0.0, wall_used - wait_used)
+                    slice_timeout = min(2.0, max(0.01, active_limit - active_used))
+                    try:
+                        raw = fut.result(timeout=slice_timeout)
+                        break
+                    except concurrent.futures.TimeoutError:
+                        wall_used = time.monotonic() - file_start
+                        wait_used = max(0.0, get_throttle_wait_seconds() - file_wait_base)
+                        active_used = max(0.0, wall_used - wait_used)
+                        if active_used + 1e-3 >= active_limit or wall_used >= hard_ceiling:
+                            raise
                 ex.shutdown(wait=False)
             except concurrent.futures.TimeoutError:
                 ex.shutdown(wait=False)
@@ -575,6 +610,9 @@ class RepoAnalyzer:
             "sandbox_results_original": raw.get("sandbox_results_original") or {},
             "sandbox_results_patched": raw.get("sandbox_results_patched") or {},
             "llm_calls_used": int(raw.get("llm_calls_used", 0) or 0),
+            "wall_clock_seconds": float(raw.get("wall_clock_seconds", 0.0) or 0.0),
+            "throttle_wait_seconds": float(raw.get("throttle_wait_seconds", 0.0) or 0.0),
+            "active_elapsed_seconds": float(raw.get("active_elapsed_seconds", 0.0) or 0.0),
             "cached": False,
         }
         if use_cache:
@@ -668,6 +706,7 @@ class RepoAnalyzer:
                 integration_result = run_integration_check(repo_root, patches)
 
         final_status = "cancelled" if self.job_store.is_cancelled(jid) else "completed"
+        timing = budget.timing_snapshot()
         report = {
             "status": "success" if final_status == "completed" else final_status,
             "job_id": jid,
@@ -687,7 +726,10 @@ class RepoAnalyzer:
             "budget": {
                 "llm_calls_used": budget.llm_calls_used,
                 "max_llm_calls": budget.max_llm_calls,
-                "elapsed_seconds": round(time.monotonic() - budget.start_time, 3),
+                "elapsed_seconds": timing["active_compute_seconds"],
+                "active_compute_seconds": timing["active_compute_seconds"],
+                "throttle_wait_seconds": timing["throttle_wait_seconds"],
+                "wall_clock_seconds": timing["wall_clock_seconds"],
                 "max_wall_clock_seconds": budget.max_wall_clock_seconds,
             },
             "integration_check": integration_result,

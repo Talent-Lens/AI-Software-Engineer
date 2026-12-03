@@ -187,10 +187,74 @@ def verify_syntax_and_lint(text: str) -> dict:
     }
 
 
-def verify_line_grounding(filepath: str, text: str) -> dict:
+def _locate_snippet_lines(
+    file_lines: list[str],
+    snippet: str,
+    cited_start: int = 1,
+) -> tuple[int, int, str] | None:
+    """
+    Find exact then whitespace-normalized line range `(start_line, end_line, match_mode)`
+    for `snippet` in `file_lines`, choosing the occurrence closest to `cited_start`.
+    """
+    clean = snippet.strip()
+    if not clean or not file_lines:
+        return None
+    total = len(file_lines)
+    snip_lines = [ln for ln in clean.splitlines() if ln.strip()]
+    norm_clean = " ".join(clean.split())
+
+    def _pick_closest(spans: list[tuple[int, int, str]]) -> tuple[int, int, str] | None:
+        if not spans:
+            return None
+        return min(spans, key=lambda item: (abs(item[0] - cited_start), item[0]))
+
+    if len(snip_lines) <= 1:
+        exact_spans: list[tuple[int, int, str]] = []
+        norm_spans: list[tuple[int, int, str]] = []
+        for idx, line in enumerate(file_lines, start=1):
+            if clean in line:
+                exact_spans.append((idx, idx, "exact"))
+            elif norm_clean and norm_clean in " ".join(line.split()):
+                norm_spans.append((idx, idx, "whitespace_normalized"))
+        return _pick_closest(exact_spans) or _pick_closest(norm_spans)
+
+    w_len = len(snip_lines)
+    exact_win_spans: list[tuple[int, int, str]] = []
+    norm_win_spans: list[tuple[int, int, str]] = []
+    norm_target = [" ".join(ln.split()) for ln in snip_lines]
+    for i in range(0, total - w_len + 1):
+        raw_win = "".join(file_lines[i : i + w_len])
+        if clean in raw_win:
+            exact_win_spans.append((i + 1, i + w_len, "exact"))
+        else:
+            cand = [" ".join(ln.split()) for ln in file_lines[i : i + w_len]]
+            if cand == norm_target:
+                norm_win_spans.append((i + 1, i + w_len, "whitespace_normalized"))
+    return _pick_closest(exact_win_spans) or _pick_closest(norm_win_spans)
+
+
+def _rewrite_cited_lines(text: str, old_start: int, old_end: int, new_start: int, new_end: int) -> str:
+    """Replace cited line range `old_start(-old_end)` with `new_start(-new_end)` in summary text."""
+    new_str = f"{new_start}" if new_start == new_end else f"{new_start}-{new_end}"
+    if old_start == old_end:
+        pat = re.compile(
+            rf"((?:WHICH LINE\(S\)|lines?|line:?)\s*[:=]?\s*|\bL){old_start}(?!\d)(?:\s*(?:-|to)\s*{old_end})?",
+            re.IGNORECASE,
+        )
+    else:
+        pat = re.compile(
+            rf"((?:WHICH LINE\(S\)|lines?|line:?)\s*[:=]?\s*|\bL){old_start}\s*(?:-|to)\s*{old_end}(?!\d)",
+            re.IGNORECASE,
+        )
+    return pat.sub(lambda m: f"{m.group(1)}{new_str}", text)
+
+
+def verify_line_grounding(filepath: str, text: str, auto_reanchor: bool = False) -> dict:
     """
     Verifies that all line numbers cited in `text` exist in `filepath`
     and that cited inline code snippets actually match the code at those lines.
+    When `auto_reanchor=True` and a snippet exists at different lines (exact then
+    whitespace-normalized), corrects the citation instead of rejecting.
     """
     if not os.path.exists(filepath):
         return {
@@ -199,6 +263,9 @@ def verify_line_grounding(filepath: str, text: str) -> dict:
             "total_lines": 0,
             "citations": [],
             "errors": [f"File not found for grounding verification: {filepath}"],
+            "reanchored": False,
+            "reanchored_citations": [],
+            "corrected_text": text,
         }
 
     try:
@@ -211,11 +278,16 @@ def verify_line_grounding(filepath: str, text: str) -> dict:
             "total_lines": 0,
             "citations": [],
             "errors": [f"Failed to read file '{filepath}': {e}"],
+            "reanchored": False,
+            "reanchored_citations": [],
+            "corrected_text": text,
         }
 
     total_lines = len(file_lines)
     citations = extract_line_citations(text)
     errors = []
+    corrected_text = text
+    reanchored_citations: list[dict[str, Any]] = []
 
     for start_line, end_line in citations:
         if start_line < 1:
@@ -232,7 +304,12 @@ def verify_line_grounding(filepath: str, text: str) -> dict:
                 f"Hallucinated line range: End line {end_line} exceeds total lines ({total_lines}) in '{os.path.basename(filepath)}'."
             )
 
-    snippets = extract_code_snippets(text)
+    # Ignore suggested replacement snippets inside `POSSIBLE FIX:` / `FIX:` lines when grounding
+    # against original source code, since fixes describe new replacement code rather than original lines.
+    grounding_text = "\n".join(
+        ln for ln in text.splitlines() if not re.match(r"^\s*(?:[-*]\s*)?(?:POSSIBLE\s+FIX|FIX)\s*:", ln, re.IGNORECASE)
+    )
+    snippets = extract_code_snippets(grounding_text)
     if snippets and citations:
         for snippet in snippets:
             clean_snippet = snippet.strip()
@@ -245,7 +322,8 @@ def verify_line_grounding(filepath: str, text: str) -> dict:
 
             snippet_found = False
             norm_snip = " ".join(clean_snippet.split())
-            for start_line, end_line in citations:
+            active_citations = extract_line_citations(corrected_text)
+            for start_line, end_line in active_citations:
                 if 1 <= start_line <= total_lines:
                     actual_end = min(end_line, total_lines)
                     cited_code = "".join(file_lines[start_line - 1 : actual_end])
@@ -254,20 +332,43 @@ def verify_line_grounding(filepath: str, text: str) -> dict:
                         snippet_found = True
                         break
 
-            if not snippet_found and any(
-                clean_snippet in line or (norm_snip and norm_snip in " ".join(line.split()))
-                for line in file_lines
-            ):
-                errors.append(
-                    f"Code grounding mismatch: Snippet '{clean_snippet}' exists in file but not at cited line(s)."
-                )
+            if not snippet_found:
+                cited_ref_start, cited_ref_end = active_citations[0]
+                loc = _locate_snippet_lines(file_lines, clean_snippet, cited_start=cited_ref_start)
+                if loc is not None:
+                    actual_s, actual_e, match_mode = loc
+                    if auto_reanchor:
+                        # If a prior snippet in the same issue already anchored a line, expand range to cover both.
+                        if reanchored_citations:
+                            target_s = min(cited_ref_start, actual_s)
+                            target_e = max(cited_ref_end, actual_e)
+                        else:
+                            target_s, target_e = actual_s, actual_e
+                        corrected_text = _rewrite_cited_lines(
+                            corrected_text, cited_ref_start, cited_ref_end, target_s, target_e
+                        )
+                        reanchored_citations.append({
+                            "snippet": clean_snippet,
+                            "cited_start": cited_ref_start,
+                            "cited_end": cited_ref_end,
+                            "corrected_start": target_s,
+                            "corrected_end": target_e,
+                            "match_mode": match_mode,
+                        })
+                    elif match_mode == "exact" or any(clean_snippet in line for line in file_lines):
+                        errors.append(
+                            f"Code grounding mismatch: Snippet '{clean_snippet}' exists in file but not at cited line(s)."
+                        )
 
     return {
         "valid": len(errors) == 0,
         "filepath": filepath,
         "total_lines": total_lines,
-        "citations": citations,
+        "citations": extract_line_citations(corrected_text),
         "errors": errors,
+        "reanchored": bool(reanchored_citations),
+        "reanchored_citations": reanchored_citations,
+        "corrected_text": corrected_text,
     }
 
 
@@ -604,6 +705,7 @@ def review_bug_detection_output(
     patch_error: str | None = None,
     context_bundle: Any = None,
     context_prefix: str = "",
+    cached_llm_review: dict | None = None,
 ) -> dict:
     """
     Two-pass critique of Bug Detection Agent output:
@@ -663,10 +765,14 @@ def review_bug_detection_output(
         else target_path
     )
     grounding_result = None
+    reviewed_summary = summary
     if grounding_path and os.path.exists(grounding_path):
-        grounding_result = verify_line_grounding(grounding_path, summary + "\n" + raw_findings)
+        grounding_result = verify_line_grounding(grounding_path, summary + "\n" + raw_findings, auto_reanchor=True)
         if not grounding_result["valid"]:
             problems.extend(grounding_result["errors"])
+        if grounding_result.get("reanchored"):
+            sum_ground = verify_line_grounding(grounding_path, summary, auto_reanchor=True)
+            reviewed_summary = sum_ground.get("corrected_text") or summary
     elif target_path and not os.path.exists(target_path):
         problems.append(f"Specified file path for grounding verification does not exist: {target_path}")
 
@@ -737,7 +843,8 @@ def review_bug_detection_output(
             "review_model": None,
             "review_provider": None,
             "issues": problems,
-            "reviewed_summary": summary,
+            "reviewed_summary": reviewed_summary,
+            "reanchored": bool(grounding_result and grounding_result.get("reanchored")),
             "grounding": grounding_result,
             "syntax_validation": syntax_result,
             "patch_validation": patch_validation,
@@ -749,16 +856,24 @@ def review_bug_detection_output(
         }
 
     # =========================================================================
-    # PASS 2: LLM Semantic Verification (Deep Pass)
+    # PASS 2: LLM Semantic Verification (Deep Pass) — reuse cached identical patch review
     # =========================================================================
-    verifier = LLMReviewVerifier()
-    llm_critique = verifier.verify(
-        source_code=source_code,
-        raw_findings=raw_findings,
-        summary=summary,
-        filepath=patch_source_path or target_path or "<unknown>",
-        context_prefix=context_prefix,
-    )
+    reused_cached_review = False
+    if isinstance(cached_llm_review, dict) and cached_llm_review.get("llm_review") is not None:
+        llm_critique = dict(cached_llm_review["llm_review"])
+        llm_critique.setdefault("_review_model", cached_llm_review.get("review_model"))
+        llm_critique.setdefault("_review_provider", cached_llm_review.get("review_provider"))
+        verifier = None
+        reused_cached_review = True
+    else:
+        verifier = LLMReviewVerifier()
+        llm_critique = verifier.verify(
+            source_code=source_code,
+            raw_findings=raw_findings,
+            summary=reviewed_summary,
+            filepath=patch_source_path or target_path or "<unknown>",
+            context_prefix=context_prefix,
+        )
 
     if not isinstance(llm_critique, dict):
         # Fail closed: never mark an unreviewed patch as approved.
@@ -771,7 +886,8 @@ def review_bug_detection_output(
             "review_model": None,
             "review_provider": None,
             "issues": unrev_issues,
-            "reviewed_summary": summary,
+            "reviewed_summary": reviewed_summary,
+            "reanchored": bool(grounding_result and grounding_result.get("reanchored")),
             "grounding": grounding_result,
             "syntax_validation": syntax_result,
             "patch_validation": patch_validation,
@@ -785,8 +901,8 @@ def review_bug_detection_output(
     # Process LLM Semantic Critique — ONLY explicit "approve"/"approved" approves.
     raw_verdict = llm_critique.get("overall_verdict")
     verdict = str(raw_verdict).strip().lower() if isinstance(raw_verdict, str) else ""
-    review_model = llm_critique.get("_review_model") or verifier.last_model or "custom_or_mocked"
-    review_provider = llm_critique.get("_review_provider") or verifier.last_provider or "custom_or_mocked"
+    review_model = llm_critique.get("_review_model") or (verifier.last_model if verifier else None) or "custom_or_mocked"
+    review_provider = llm_critique.get("_review_provider") or (verifier.last_provider if verifier else None) or "custom_or_mocked"
     llm_comments = llm_critique.get("comments", "")
     llm_issues: list[str] = []
 
@@ -826,8 +942,10 @@ def review_bug_detection_output(
         "review_status": review_status,
         "review_model": review_model,
         "review_provider": review_provider,
+        "reused_cached_review": reused_cached_review,
+        "reanchored": bool(grounding_result and grounding_result.get("reanchored")),
         "issues": problems,
-        "reviewed_summary": summary,
+        "reviewed_summary": reviewed_summary,
         "grounding": grounding_result,
         "syntax_validation": syntax_result,
         "patch_validation": patch_validation,

@@ -101,9 +101,11 @@ def _format_tables(assertions: dict[str, bool], per_file_outcomes: list[dict], t
 
     lines.append("")
     lines.append(
-        f"=== THROTTLE STATS ===\n"
+        f"=== THROTTLE & BUDGET STATS ===\n"
         f"  throttled_calls={throttle.get('throttled_calls', 0)}, "
-        f"total_wait_seconds={throttle.get('throttle_wait_seconds', 0.0)}s, "
+        f"throttle_wait_seconds={throttle.get('throttle_wait_seconds', 0.0)}s, "
+        f"active_compute_seconds={throttle.get('active_compute_seconds', 0.0)}s, "
+        f"wall_clock_seconds={throttle.get('wall_clock_seconds', 0.0)}s, "
         f"fallbacks={throttle.get('model_fallbacks', [])}, "
         f"skipped={throttle.get('skipped_models', [])}, "
         f"json_400_retries={throttle.get('json_400_retries', 0)}"
@@ -129,13 +131,17 @@ def main() -> int:
     parser.add_argument("--no-docker", action="store_true", help="Force unavailable Docker to verify unverified-patch fallback")
     parser.add_argument("--no-cache", action="store_true", help="Bypass result cache during analysis")
     parser.add_argument("--provider", choices=["groq", "ollama"], default="groq")
-    parser.add_argument("--max-wait", type=float, default=60.0, help="Max total 429 throttle wait seconds")
+    parser.add_argument("--max-wait", type=float, default=60.0, help="Max total 429 throttle wait seconds per LLM call")
+    parser.add_argument("--max-wall-clock", type=float, default=None, help="Max active compute wall-clock seconds (excludes Retry-After waits)")
     parser.add_argument("--json-out", default="", help="Optional path to write raw JSON report")
     args = parser.parse_args()
 
     if args.provider == "ollama":
         os.environ.pop("GROQ_API_KEY", None)
     os.environ["GROQ_MAX_RETRY_WAIT_SECONDS"] = str(args.max_wait)
+    if args.max_wall_clock is not None:
+        os.environ["MAX_PIPELINE_WALL_CLOCK_SECONDS"] = str(args.max_wall_clock)
+        os.environ["JOB_WALL_CLOCK_SECONDS"] = str(args.max_wall_clock)
     get_settings.cache_clear()
 
     llm_ok, llm_msg = _check_live_llm()
@@ -292,9 +298,12 @@ def main() -> int:
         }
 
         throttle = get_throttle_stats()
+        throttle["active_compute_seconds"] = bud.get("active_compute_seconds", bud.get("elapsed_seconds", 0.0))
+        throttle["wall_clock_seconds"] = bud.get("wall_clock_seconds", 0.0)
         summary_payload = {
             "provider": args.provider,
             "max_wait": args.max_wait,
+            "max_wall_clock": bud.get("max_wall_clock_seconds", get_settings().job_wall_clock_seconds),
             "coverage": cov,
             "budget": bud,
             "findings_count": len(report.get("findings", [])),
@@ -302,6 +311,8 @@ def main() -> int:
             "assertions": assertions,
             "throttle_stats": throttle,
             "total_wait_seconds": throttle.get("throttle_wait_seconds", 0.0),
+            "active_compute_seconds": throttle["active_compute_seconds"],
+            "wall_clock_seconds": throttle["wall_clock_seconds"],
             "fallbacks": throttle.get("model_fallbacks", []),
         }
         # Always print JSON + tables BEFORE deleting the temp Chroma directory.

@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from src.agents.bug_detection import analyze_and_explain
-from src.agents.llm_client import call_groq_chat, get_throttle_stats, reset_throttle_stats
+from src.agents.llm_client import call_groq_chat, get_throttle_stats, reset_models_cache, reset_throttle_stats
 from src.agents.review_agent import review_bug_detection_output
 from src.agents.security_auditor import audit_file
 from src.config.settings import get_settings
@@ -63,8 +63,10 @@ def _fake_resp(status: int, json_body: dict | None = None, text: str = "", heade
 
 def test_task3_groq_limits_retry_after_and_400_fallback(monkeypatch):
     get_settings.cache_clear()
+    reset_models_cache()
     reset_throttle_stats()
     monkeypatch.setenv("GROQ_API_KEY", "gsk_test_fake")
+    monkeypatch.setenv("GROQ_MODELS_DISCOVERY_ENABLED", "false")
     monkeypatch.setenv("GROQ_MODEL", "qwen/qwen3.8-27b")
     monkeypatch.setenv("GROQ_FALLBACK_MODELS", "llama-3.1-8b-instant")
 

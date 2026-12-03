@@ -274,8 +274,21 @@ def review_node(state: PipelineState) -> dict:
             review_kwargs["context_prefix"] = state["context_prefix"]
         review = review_bug_detection_output(state["agent_response"], **review_kwargs)
         review_status = review.get("review_status") or ("approved" if review.get("approved") else "rejected")
-        print(f"[review_node] {review_status}" + ("" if review.get("approved") else f": {review.get('issues')}"))
-        span.record_tokens(prompt_tokens=150, completion_tokens=80, model="qwen2.5-coder:7b")
+        review_model = review.get("review_model")
+        # Fail closed defensively: an approval without a verified LLM response must never pass as approved.
+        if review.get("approved") and (not review.get("llm_available") or not review_model):
+            review["approved"] = False
+            review["review_status"] = "unreviewed"
+            review_status = "unreviewed"
+            issues = list(review.get("issues") or [])
+            issues.append("Approval missing verified LLM model provenance; failed closed as unreviewed.")
+            review["issues"] = issues
+
+        if review.get("approved"):
+            print(f"[review_node] approved (model={review_model})")
+        else:
+            print(f"[review_node] {review_status}: {review.get('issues')}")
+        span.record_tokens(prompt_tokens=150, completion_tokens=80, model=str(review_model or "unreviewed"))
         llm_inc = 1 if review.get("llm_available") else 0
         return {
             "review": review,
@@ -434,9 +447,22 @@ def sandbox_execute_node(state: PipelineState) -> dict:
 
         sb_ctx_kwargs: dict[str, Any] = {}
         if dep_files:
-            from src.context.repository_context import _infer_repo_root
+            from pathlib import Path as _Path
+            from src.context.repository_context import _infer_repo_root, _norm_path
+
+            bundle_root = ctx_bundle.get("repo_root") if isinstance(ctx_bundle, dict) else None
+            if bundle_root and _Path(str(bundle_root)).is_dir():
+                eff_repo_root = _Path(str(bundle_root))
+            else:
+                inferred = _infer_repo_root(filepath)
+                sample_dep = _norm_path(dep_files[0])
+                eff_repo_root = (
+                    inferred
+                    if (inferred / sample_dep).is_file()
+                    else _Path(filepath).resolve().parent
+                )
             sb_ctx_kwargs["dependency_files"] = dep_files
-            sb_ctx_kwargs["repo_root"] = str(_infer_repo_root(filepath))
+            sb_ctx_kwargs["repo_root"] = str(eff_repo_root)
             if target_relpath:
                 sb_ctx_kwargs["target_relpath"] = target_relpath
 
@@ -452,8 +478,15 @@ def sandbox_execute_node(state: PipelineState) -> dict:
             root_cause_abspath = details.get("root_cause_abspath")
             if root_cause_abspath and os.path.abspath(root_cause_abspath) != os.path.abspath(filepath) and state.get("patched_code"):
                 # Cross-file fix: run target tests with patched dependency overridden in workspace
+                from pathlib import Path as _Path
                 from src.context.repository_context import _norm_path
                 rel_override = _norm_path(str(root_cause_file or os.path.basename(root_cause_abspath)))
+                # Strip repo_root prefix if root_cause_file was stored as an absolute/prefixed path
+                if sb_ctx_kwargs.get("repo_root"):
+                    try:
+                        rel_override = _norm_path(str(_Path(root_cause_abspath).resolve().relative_to(_Path(sb_ctx_kwargs["repo_root"]).resolve())))
+                    except Exception:
+                        pass
                 patched_kwargs = dict(sb_ctx_kwargs)
                 patched_kwargs["file_overrides"] = {rel_override: state["patched_code"]}
                 patched_sandbox = test_generation.execute_generated_suites_in_sandbox(

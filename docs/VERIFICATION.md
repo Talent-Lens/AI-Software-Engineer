@@ -8,7 +8,7 @@ Verified on branch `fixess` (HEAD vs pre-refactor commit `427f474`, Python 3.9.1
 
 | Area / Claim | Status | Scope / Notes |
 |---|---|---|
-| **Default Test Suite (`pytest -m "not (live_llm or live_docker or live_chroma or network or semgrep or external_cli)"`)** | **PASS with mocks** | `318 passed, 1 skipped, 5 deselected, 0 failed, 0 errors` in 268.59s (skip: `tests/test_mcp_server.py` requires Python >= 3.10 `mcp` SDK) |
+| **Default Test Suite (`pytest -m "not (live_llm or live_docker or live_chroma or network or semgrep or external_cli)"`)** | **PASS with mocks** | `323 passed, 1 skipped, 5 deselected, 0 failed, 0 errors` in 259.45s (skip: `tests/test_mcp_server.py` requires Python >= 3.10 `mcp` SDK) |
 | **Task 1: Embedding model provenance & mismatch detection** | **PASS with mocks** | `tests/test_embedding_consistency.py` (`3 passed`): dim mismatch, same-dim different-name, legacy collection `needs_reindex`, `EMBEDDING_ALLOW_FALLBACK`, BM25 fallback |
 | **Task 1: Model pre-download script (`scripts/download_models.py`)** | **PASS** (script & Dockerfile added) | Bakes `EMBEDDING_MODEL` & `RERANKER_MODEL` into `MODEL_CACHE_DIR` |
 | **Task 2: Red test suite root-cause fixes** | **PASS** | Fixed `test_db_persistence.py` (attach `:memory:` as `benchmark`), `test_eval_suite.py` (`len(GOLDEN_BENCHMARK_DATASET)`), `test_model_router.py` (actual offline fallback chain), and marked 2 external CLI tests (`semgrep`, `external_cli`) |
@@ -47,7 +47,7 @@ Playwright                         | PASS   | playwright importable
 ---
 
 ## Go / No-Go Recommendation
-- **GO for staging / CI**: Default suite is **100% green (`318 passed, 1 skipped, 5 deselected, 0 failed, 0 errors`)**, embedding mismatch protection, dynamic `pipeline_version` cache invalidation, Groq `/models` discovery & 404 skip-to-next, SQLi AST coverage, and the reference sandbox runner contract are verified.
+- **GO for staging / CI**: Default suite is **100% green (`323 passed, 1 skipped, 5 deselected, 0 failed, 0 errors`)**, embedding mismatch protection, dynamic `pipeline_version` cache invalidation, Windows Chroma handle release, HTTP 401 fast-abort, full wait-budget compliance, fail-closed HTTP-boundary review gate, cross-file `checkout.py -> pricing.py` sandbox verification, and SQLi AST coverage are verified.
 - **Conditional NO-GO for production release** until the owner runs `scripts/e2e_check.py --provider groq --max-wait 60 --no-cache` and `scripts/run_live_checks.py` in their terminal (see `docs/RUNBOOK_LIVE_CHECKS.md`) and confirms live 3/3 E2E passes and Playwright browser checks.
 
 
@@ -117,4 +117,23 @@ python scripts/run_live_checks.py --provider groq --max-wait 60 --n 5 --baseline
 # Optional UI + Playwright check (use manual checklist in docs/RUNBOOK_LIVE_CHECKS.md, or install @playwright/test first):
 ./scripts/run_local.ps1
 # If running smoke.spec.ts: cd frontend; npm i -D @playwright/test; npx playwright install; npx playwright test e2e/smoke.spec.ts
+```
+
+---
+
+## Live-E2E Failure Hardening Pass (Windows Cleanup, HTTP 401 Abort, Cross-File `checkout.py`, Wait Budget & Review Gate)
+
+| Item | Status | Scope & Evidence |
+|---|---|---|
+| **1. Windows Chroma temp-dir `PermissionError` & print order** | **PASS against real Chroma + mocked `PermissionError`** | Added `release_chroma_client()` (`_system.stop()` + SharedSystemClient cache clear + `gc.collect()`), `RepositoryManager.close()`, `_safe_cleanup_dir()` retries + ignore cleanup errors; `e2e_check.py` now prints JSON, `=== ASSERTION TABLE ===`, `=== PER-FILE OUTCOMES ===`, and `=== THROTTLE STATS ===` BEFORE cleanup (`test_e2e_windows_cleanup_prints_tables_first_and_releases_chroma`) |
+| **2. Immediate abort on first HTTP 401** | **PASS with fake HTTP boundary** | Added `GroqAuthError` raised immediately without retry/fallback on HTTP `401` in `discover_accessible_groq_models()` and `call_groq_chat_with_meta()`; propagated cleanly across `test_generation.py`, `RepoAnalyzer`, and `e2e_check.py` (exit `2`, `E2E ABORTED (HTTP 401)`); skipped live `/models` discovery when offline unit tests mock only `requests.post` (`test_http_401_aborts_immediately_without_retry_or_fallback`, `TestGroqLLMAuditor.test_groq_api_call`) |
+| **3. Cross-file bug on `checkout.py` -> `pricing.py`** | **PASS against real fixture & local `pytest`** | Resolved bare/dotted imported symbols (`apply_discount` -> `pricing.py`) and snippet-matched dependencies in `_resolve_fix_target_file`; added internal-space (`" ".join(s.split())`), blank-line-collapsed, and line-number-prefix stripping in `_reanchor_snippet`; stamped `file`/`resolved_file` on findings; validated grounding against `root_cause_abspath` (`pricing.py`) in `review_agent.py`; propagated `ContextBundle.repo_root` into `sandbox_execute_node` and added `_pkg.*` `sys.modules` aliases in `_materialize_sandbox_workspace`; `run_pipeline` on `tests/fixtures/crossfile_repo/checkout.py` completes with `root_cause_file="pricing.py"`, `review_status="approved"`, `sandbox_status="verified"`, `fix_status="verified"` (`test_crossfile_checkout_resolves_pricing_and_verifies_in_sandbox`) |
+| **4. Wait budget `--max-wait 60` compliance** | **PASS with fake HTTP boundary** | Raised `Settings.groq_max_retry_wait_seconds` default to `60.0`, read `GROQ_MAX_RETRY_WAIT_SECONDS` directly, removed `attempt == 0` cap blocking second waits (up to `max_attempts_per_model = 5`), parsed composite `1m12.3s` `Retry-After` durations, and reported `total_wait_seconds` / `fallbacks` (`test_wait_budget_honors_max_wait_and_reports_seconds`) |
+| **5. Review gate fail-closed & model logging** | **PASS with fake HTTP boundary** | Only explicit `"approve"`/`"approved"` verdict approves; removed permissive `else: approved = True`; `LLMReviewVerifier` stamps `_review_provider`/`_review_model` from `call_groq_chat_with_meta`; `review_node` logs `[review_node] approved (model=...)` or forces `"unreviewed"` if missing (`test_review_gate_http_boundary_unreviewed_vs_real_model_approval`) |
+| **6. Live E2E rerun (`python scripts/e2e_check.py --provider groq --max-wait 60 --no-cache`)** | **NOT RUN** | Missing prerequisite in agent process: `PREREQUISITE MISSING (LLM): No GROQ_API_KEY and Ollama unreachable at http://localhost:11434` (`docker ps` reachable) |
+
+### Full Suite Verification Command (Post-Edit)
+```text
+$ python -m pytest tests/ -m "not (live_llm or live_docker or live_chroma or network or semgrep or external_cli)" -q --tb=short
+323 passed, 1 skipped, 5 deselected, 2 warnings in 259.45s (0:04:19)
 ```

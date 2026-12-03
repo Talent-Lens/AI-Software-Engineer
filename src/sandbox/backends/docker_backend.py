@@ -43,6 +43,8 @@ def _materialize_sandbox_workspace(tmpdir: str, spec: SandboxSpec) -> tuple[str,
         clean = rel.replace("\\", "/").lstrip("/")
         return f"_pkg/{clean}" if wrap_pkg else clean
 
+    pkg_modules: list[str] = []
+
     # Copy dependency files preserving package layout
     if spec.repo_root and spec.dependency_files:
         repo_root = Path(spec.repo_root).resolve()
@@ -53,6 +55,10 @@ def _materialize_sandbox_workspace(tmpdir: str, spec: SandboxSpec) -> tuple[str,
                 dst_dep = root_dir / _layout_path(norm_rel)
                 dst_dep.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src_dep, dst_dep)
+                if wrap_pkg and "/" not in norm_rel and norm_rel.endswith(".py") and norm_rel != "__init__.py":
+                    stem = os.path.splitext(norm_rel)[0]
+                    if stem.isidentifier() and stem not in pkg_modules:
+                        pkg_modules.append(stem)
 
     # Copy target file at target_rel
     eff_target_rel = _layout_path(target_rel)
@@ -62,9 +68,14 @@ def _materialize_sandbox_workspace(tmpdir: str, spec: SandboxSpec) -> tuple[str,
 
     # Apply any explicit file overrides
     for rel, content in spec.file_overrides.items():
-        dst = root_dir / _layout_path(rel)
+        norm_rel = rel.replace("\\", "/").lstrip("/")
+        dst = root_dir / _layout_path(norm_rel)
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_text(content, encoding="utf-8")
+        if wrap_pkg and "/" not in norm_rel and norm_rel.endswith(".py") and norm_rel != "__init__.py":
+            stem = os.path.splitext(norm_rel)[0]
+            if stem.isidentifier() and stem not in pkg_modules:
+                pkg_modules.append(stem)
 
     if wrap_pkg:
         pkg_init = root_dir / "_pkg" / "__init__.py"
@@ -93,10 +104,20 @@ def _materialize_sandbox_workspace(tmpdir: str, spec: SandboxSpec) -> tuple[str,
 
     module_dotted = eff_target_rel[:-3].replace("/", ".") if eff_target_rel.endswith(".py") else os.path.splitext(os.path.basename(eff_target_rel))[0]
     base_mod = os.path.splitext(os.path.basename(eff_target_rel))[0]
+    if wrap_pkg and base_mod.isidentifier() and base_mod not in pkg_modules:
+        pkg_modules.append(base_mod)
     test_filename = f"test_{base_mod}.py"
     sandbox_test_path = root_dir / test_filename
 
-    header = "import sys\nimport os\nsys.path.insert(0, '/sandbox')\n"
+    header = (
+        "import sys\nimport os\nimport importlib\n"
+        "sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n"
+        "sys.path.insert(0, '/sandbox')\n"
+    )
+    if wrap_pkg and pkg_modules:
+        # Expose wrapped package siblings/target under bare names (e.g. `from checkout import ...`)
+        for mod in pkg_modules:
+            header += f"sys.modules.setdefault({mod!r}, importlib.import_module('_pkg.{mod}'))\n"
     if (
         base_mod.isidentifier()
         and f"import {base_mod}" not in spec.test_code

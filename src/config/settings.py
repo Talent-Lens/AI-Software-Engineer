@@ -38,7 +38,7 @@ class Settings(BaseSettings):
         default=True, alias="GROQ_MODELS_DISCOVERY_ENABLED"
     )
     groq_max_retry_wait_seconds: float = Field(
-        default=30.0, alias="GROQ_MAX_RETRY_WAIT_SECONDS"
+        default=60.0, alias="GROQ_MAX_RETRY_WAIT_SECONDS"
     )
     groq_model_limits_json: str = Field(
         default="",

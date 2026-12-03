@@ -560,6 +560,7 @@ Rules:
 3. Every entry in `proposed_fixes` MUST use this exact schema:
    {
      "function": "<enclosing function or module name>",
+     "file": "<relative filepath containing the bug (use the imported dependency path if root cause is in another file)>",
      "line_start": <1-based start line int>,
      "line_end": <1-based end line int>,
      "original_snippet": "<EXACT verbatim code from lines line_start..line_end>",
@@ -587,37 +588,114 @@ def _reanchor_snippet(
     to the matching lines in `norm_lines` (exact match first, then whitespace-normalized).
     Returns `(found, new_start, new_end, exact_window_orig)`.
     """
-    total = len(norm_lines)
-    if 1 <= line_start <= line_end <= total:
-        win = "".join(norm_lines[line_start - 1 : line_end])
-        if win.count(target_orig) == 1:
-            return True, line_start, line_end, target_orig
-        trimmed = target_orig[:-1] if target_orig.endswith("\n") else target_orig
-        if trimmed and win.count(trimmed) == 1:
-            return True, line_start, line_end, trimmed
+    def _try_match(needle_raw: str) -> tuple[bool, int, int, str]:
+        total = len(norm_lines)
+        if 1 <= line_start <= line_end <= total:
+            win = "".join(norm_lines[line_start - 1 : line_end])
+            if win.count(needle_raw) == 1:
+                return True, line_start, line_end, needle_raw
+            trimmed = needle_raw[:-1] if needle_raw.endswith("\n") else needle_raw
+            if trimmed and win.count(trimmed) == 1:
+                return True, line_start, line_end, trimmed
 
-    full_text = "".join(norm_lines)
-    needle = target_orig[:-1] if target_orig.endswith("\n") else target_orig
-    if needle and full_text.count(needle) == 1:
-        pos = full_text.index(needle)
-        new_start = full_text[:pos].count("\n") + 1
-        new_end = new_start + needle.count("\n")
-        return True, new_start, new_end, needle
+        full_text = "".join(norm_lines)
+        needle = needle_raw[:-1] if needle_raw.endswith("\n") else needle_raw
+        if needle and full_text.count(needle) == 1:
+            pos = full_text.index(needle)
+            new_start = full_text[:pos].count("\n") + 1
+            new_end = new_start + needle.count("\n")
+            return True, new_start, new_end, needle
 
-    # Whitespace-normalized line-window search
-    needle_lines = [ln.strip() for ln in needle.splitlines() if ln.strip()]
-    if needle_lines:
-        matches: list[tuple[int, int, str]] = []
-        w_len = len(needle_lines)
-        for i in range(0, total - w_len + 1):
-            cand = [ln.strip() for ln in norm_lines[i : i + w_len]]
-            if cand == needle_lines:
-                exact_win = "".join(norm_lines[i : i + w_len])
-                matches.append((i + 1, i + w_len, exact_win.rstrip("\n")))
-        if len(matches) == 1:
-            return True, matches[0][0], matches[0][1], matches[0][2]
+        # Whitespace-normalized line-window search (pass 1: strip(), pass 2: collapse inner spaces, pass 3: drop blank lines)
+        raw_needle_lines = [ln.strip() for ln in needle.splitlines() if ln.strip()]
+        if raw_needle_lines:
+            w_len = len(raw_needle_lines)
+            for norm_fn in (lambda s: s.strip(), lambda s: " ".join(s.split())):
+                norm_needle = [norm_fn(ln) for ln in needle.splitlines() if ln.strip()]
+                matches: list[tuple[int, int, str]] = []
+                # Contiguous window of w_len lines
+                for i in range(0, total - w_len + 1):
+                    cand = [norm_fn(ln) for ln in norm_lines[i : i + w_len]]
+                    if cand == norm_needle:
+                        exact_win = "".join(norm_lines[i : i + w_len])
+                        matches.append((i + 1, i + w_len, exact_win.rstrip("\n")))
+                if len(matches) == 1:
+                    return True, matches[0][0], matches[0][1], matches[0][2]
+
+                # Subsequence ignoring blank lines in file
+                nonempty_idx_lines = [(idx, norm_fn(ln)) for idx, ln in enumerate(norm_lines) if ln.strip()]
+                sub_matches: list[tuple[int, int, str]] = []
+                for k in range(0, len(nonempty_idx_lines) - w_len + 1):
+                    if [x[1] for x in nonempty_idx_lines[k : k + w_len]] == norm_needle:
+                        s_i = nonempty_idx_lines[k][0]
+                        e_i = nonempty_idx_lines[k + w_len - 1][0]
+                        exact_win = "".join(norm_lines[s_i : e_i + 1])
+                        sub_matches.append((s_i + 1, e_i + 1, exact_win.rstrip("\n")))
+                if len(sub_matches) == 1:
+                    return True, sub_matches[0][0], sub_matches[0][1], sub_matches[0][2]
+
+        return False, line_start, line_end, target_orig
+
+    ok, s, e, matched = _try_match(target_orig)
+    if ok:
+        return True, s, e, matched
+
+    # If LLM copied line-number prefixes like `5: def apply_discount...`, strip `^\s*\d+:\s?` and retry
+    stripped_lines = [re.sub(r"^\s*\d+:\s?", "", ln) for ln in target_orig.splitlines(keepends=True)]
+    stripped = "".join(stripped_lines)
+    if stripped != target_orig and stripped.strip():
+        ok2, s2, e2, matched2 = _try_match(stripped)
+        if ok2:
+            return True, s2, e2, matched2
 
     return False, line_start, line_end, target_orig
+
+
+def _resolve_candidate_abs_paths(
+    target_filepath: str,
+    context_bundle: dict[str, Any] | None,
+) -> list[tuple[str, str]]:
+    """Return list of `(rel_path, abs_path)` for imported/neighbor dependency files in `context_bundle`."""
+    from pathlib import Path
+    from src.context.repository_context import _infer_repo_root, _norm_path
+
+    if not context_bundle:
+        return []
+
+    bundle_root = context_bundle.get("repo_root")
+    roots = []
+    if bundle_root and Path(bundle_root).is_dir():
+        roots.append(Path(bundle_root))
+    roots.extend([Path(target_filepath).resolve().parent, _infer_repo_root(target_filepath)])
+
+    imports = context_bundle.get("resolved_imports") or []
+    neighbors = context_bundle.get("neighbors") or []
+    deps = list(context_bundle.get("dependency_files") or [])
+
+    raw_rels: list[str] = []
+    for item in imports:
+        if isinstance(item, dict) and item.get("path"):
+            raw_rels.append(str(item["path"]))
+    for rel in deps:
+        raw_rels.append(str(rel))
+    for n in neighbors:
+        if isinstance(n, dict) and n.get("path"):
+            raw_rels.append(str(n["path"]))
+
+    seen: set[str] = set()
+    resolved: list[tuple[str, str]] = []
+    target_abs = str(Path(target_filepath).resolve())
+    for rel in raw_rels:
+        norm_rel = _norm_path(rel)
+        if not norm_rel or norm_rel in seen:
+            continue
+        for base in roots:
+            abs_p = base / norm_rel
+            if abs_p.is_file() and str(abs_p.resolve()) != target_abs:
+                seen.add(norm_rel)
+                resolved.append((norm_rel, str(abs_p.resolve())))
+                break
+    return resolved
 
 
 def _resolve_fix_target_file(
@@ -632,45 +710,103 @@ def _resolve_fix_target_file(
     if not proposed_fixes or not context_bundle:
         return target_filepath, None
 
-    from src.context.repository_context import _infer_repo_root, _norm_path
+    from pathlib import Path
+    from src.context.repository_context import _norm_path
 
-    repo_root = _infer_repo_root(target_filepath)
     target_norm = _norm_path(target_filepath)
     imports = context_bundle.get("resolved_imports") or []
-    neighbors = context_bundle.get("neighbors") or []
-    cand_paths = [i.get("path", "") for i in imports] + [n.get("path", "") for n in neighbors]
+    cand_pairs = _resolve_candidate_abs_paths(target_filepath, context_bundle)
+    cand_paths = [rel for rel, _ in cand_pairs]
+
+    # Collect local function/class definitions in target_filepath so we avoid hijacking local fixes
+    local_defs: set[str] = set()
+    try:
+        t_src = Path(target_filepath).read_text(encoding="utf-8", errors="ignore")
+        t_tree = ast.parse(t_src)
+        for n in ast.walk(t_tree):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                local_defs.add(n.name)
+    except Exception:
+        pass
 
     for fix in proposed_fixes:
         if not isinstance(fix, dict):
             continue
-        explicit_file = fix.get("file") or fix.get("root_cause_file")
-        func_name = str(fix.get("function") or "")
+        explicit_file = fix.get("resolved_file") or fix.get("file") or fix.get("root_cause_file") or fix.get("path")
+        func_name = str(fix.get("function") or "").strip()
         matched_rel: str | None = None
 
         if explicit_file:
             ef_norm = _norm_path(str(explicit_file))
             if ef_norm != target_norm and not target_norm.endswith("/" + ef_norm):
                 for cp in cand_paths:
-                    cp_norm = _norm_path(cp)
-                    if cp_norm == ef_norm or cp_norm.endswith("/" + ef_norm) or ef_norm.endswith("/" + cp_norm):
-                        matched_rel = cp_norm
+                    if cp == ef_norm or cp.endswith("/" + ef_norm) or ef_norm.endswith("/" + cp):
+                        matched_rel = cp
                         break
         elif "." in func_name:
-            mod_prefix = func_name.split(".")[0]
+            mod_prefix = func_name.split(".")[0].strip()
+            sym_tail = func_name.split(".")[-1].split("[")[0].strip()
             for imp in imports:
                 imp_mod = str(imp.get("module") or "").split(".")[-1]
                 imp_path = _norm_path(str(imp.get("path") or ""))
                 if mod_prefix == imp_mod or imp_path.endswith(f"/{mod_prefix}.py") or imp_path == f"{mod_prefix}.py":
                     matched_rel = imp_path
                     break
+            if not matched_rel:
+                for cp in cand_paths:
+                    if os.path.splitext(os.path.basename(cp))[0] == mod_prefix:
+                        matched_rel = cp
+                        break
+            if not matched_rel and sym_tail:
+                func_name = sym_tail
+
+        # Bare symbol lookup (e.g., `apply_discount` when `from .pricing import apply_discount` omits file prefix)
+        if not matched_rel and func_name:
+            base_sym = func_name.split(".")[-1].split("[")[0].strip()
+            if base_sym and base_sym not in local_defs:
+                for imp in imports:
+                    imp_path = _norm_path(str(imp.get("path") or ""))
+                    sigs = " ".join(str(s) for s in (imp.get("symbol_signatures") or []))
+                    defs_src = str(imp.get("definitions_source") or "")
+                    if (
+                        re.search(rf"\b(?:def|class)\s+{re.escape(base_sym)}\b", sigs)
+                        or re.search(rf"\b(?:def|class)\s+{re.escape(base_sym)}\b", defs_src)
+                    ):
+                        matched_rel = imp_path
+                        break
 
         if matched_rel:
-            from pathlib import Path
+            for rel, abs_p in cand_pairs:
+                if rel == matched_rel or rel.endswith("/" + matched_rel):
+                    return abs_p, rel
 
-            for base_dir in (Path(target_filepath).resolve().parent, repo_root):
-                abs_p = base_dir / matched_rel
-                if abs_p.is_file():
-                    return str(abs_p), matched_rel
+    # Final fallback: check if fix snippet uniquely matches one dependency file in context_bundle
+    if cand_pairs:
+        matching_deps: list[tuple[str, str]] = []
+        first_snip = next(
+            (str(f.get("original_snippet") or "") for f in proposed_fixes if isinstance(f, dict) and f.get("original_snippet")),
+            "",
+        )
+        if first_snip:
+            try:
+                t_lines = Path(target_filepath).read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n").splitlines(keepends=True)
+                l0 = int(proposed_fixes[0].get("line_start", 1) or 1)
+                l1 = int(proposed_fixes[0].get("line_end", len(t_lines)) or len(t_lines))
+                in_target, _, _, _ = _reanchor_snippet(t_lines, l0, l1, first_snip.replace("\r\n", "\n"))
+            except Exception:
+                in_target = False
+            if not in_target:
+                for rel, abs_p in cand_pairs:
+                    try:
+                        d_lines = Path(abs_p).read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n").splitlines(keepends=True)
+                        ok, _, _, _ = _reanchor_snippet(d_lines, l0, l1, first_snip.replace("\r\n", "\n"))
+                        if ok:
+                            matching_deps.append((rel, abs_p))
+                    except Exception:
+                        continue
+                if len(matching_deps) == 1:
+                    return matching_deps[0][1], matching_deps[0][0]
+
     return target_filepath, None
 
 
@@ -970,11 +1106,21 @@ def analyze_and_explain(
         proposed_fixes = []
     llm_summary = str(parsed_llm.get("summary") or f"Bug scan complete.\n\n{raw_findings}")
     eff_filepath, root_cause_rel = _resolve_fix_target_file(proposed_fixes, filepath, context_bundle)
+    resolved_rel = root_cause_rel or os.path.basename(eff_filepath)
+    for pf in proposed_fixes:
+        if isinstance(pf, dict):
+            pf["file"] = pf.get("file") or resolved_rel
+            pf["resolved_file"] = resolved_rel
+
     eff_source = source_code
     if root_cause_rel and os.path.isfile(eff_filepath):
         with open(eff_filepath, "r", encoding="utf-8", errors="ignore") as rf:
             eff_source = rf.read()
     patch_res = apply_structured_fixes(eff_source, proposed_fixes)
+    for af in patch_res.get("applied_fixes") or []:
+        if isinstance(af, dict):
+            af["file"] = resolved_rel
+            af["resolved_file"] = resolved_rel
     bug_detected = bool("ISSUE " in raw_findings or proposed_fixes)
     related_locations = [{"file": filepath, "line": 1}] if root_cause_rel else []
 

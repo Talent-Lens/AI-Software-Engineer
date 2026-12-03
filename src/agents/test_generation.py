@@ -141,6 +141,8 @@ def _invoke_test_llm(prompt: str, timeout: float = DEFAULT_LLM_TIMEOUT) -> str:
                 if cleaned:
                     return cleaned
         except Exception as err:
+            if type(err).__name__ == "GroqAuthError":
+                raise
             errors.append(f"Groq fallback error: {err}")
 
     raise RuntimeError("; ".join(errors) if errors else "No LLM provider available for test generation.")
@@ -182,6 +184,8 @@ Important constraints:
             llm_call_tracker["count"] = llm_call_tracker.get("count", 0) + 1
         return _invoke_test_llm(prompt)
     except Exception as e:
+        if type(e).__name__ == "GroqAuthError":
+            raise
         return f"# Test generation failed: {e}"
 
 
@@ -222,7 +226,9 @@ Return ONLY valid Python test code, no explanation text."""
         if llm_call_tracker is not None:
             llm_call_tracker["count"] = llm_call_tracker.get("count", 0) + 1
         return _invoke_test_llm(prompt)
-    except Exception:
+    except Exception as e:
+        if type(e).__name__ == "GroqAuthError":
+            raise
         return failing_test_code
 
 

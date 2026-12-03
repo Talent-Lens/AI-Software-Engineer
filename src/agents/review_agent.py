@@ -238,21 +238,26 @@ def verify_line_grounding(filepath: str, text: str) -> dict:
             clean_snippet = snippet.strip()
             if len(clean_snippet) < 3 or clean_snippet.lower() in ("python", "bash", "bare_except", "try", "except"):
                 continue
-            # Bare single identifiers (e.g. prose mentioning `multiply` while citing body lines)
-            # are names rather than literal line snippets; multi-token/expression snippets still enforce grounding.
-            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", clean_snippet):
+            # Bare single or dotted identifiers (e.g. `multiply`, `pricing.apply_discount`)
+            # are symbol names rather than literal line snippets; expressions still enforce grounding.
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", clean_snippet):
                 continue
 
             snippet_found = False
+            norm_snip = " ".join(clean_snippet.split())
             for start_line, end_line in citations:
                 if 1 <= start_line <= total_lines:
                     actual_end = min(end_line, total_lines)
                     cited_code = "".join(file_lines[start_line - 1 : actual_end])
-                    if clean_snippet in cited_code:
+                    norm_cited = " ".join(cited_code.split())
+                    if clean_snippet in cited_code or (norm_snip and norm_snip in norm_cited):
                         snippet_found = True
                         break
 
-            if not snippet_found and any(clean_snippet in line for line in file_lines):
+            if not snippet_found and any(
+                clean_snippet in line or (norm_snip and norm_snip in " ".join(line.split()))
+                for line in file_lines
+            ):
                 errors.append(
                     f"Code grounding mismatch: Snippet '{clean_snippet}' exists in file but not at cited line(s)."
                 )
@@ -452,6 +457,8 @@ class LLMReviewVerifier:
         groq_timeout: float | None = None,
     ):
         self.groq_api_key = groq_api_key or os.getenv("GROQ_API_KEY")
+        self.last_model: str | None = None
+        self.last_provider: str | None = None
         env_ollama_timeout = os.getenv("OLLAMA_TIMEOUT")
         self.ollama_timeout = (
             ollama_timeout
@@ -467,9 +474,9 @@ class LLMReviewVerifier:
 
     def _call_groq_api(self, user_prompt: str) -> str | None:
         """Invokes Groq Cloud chat completions API using unified rate-limit-aware client."""
-        from src.agents.llm_client import call_groq_chat
+        from src.agents.llm_client import call_groq_chat_with_meta
 
-        return call_groq_chat(
+        content, model_used = call_groq_chat_with_meta(
             messages=[
                 {"role": "system", "content": REVIEW_SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
@@ -480,6 +487,10 @@ class LLMReviewVerifier:
             json_mode=True,
             timeout=self.groq_timeout,
         )
+        if content and model_used:
+            self.last_model = model_used
+            self.last_provider = "groq"
+        return content
 
     def _call_ollama_api_sync(self, user_prompt: str) -> str | None:
         """Synchronously invokes Ollama local server."""
@@ -536,8 +547,10 @@ class LLMReviewVerifier:
     ) -> dict | None:
         """
         Executes semantic verification across Groq -> Ollama -> Graceful fallback.
-        Returns parsed review dictionary or None if LLM is unavailable.
+        Returns parsed review dictionary (with `_review_provider`/`_review_model`) or None if unavailable.
         """
+        self.last_model = None
+        self.last_provider = None
         prefix_block = f"{context_prefix}\n\n" if context_prefix else ""
         user_prompt = (
             f"{prefix_block}"
@@ -554,7 +567,10 @@ class LLMReviewVerifier:
             if res:
                 parsed = self._parse_llm_json(res)
                 if parsed:
-                    logger.info("Semantic review successfully verified via Groq Cloud.")
+                    used_model = self.last_model or self.DEFAULT_GROQ_MODEL
+                    parsed["_review_provider"] = "groq"
+                    parsed["_review_model"] = used_model
+                    logger.info("Semantic review verified via Groq model=%s.", used_model)
                     return parsed
 
         # 2. Fallback: Ollama local API
@@ -562,11 +578,17 @@ class LLMReviewVerifier:
         if res:
             parsed = self._parse_llm_json(res)
             if parsed:
-                logger.info("Semantic review successfully verified via Ollama local fallback.")
+                self.last_provider = "ollama"
+                self.last_model = self.DEFAULT_OLLAMA_MODEL
+                parsed["_review_provider"] = "ollama"
+                parsed["_review_model"] = self.DEFAULT_OLLAMA_MODEL
+                logger.info("Semantic review verified via Ollama model=%s.", self.DEFAULT_OLLAMA_MODEL)
                 return parsed
 
-        # 3. Graceful degradation: No LLM available
-        logger.info("LLM Reviewer unavailable; degrading gracefully to deterministic pass.")
+        # 3. Fail-closed: No LLM available
+        self.last_model = None
+        self.last_provider = None
+        logger.info("LLM Reviewer unavailable across all providers; returning unreviewed.")
         return None
 
 
@@ -633,9 +655,16 @@ def review_bug_detection_output(
             problems.append("Summary doesn't suggest a FIX for any issue.")
 
     # Check 4: Line-Number & Code Grounding Verification (TASK-E1)
+    # When a finding points to a resolved root-cause file (e.g. pricing.py when analyzing checkout.py),
+    # validate line numbers and snippets against that resolved file rather than the caller file.
+    grounding_path = (
+        patch_target_path
+        if (patch_target_path and os.path.exists(patch_target_path))
+        else target_path
+    )
     grounding_result = None
-    if target_path and os.path.exists(target_path):
-        grounding_result = verify_line_grounding(target_path, summary + "\n" + raw_findings)
+    if grounding_path and os.path.exists(grounding_path):
+        grounding_result = verify_line_grounding(grounding_path, summary + "\n" + raw_findings)
         if not grounding_result["valid"]:
             problems.extend(grounding_result["errors"])
     elif target_path and not os.path.exists(target_path):
@@ -656,6 +685,14 @@ def review_bug_detection_output(
         except Exception:
             source_code = ""
 
+    target_source_code = source_code
+    if target_path and os.path.exists(target_path) and target_path != patch_source_path:
+        try:
+            with open(target_path, "r", encoding="utf-8", errors="ignore") as f:
+                target_source_code = f.read()
+        except Exception:
+            pass
+
     patch_validation = validate_materialized_patch(
         original_code=source_code,
         patched_code=eff_patched_code,
@@ -675,7 +712,7 @@ def review_bug_detection_output(
             if isinstance(context_bundle, ContextBundle)
             else ContextBundle.model_validate(context_bundle)
         )
-        total_lines = len(source_code.splitlines()) if source_code else 0
+        total_lines = len(target_source_code.splitlines()) if target_source_code else 0
         cross_file_validation = validate_cross_file_citations(
             text=summary,
             bundle=bundle_obj,
@@ -697,6 +734,8 @@ def review_bug_detection_output(
             "agent_name": "review_agent",
             "approved": False,
             "review_status": "rejected",
+            "review_model": None,
+            "review_provider": None,
             "issues": problems,
             "reviewed_summary": summary,
             "grounding": grounding_result,
@@ -717,11 +756,11 @@ def review_bug_detection_output(
         source_code=source_code,
         raw_findings=raw_findings,
         summary=summary,
-        filepath=target_path or "<unknown>",
+        filepath=patch_source_path or target_path or "<unknown>",
         context_prefix=context_prefix,
     )
 
-    if llm_critique is None:
+    if not isinstance(llm_critique, dict):
         # Fail closed: never mark an unreviewed patch as approved.
         unrev_issues = list(problems)
         unrev_issues.append("Review LLM unavailable across all providers; patch returned unreviewed.")
@@ -729,6 +768,8 @@ def review_bug_detection_output(
             "agent_name": "review_agent",
             "approved": False,
             "review_status": "unreviewed",
+            "review_model": None,
+            "review_provider": None,
             "issues": unrev_issues,
             "reviewed_summary": summary,
             "grounding": grounding_result,
@@ -741,8 +782,11 @@ def review_bug_detection_output(
             "review_mode": "unreviewed",
         }
 
-    # Process LLM Semantic Critique
-    verdict = str(llm_critique.get("overall_verdict", "approve")).lower()
+    # Process LLM Semantic Critique — ONLY explicit "approve"/"approved" approves.
+    raw_verdict = llm_critique.get("overall_verdict")
+    verdict = str(raw_verdict).strip().lower() if isinstance(raw_verdict, str) else ""
+    review_model = llm_critique.get("_review_model") or verifier.last_model or "custom_or_mocked"
+    review_provider = llm_critique.get("_review_provider") or verifier.last_provider or "custom_or_mocked"
     llm_comments = llm_critique.get("comments", "")
     llm_issues: list[str] = []
 
@@ -757,24 +801,31 @@ def review_bug_detection_output(
             correction = f" Correction: {exp.get('correction')}" if exp.get("correction") else ""
             llm_issues.append(f"Issue {exp.get('issue_id')}: Technical explanation inaccurate.{correction}")
 
-    # Verdict handling
-    if verdict == "reject":
-        approved = False
-        reason = f"LLM Reviewer rejected summary: {llm_comments}" if llm_comments else "LLM Reviewer rejected output."
-        problems.append(reason)
-        problems.extend(llm_issues)
+    if verdict in ("approve", "approved"):
+        approved = True
+        review_status = "approved"
     elif verdict == "revise":
         approved = False
+        review_status = "rejected"
         reason = f"LLM Reviewer requested revision: {llm_comments}" if llm_comments else "Revision required."
         problems.append(reason)
         problems.extend(llm_issues)
-    else:  # "approve"
-        approved = True
+    else:
+        approved = False
+        review_status = "rejected"
+        if verdict == "reject":
+            reason = f"LLM Reviewer rejected summary: {llm_comments}" if llm_comments else "LLM Reviewer rejected output."
+        else:
+            reason = f"LLM Reviewer returned invalid/non-approval verdict '{raw_verdict}'; failing closed."
+        problems.append(reason)
+        problems.extend(llm_issues)
 
     return {
         "agent_name": "review_agent",
         "approved": approved,
-        "review_status": "approved" if approved else "rejected",
+        "review_status": review_status,
+        "review_model": review_model,
+        "review_provider": review_provider,
         "issues": problems,
         "reviewed_summary": summary,
         "grounding": grounding_result,

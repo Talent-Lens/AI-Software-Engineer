@@ -69,6 +69,7 @@ class NeighborChunkItem(BaseModel):
 
 class ContextBundle(BaseModel):
     repo_id: str
+    repo_root: str = ""
     target_filepath: str
     commit_sha: Optional[str] = None
     status: Literal["ok", "partial", "unavailable"] = "unavailable"
@@ -360,6 +361,7 @@ class RepositoryContextService:
             if not target_path.is_file():
                 return ContextBundle(
                     repo_id=self.repo_id,
+                    repo_root=str(repo_root),
                     target_filepath=filepath,
                     commit_sha=self.commit_sha,
                     status="unavailable",
@@ -416,6 +418,7 @@ class RepositoryContextService:
 
         bundle = ContextBundle(
             repo_id=self.repo_id,
+            repo_root=str(repo_root),
             target_filepath=rel_target,
             commit_sha=self.commit_sha,
             status=status,
@@ -746,14 +749,21 @@ def validate_cross_file_citations(
     filtered_findings: list[dict[str, Any]] | None = None
     if structured_findings is not None:
         filtered_findings = []
+        dep_paths = {_norm_path(p) for p in (bundle.dependency_files if bundle else [])}
+        imp_paths = {_norm_path(i.path) for i in (bundle.resolved_imports if bundle else [])}
+        known_ext = dep_paths | imp_paths
         for item in structured_findings:
             if not isinstance(item, dict):
                 continue
             item_copy = dict(item)
-            ext_file = item_copy.get("file") or item_copy.get("path")
+            ext_file = item_copy.get("resolved_file") or item_copy.get("file") or item_copy.get("path")
             if ext_file:
                 ext_norm = _norm_path(str(ext_file))
-                is_target = ext_norm == target_norm or ext_norm == target_base
+                is_target = (
+                    ext_norm == target_norm
+                    or ext_norm == target_base
+                    or target_norm.endswith("/" + ext_norm)
+                )
                 line_no = int(
                     item_copy.get("line_number")
                     or item_copy.get("start_line")
@@ -766,19 +776,31 @@ def validate_cross_file_citations(
                     or line_no
                 )
                 if not is_target:
-                    if bundle is not None and bundle.validate_citation(ext_norm, line_no, end_no):
+                    in_bundle = bundle is not None and bundle.validate_citation(ext_norm, line_no, end_no)
+                    in_dep_disk = False
+                    if not in_bundle and bundle is not None and bundle.repo_root:
+                        if any(
+                            kp == ext_norm or kp.endswith("/" + ext_norm) or ext_norm.endswith("/" + kp)
+                            for kp in known_ext
+                        ):
+                            cand = Path(bundle.repo_root) / ext_norm
+                            if cand.is_file():
+                                dep_lines = len(cand.read_text(encoding="utf-8", errors="ignore").splitlines())
+                                if 1 <= line_no <= end_no <= max(1, dep_lines):
+                                    in_dep_disk = True
+                    if in_bundle or in_dep_disk:
                         item_copy["citation_verified"] = True
                         filtered_findings.append(item_copy)
-                    else:
-                        item_copy["citation_verified"] = False
-                        unverified.append({
-                            "path": str(ext_file),
-                            "start_line": line_no,
-                            "end_line": end_no,
-                            "reason": "Structured finding cross-file citation not in ContextBundle.",
-                        })
-                        # Drop unverified cross-file finding
                         continue
+                    item_copy["citation_verified"] = False
+                    unverified.append({
+                        "path": str(ext_file),
+                        "start_line": line_no,
+                        "end_line": end_no,
+                        "reason": "Structured finding cross-file citation not in ContextBundle.",
+                    })
+                    # Drop unverified cross-file finding
+                    continue
             filtered_findings.append(item_copy)
 
     return {

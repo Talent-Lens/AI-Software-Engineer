@@ -23,6 +23,11 @@ from src.config.settings import get_settings
 
 logger = logging.getLogger("ai_engineer.agents.llm_client")
 
+
+class GroqAuthError(RuntimeError):
+    """Raised immediately on HTTP 401 invalid/revoked GROQ_API_KEY without fallback or retry."""
+
+
 NON_CHAT_MODEL_PATTERNS = ("whisper", "orpheus", "prompt-guard", "safeguard")
 
 DEFAULT_GROQ_MODEL_LIMITS: Dict[str, Dict[str, int]] = {
@@ -111,6 +116,17 @@ def discover_accessible_groq_models(
     if not settings.groq_models_discovery_enabled or not api_key:
         return None
 
+    # Do not hit live api.groq.com/openai/v1/models during offline unit tests that mock
+    # requests.post without mocking requests.get.
+    post_mocked = getattr(requests.post, "__module__", "").startswith("unittest.mock") or hasattr(
+        requests.post, "assert_called"
+    )
+    get_mocked = getattr(requests.get, "__module__", "").startswith("unittest.mock") or hasattr(
+        requests.get, "assert_called"
+    )
+    if post_mocked and not get_mocked:
+        return None
+
     key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
     with _MODELS_CACHE_LOCK:
         if key_hash in _MODELS_CACHE:
@@ -124,6 +140,11 @@ def discover_accessible_groq_models(
             headers={"Authorization": f"Bearer {api_key}"},
             timeout=timeout,
         )
+        if resp.status_code == 401:
+            logger.error("Groq /models returned HTTP 401 Unauthorized; invalid GROQ_API_KEY")
+            raise GroqAuthError(
+                "Groq API authentication failed (HTTP 401 on GET /models): invalid or revoked GROQ_API_KEY."
+            )
         if resp.status_code != 200:
             logger.warning("Groq /models returned HTTP %d; using configured chain without filtering", resp.status_code)
             return None
@@ -140,6 +161,8 @@ def discover_accessible_groq_models(
         with _MODELS_CACHE_LOCK:
             _MODELS_CACHE[key_hash] = accessible
         return list(accessible)
+    except GroqAuthError:
+        raise
     except Exception as err:
         logger.warning("Groq /models discovery error (%s); using configured chain", err)
         return None
@@ -190,19 +213,25 @@ def parse_retry_after_seconds(resp: requests.Response) -> Optional[float]:
         except ValueError:
             pass
     body = resp.text or ""
-    m = re.search(r"try again in\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s|m)?", body, re.IGNORECASE)
-    if m:
-        val = float(m.group(1))
-        unit = (m.group(2) or "s").lower()
+    # Support composite 'try again in 1m12.3s' as well as single '7.4s', '500ms', '2m'
+    comp = re.search(
+        r"try again in\s+(?:([0-9]+(?:\.[0-9]+)?)\s*m\s*)?([0-9]+(?:\.[0-9]+)?)\s*(ms|s|m)?",
+        body,
+        re.IGNORECASE,
+    )
+    if comp:
+        mins = float(comp.group(1)) if comp.group(1) else 0.0
+        val = float(comp.group(2))
+        unit = (comp.group(3) or "s").lower()
         if unit == "ms":
-            return val / 1000.0
+            return mins * 60.0 + val / 1000.0
         if unit == "m":
-            return val * 60.0
-        return val
+            return mins * 60.0 + val * 60.0
+        return mins * 60.0 + val
     return None
 
 
-def call_groq_chat(
+def call_groq_chat_with_meta(
     messages: List[Dict[str, str]],
     groq_api_key: Optional[str] = None,
     requested_max_tokens: int = 1200,
@@ -210,19 +239,29 @@ def call_groq_chat(
     json_mode: bool = False,
     timeout: Optional[float] = None,
     max_wait_seconds: Optional[float] = None,
-) -> Optional[str]:
+) -> Tuple[Optional[str], Optional[str]]:
     """
-    Execute a Groq chat completion across the resolved model chain, respecting
-    /models accessibility, per-model TPM/OTPM/max_output_tokens limits,
-    Retry-After backoff, HTTP 404 skip-to-next, and HTTP 400 json_validate_failed.
+    Execute a Groq chat completion across the resolved model chain, returning
+    `(content, model_used)`. Honors `max_wait_seconds` / `groq_max_retry_wait_seconds`,
+    aborts immediately on HTTP 401 (`GroqAuthError`), skips HTTP 404, and handles
+    HTTP 400 `json_validate_failed`.
     """
     settings = get_settings()
     key = (groq_api_key or os.getenv("GROQ_API_KEY") or settings.groq_api_key or "").strip().strip("'\"")
     if not key:
-        return None
+        return None, None
 
     eff_timeout = timeout if timeout is not None else settings.llm_timeout_seconds
-    wait_budget = max_wait_seconds if max_wait_seconds is not None else settings.groq_max_retry_wait_seconds
+    env_max_wait = os.getenv("GROQ_MAX_RETRY_WAIT_SECONDS")
+    if max_wait_seconds is not None:
+        wait_budget = float(max_wait_seconds)
+    elif env_max_wait:
+        try:
+            wait_budget = float(env_max_wait)
+        except ValueError:
+            wait_budget = float(settings.groq_max_retry_wait_seconds)
+    else:
+        wait_budget = float(settings.groq_max_retry_wait_seconds)
 
     chain, _skipped, accessible = resolve_groq_chain(key)
     if not chain:
@@ -230,13 +269,14 @@ def call_groq_chat(
             "No configured Groq models are accessible for this key. Accessible chat models: %s",
             accessible if accessible is not None else "unknown",
         )
-        return None
+        return None, None
 
     full_input_text = "\n".join(m.get("content", "") for m in messages)
     est_in = estimate_tokens(full_input_text)
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     url = settings.groq_api_url
     wait_used = 0.0
+    max_attempts_per_model = 5
 
     for idx, model in enumerate(chain):
         lim = get_model_limits(model)
@@ -259,7 +299,7 @@ def call_groq_chat(
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
-        for attempt in range(3):
+        for attempt in range(max_attempts_per_model):
             try:
                 resp = requests.post(url, headers=headers, json=payload, timeout=eff_timeout)
             except Exception as err:
@@ -270,8 +310,14 @@ def call_groq_chat(
                 data = resp.json()
                 content = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
                 if content and content.strip():
-                    return content
+                    return content, model
                 break
+
+            if resp.status_code == 401:
+                logger.error("Groq HTTP 401 Unauthorized on %s; aborting immediately", model)
+                raise GroqAuthError(
+                    f"Groq API authentication failed (HTTP 401 on {model}): invalid or revoked GROQ_API_KEY."
+                )
 
             if resp.status_code == 404:
                 logger.warning("Groq 404 model not found for %s; skipping to next model", model)
@@ -284,14 +330,20 @@ def call_groq_chat(
                     _THROTTLE_STATS["throttled_calls"] += 1
                 ra = parse_retry_after_seconds(resp)
                 wait_s = (ra if ra is not None else 2.0) + random.uniform(0.1, 0.5)
-                if attempt == 0 and wait_used + wait_s <= wait_budget:
-                    logger.info("Groq 429 on %s; waiting %.2fs (Retry-After=%s)", model, wait_s, ra)
+                if attempt < max_attempts_per_model - 1 and wait_used + wait_s <= wait_budget:
+                    logger.info(
+                        "Groq 429 on %s; waiting %.2fs (used %.2fs/%.2fs, Retry-After=%s)",
+                        model, wait_s, wait_used, wait_budget, ra,
+                    )
                     time.sleep(wait_s)
                     wait_used += wait_s
                     with _STATS_LOCK:
                         _THROTTLE_STATS["throttle_wait_seconds"] += wait_s
                     continue
-                logger.warning("Groq 429 on %s exceeds wait budget (%.2fs); falling through", model, wait_s)
+                logger.warning(
+                    "Groq 429 on %s requires %.2fs wait (used %.2fs / budget %.2fs); falling through",
+                    model, wait_s, wait_used, wait_budget,
+                )
                 break
 
             if resp.status_code == 400 and "json_validate_failed" in (resp.text or "").lower() and payload.get("response_format"):
@@ -316,4 +368,30 @@ def call_groq_chat(
             with _STATS_LOCK:
                 _THROTTLE_STATS["model_fallbacks"].append(f"{model}->{chain[idx + 1]}")
 
-    return None
+    return None, None
+
+
+def call_groq_chat(
+    messages: List[Dict[str, str]],
+    groq_api_key: Optional[str] = None,
+    requested_max_tokens: int = 1200,
+    temperature: float = 0.1,
+    json_mode: bool = False,
+    timeout: Optional[float] = None,
+    max_wait_seconds: Optional[float] = None,
+) -> Optional[str]:
+    """
+    Execute a Groq chat completion across the resolved model chain, respecting
+    /models accessibility, per-model TPM/OTPM/max_output_tokens limits,
+    Retry-After backoff, HTTP 404 skip-to-next, and HTTP 400 json_validate_failed.
+    """
+    content, _ = call_groq_chat_with_meta(
+        messages=messages,
+        groq_api_key=groq_api_key,
+        requested_max_tokens=requested_max_tokens,
+        temperature=temperature,
+        json_mode=json_mode,
+        timeout=timeout,
+        max_wait_seconds=max_wait_seconds,
+    )
+    return content

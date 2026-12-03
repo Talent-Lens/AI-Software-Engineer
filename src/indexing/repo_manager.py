@@ -231,3 +231,10 @@ class RepositoryManager:
             return True
         wait_to = timeout if timeout is not None else get_settings().index_wait_timeout_seconds
         return ev.wait(timeout=wait_to)
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._conn.close()
+            except Exception:
+                pass

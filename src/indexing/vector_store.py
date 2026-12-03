@@ -48,6 +48,57 @@ def get_chroma_client(persist_path: str | None = None) -> Any:
     return chromadb.PersistentClient(path=path)
 
 
+def release_chroma_client(client_or_collection: Any = None) -> None:
+    """
+    Explicitly stop ChromaDB's backing system and clear SharedSystemClient caches so
+    SQLite / HNSW file handles (e.g., data_level0.bin) are released on Windows before cleanup.
+    """
+    import gc
+
+    client = client_or_collection
+    if client is not None and hasattr(client, "_client"):
+        client = getattr(client, "_client", None)
+
+    systems: list[Any] = []
+    if client is not None:
+        sys_obj = getattr(client, "_system", None)
+        if sys_obj is not None:
+            systems.append(sys_obj)
+
+    try:
+        from chromadb.api.client import SharedSystemClient
+
+        for attr in ("_identifier_to_system", "_identifer_to_system"):
+            reg = getattr(SharedSystemClient, attr, None)
+            if isinstance(reg, dict):
+                systems.extend(list(reg.values()))
+                reg.clear()
+    except Exception:
+        pass
+
+    try:
+        from chromadb.api import shared_system_client
+
+        cls = getattr(shared_system_client, "SharedSystemClient", None)
+        if cls is not None:
+            for attr in ("_identifier_to_system", "_identifer_to_system"):
+                reg = getattr(cls, attr, None)
+                if isinstance(reg, dict):
+                    systems.extend(list(reg.values()))
+                    reg.clear()
+    except Exception:
+        pass
+
+    for sys_obj in systems:
+        try:
+            if hasattr(sys_obj, "stop"):
+                sys_obj.stop()
+        except Exception:
+            pass
+
+    gc.collect()
+
+
 def _probe_embedding_dim(ef: Any) -> int:
     try:
         vecs = ef(["probe"])

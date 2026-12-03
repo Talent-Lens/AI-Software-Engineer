@@ -508,6 +508,8 @@ class RepoAnalyzer:
                 return res
             except Exception as err:
                 ex.shutdown(wait=False)
+                if type(err).__name__ == "GroqAuthError":
+                    raise
                 logger.warning("Pipeline failed for %s: %s", relpath, err)
                 res = _static_only_scan(abspath, relpath)
                 res["static_only_reason"] = f"pipeline_error: {err}"
@@ -637,10 +639,18 @@ class RepoAnalyzer:
                 ): entry
                 for entry in selected
             }
-            for fut in concurrent.futures.as_completed(future_to_entry):
-                res = fut.result()
-                file_results.append(res)
-                self.job_store.append_partial_result(jid, res)
+            try:
+                for fut in concurrent.futures.as_completed(future_to_entry):
+                    res = fut.result()
+                    file_results.append(res)
+                    self.job_store.append_partial_result(jid, res)
+            except Exception as err:
+                for pending in future_to_entry:
+                    pending.cancel()
+                if type(err).__name__ == "GroqAuthError":
+                    self.job_store.update_job_status(jid, "failed")
+                    raise
+                raise
 
         deduped = dedupe_and_sort_findings(file_results)
         analyzed_count = sum(1 for r in file_results if r.get("analysis_mode") == "langgraph" and not r.get("cached"))

@@ -80,6 +80,9 @@ def main() -> int:
 
     if args.provider == "ollama":
         os.environ.pop("GROQ_API_KEY", None)
+    os.environ["GROQ_MAX_RETRY_WAIT_SECONDS"] = str(args.max_wait)
+    from src.config.settings import get_settings
+    get_settings.cache_clear()
 
     fixture_dir = ROOT / "tests" / "fixtures" / "crossfile_repo"
     cross_file = str(fixture_dir / "checkout.py")

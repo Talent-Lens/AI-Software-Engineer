@@ -28,4 +28,6 @@ markers = [
     "live_docker: marks tests requiring a live Docker daemon",
     "live_chroma: marks tests requiring a live ChromaDB server or model download",
     "network: marks tests requiring external network access",
+    "semgrep: marks tests requiring external semgrep CLI binary",
+    "external_cli: marks tests requiring external CLI binaries (bandit/semgrep)",
 ]

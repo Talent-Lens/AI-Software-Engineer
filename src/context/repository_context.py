@@ -339,7 +339,7 @@ class RepositoryContextService:
 
                 if hasattr(self.collection, "count") and self.collection.count() == 0:
                     return None
-                self.retriever = HybridRetriever(collection=self.collection)
+                self.retriever = HybridRetriever(collection=self.collection, repo_id=self.repo_id)
                 return self.retriever
             except Exception as err:
                 logger.warning("Failed to initialize HybridRetriever for repo=%s: %s", self.repo_id, err)
@@ -649,6 +649,11 @@ class RepositoryContextService:
             )
             if len(neighbors) >= top_k:
                 break
+
+        mismatch_reason = getattr(retriever, "embedding_mismatch_reason", None)
+        if mismatch_reason:
+            logger.warning("Context retrieval degraded for repo_id=%s: %s", self.repo_id, mismatch_reason)
+            return neighbors, mismatch_reason
 
         return neighbors, None
 

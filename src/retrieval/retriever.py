@@ -145,10 +145,15 @@ class HybridRetriever:
         chunks: Sequence[Chunk] | None = None,
         bm25_indexer: BM25Indexer | None = None,
         reranker: CrossEncoderReRanker | None = None,
+        active_embedding_meta: dict[str, Any] | None = None,
+        repo_id: str = "default",
     ) -> None:
         self.collection = collection
         self.bm25_indexer: BM25Indexer
         self.reranker = reranker
+        self.active_embedding_meta = active_embedding_meta
+        self.repo_id = repo_id
+        self.embedding_mismatch_reason: str | None = None
 
         if bm25_indexer is not None:
             self.bm25_indexer = bm25_indexer
@@ -188,8 +193,22 @@ class HybridRetriever:
         Returns top_k RetrievalResult items sorted by relevance score.
         """
         vector_ranked: list[tuple[Chunk, float, int]] = []
+        self.embedding_mismatch_reason = None
         if self.collection is not None:
-            vector_ranked = vector_search(self.collection, query, top_k=vector_k)
+            from src.indexing.vector_store import check_collection_embedding_compatibility
+
+            compatible, mismatch_reason = check_collection_embedding_compatibility(
+                self.collection, active_meta=self.active_embedding_meta
+            )
+            if compatible:
+                vector_ranked = vector_search(self.collection, query, top_k=vector_k)
+            else:
+                self.embedding_mismatch_reason = mismatch_reason
+                logger.warning(
+                    "Skipping dense vector search for repo_id=%s: %s (falling back to BM25)",
+                    self.repo_id,
+                    mismatch_reason,
+                )
 
         bm25_ranked = self.bm25_indexer.search(query, top_k=bm25_k)
 

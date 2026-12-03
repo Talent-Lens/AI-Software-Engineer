@@ -61,7 +61,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Benchmark single-file and repo-level pipeline latency.")
     parser.add_argument("--n", type=int, default=5)
     parser.add_argument("--offline", action="store_true", help="Stub LLM & Docker to measure pure pipeline/context/cache overhead")
+    parser.add_argument("--provider", choices=["groq", "ollama"], default="groq")
+    parser.add_argument("--max-wait", type=float, default=60.0)
+    parser.add_argument("--json-out", default="")
     args = parser.parse_args()
+
+    if args.provider == "ollama":
+        os.environ.pop("GROQ_API_KEY", None)
 
     fixture_dir = ROOT / "tests" / "fixtures" / "crossfile_repo"
     cross_file = str(fixture_dir / "checkout.py")
@@ -128,7 +134,11 @@ def main() -> int:
             "warm_cached_count": r2["coverage"]["cached"],
         },
     }
-    print(json.dumps(output, indent=2))
+    out_text = json.dumps(output, indent=2)
+    print(out_text)
+    if args.json_out:
+        Path(args.json_out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.json_out).write_text(out_text, encoding="utf-8")
     return 0
 
 

@@ -40,7 +40,13 @@ def _check_live_llm() -> tuple[bool, str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Real E2E check on tests/fixtures/crossfile_repo/")
     parser.add_argument("--no-docker", action="store_true", help="Force unavailable Docker to verify unverified-patch fallback")
+    parser.add_argument("--provider", choices=["groq", "ollama"], default="groq")
+    parser.add_argument("--max-wait", type=float, default=60.0, help="Max total 429 throttle wait seconds")
+    parser.add_argument("--json-out", default="", help="Optional path to write raw JSON report")
     args = parser.parse_args()
+
+    if args.provider == "ollama":
+        os.environ.pop("GROQ_API_KEY", None)
 
     llm_ok, llm_msg = _check_live_llm()
     if not llm_ok:
@@ -73,7 +79,17 @@ def main() -> int:
         tenant_id=tenant_id,
         collection=col,
     )
-    print(json.dumps({"coverage": report["coverage"], "budget": report["budget"], "findings_count": len(report["findings"])}, indent=2))
+    summary_payload = {
+        "provider": args.provider,
+        "max_wait": args.max_wait,
+        "coverage": report["coverage"],
+        "budget": report["budget"],
+        "findings_count": len(report["findings"]),
+    }
+    print(json.dumps(summary_payload, indent=2))
+    if args.json_out:
+        Path(args.json_out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.json_out).write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
 
     # Assertions
     files_by_name = {f["name"]: f for f in report["files"]}

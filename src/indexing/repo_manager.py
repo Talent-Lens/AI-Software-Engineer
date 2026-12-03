@@ -169,7 +169,20 @@ class RepositoryManager:
         head_sha = _get_git_head_sha(eff_path)
         last_sha = rec.get("last_indexed_commit")
         if not force_full and rec.get("index_status") == "ready" and head_sha and head_sha == last_sha:
-            return rec
+            try:
+                from src.indexing.vector_store import check_collection_embedding_compatibility
+
+                col_name = make_repo_collection_name(tenant_id, repo_id)
+                col = get_collection(name=col_name, persist_path=self.persist_path)
+                compat, reason = check_collection_embedding_compatibility(col)
+                if compat:
+                    return rec
+                logger.warning("Marking repo_id=%s needs_reindex: %s", repo_id, reason)
+                self._set_status(tenant_id, repo_id, "needs_reindex", error=reason)
+            except Exception as err:
+                logger.warning("Embedding compatibility check failed for repo_id=%s: %s", repo_id, err)
+                self._set_status(tenant_id, repo_id, "needs_reindex", error=str(err))
+                return self.get_repo(tenant_id, repo_id) or {}
 
         ev = self._events.setdefault((tenant_id, repo_id), threading.Event())
         ev.clear()

@@ -40,9 +40,17 @@ def migrate_legacy_collection(
     if not ids:
         return {"status": "skipped", "reason": "Source collection is empty.", "migrated": 0, "target_collection": target_name}
 
+    src_meta = getattr(src, "metadata", None) or {}
     target = get_collection(name=target_name, persist_path=persist_path)
     target.upsert(ids=ids, documents=docs, metadatas=metas)
-    return {"status": "completed", "migrated": len(ids), "target_collection": target_name}
+    needs_reindex = not bool(src_meta.get("embedding_model"))
+    return {
+        "status": "needs_reindex" if needs_reindex else "completed",
+        "migrated": len(ids),
+        "target_collection": target_name,
+        "needs_reindex": needs_reindex,
+        "reason": "Legacy source collection lacked embedding_model metadata; reindex recommended." if needs_reindex else "Embedding provenance verified.",
+    }
 
 
 if __name__ == "__main__":

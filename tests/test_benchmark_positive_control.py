@@ -11,6 +11,7 @@ CodeGuardian's catalog.
 """
 from __future__ import annotations
 
+import pytest
 import tempfile
 from pathlib import Path
 
@@ -64,6 +65,7 @@ def create_insecure_temp_file():
 """
 
 
+@pytest.mark.semgrep
 def test_positive_control_synthetic_fixture():
     with tempfile.TemporaryDirectory() as vuln_dir, tempfile.TemporaryDirectory() as clean_dir:
         vuln_file = Path(vuln_dir) / "app.py"

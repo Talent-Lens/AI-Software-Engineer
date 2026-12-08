@@ -50,12 +50,14 @@ import {
   RotateCw
 } from 'lucide-react';
 import { DiffEditor } from '@monaco-editor/react';
-import { CodeFile, PipelineExecutionState, UserPublic } from '../types';
+import { CodeFile, FileProgressState, PipelineEvent, PipelineExecutionState, UserPublic } from '../types';
 import { analyzeCodeFile } from '../utils/codeAnalyzer';
+import { reducePipelineEvents } from '../utils/pipelineProgress';
 import { getSandboxDisplayInfo, formatContainerRunSummary } from '../utils/sandboxDisplay';
 import { 
   submitUserFeedback, 
   analyzeGithubRepository,
+  fetchJobStatus,
   fetchGitHubConnectUrl,
   fetchGitHubInstallationStatus,
   fetchGitHubBranches,
@@ -64,6 +66,7 @@ import {
 } from '../services/api';
 import { ExplorerPanel } from './ExplorerPanel';
 import { CodeChatPanel } from './CodeChatPanel';
+import { PipelineProgressPanel } from './PipelineProgressPanel';
 
 interface UnifiedWorkspaceProps {
   files: CodeFile[];
@@ -80,51 +83,6 @@ interface UnifiedWorkspaceProps {
   onModelChange?: (model: string) => void;
   currentUser?: UserPublic | null;
 }
-
-const VERIFICATION_STEPS = [
-  {
-    id: 'retrieval',
-    title: 'Retrieval Agent',
-    description: 'Retrieves relevant repository context and symbols for analysis.',
-    agentNode: 'retrieval'
-  },
-  {
-    id: 'detect',
-    title: 'AST Bug Detector',
-    description: 'Builds Tree-Sitter syntax trees and scans code for bugs.',
-    agentNode: 'detect'
-  },
-  {
-    id: 'syntax_check',
-    title: 'Syntax Verifier',
-    description: 'Validates proposed fixes for syntactic correctness.',
-    agentNode: 'syntax_check'
-  },
-  {
-    id: 'security_audit',
-    title: 'SAST Security Auditor',
-    description: 'Scans for OWASP Top 10 risks and security vulnerabilities.',
-    agentNode: 'security_audit'
-  },
-  {
-    id: 'line_verifier',
-    title: 'Line Grounding Verifier',
-    description: 'Confirms line numbers and grounding accuracy of suggested fixes.',
-    agentNode: 'line_verifier'
-  },
-  {
-    id: 'test_generator',
-    title: 'Pytest Test Sandbox',
-    description: 'Executes unit tests in an isolated subprocess to confirm fix correctness.',
-    agentNode: 'test_generator'
-  },
-  {
-    id: 'doc_verifier',
-    title: 'Docstring Auto-Verifier',
-    description: 'Validates and generates accurate docstrings for changes.',
-    agentNode: 'doc_verifier'
-  }
-];
 
 export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
   files,
@@ -158,6 +116,19 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
   const [snippetLang, setSnippetLang] = useState<string>('python');
   const [isIndexing, setIsIndexing] = useState<boolean>(false);
   const [indexError, setIndexError] = useState<string | null>(null);
+  const [repoJobProgress, setRepoJobProgress] = useState<{
+    isActive: boolean;
+    events: PipelineEvent[];
+    fileProgressMap: Record<string, FileProgressState>;
+    status: 'idle' | 'running' | 'completed' | 'failed';
+    errorMessage?: string | null;
+  }>({
+    isActive: false,
+    events: [],
+    fileProgressMap: {},
+    status: 'idle',
+    errorMessage: null,
+  });
   const [dragOver, setDragOver] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -605,28 +576,57 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
       let parsedFiles: CodeFile[] = [];
 
       try {
-        const backendResult = await analyzeGithubRepository(cleanUrl, repoToken || undefined, 10);
+        let backendResult: any = await analyzeGithubRepository(cleanUrl, repoToken || undefined, 10, true);
+        if (backendResult && backendResult.job_id && !Array.isArray(backendResult.files)) {
+          setStage('scanning');
+          setRepoJobProgress({
+            isActive: true,
+            events: [],
+            fileProgressMap: {},
+            status: 'running',
+            errorMessage: null,
+          });
+          const pollController = new AbortController();
+          const maxPollMs = 300_000;
+          const pollStart = Date.now();
+          while (!pollController.signal.aborted && Date.now() - pollStart < maxPollMs) {
+            const job = await fetchJobStatus(backendResult.job_id, pollController.signal);
+            const evs: PipelineEvent[] = Array.isArray(job.events) ? job.events : [];
+            const fpMap = reducePipelineEvents(pipelineState.spec || null, evs);
+            setRepoJobProgress({
+              isActive: job.status === 'running' || job.status === 'queued',
+              events: evs,
+              fileProgressMap: fpMap,
+              status: job.status === 'completed' ? 'completed' : job.status === 'failed' ? 'failed' : 'running',
+              errorMessage: job.status === 'failed' ? (job.error || 'Repository analysis job failed.') : null,
+            });
+            if (job.status === 'completed') {
+              backendResult = job.final_report || { files: job.partial_results || [], repo_id: job.repo_id };
+              break;
+            }
+            if (job.status === 'failed' || job.status === 'cancelled') {
+              throw new Error(job.error || `Repository analysis job ${job.status}.`);
+            }
+            await new Promise(resolve => setTimeout(resolve, 750));
+          }
+        }
         if (backendResult && Array.isArray(backendResult.files) && backendResult.files.length > 0) {
-          parsedFiles = backendResult.files.map((f: any) => {
-            const localAnalysis = analyzeCodeFile(f.name, f.original_code, f.path);
-            const proposedFix = (f.proposed_fix && f.proposed_fix !== f.original_code) 
-              ? f.proposed_fix 
-              : localAnalysis.proposedFix;
-            const securityIssues = (Array.isArray(f.security_issues) && f.security_issues.length > 0)
-              ? f.security_issues
-              : localAnalysis.securityIssues;
+          parsedFiles = backendResult.files.map((f: any, idx: number) => {
+            const securityIssues = Array.isArray(f.security_issues) ? f.security_issues : [];
+            const proposedFix = f.proposed_fix || f.patched_code || f.original_code || '';
             return {
-              id: f.id || localAnalysis.id,
+              id: f.id || `${f.path || f.name}-${idx}`,
               name: f.name,
               path: f.path,
-              language: f.language || localAnalysis.language || 'python',
-              originalCode: localAnalysis.originalCode,
-              proposedFix: proposedFix,
-              hasSecurityRisk: Boolean(f.has_security_risk || localAnalysis.hasSecurityRisk || securityIssues.length > 0),
-              hasBug: Boolean(f.has_bug || localAnalysis.hasBug),
-              docstringStatus: localAnalysis.docstringStatus,
-              lineCitations: localAnalysis.lineCitations,
-              securityIssues: securityIssues,
+              language: f.language || 'python',
+              originalCode: f.original_code || '',
+              proposedFix,
+              hasSecurityRisk: Boolean(f.has_security_risk || securityIssues.length > 0),
+              hasBug: Boolean(f.has_bug),
+              docstringStatus: f.docstring_status || 'pending',
+              lineCitations: Array.isArray(f.line_citations) ? f.line_citations : [],
+              securityIssues,
+              repoId: backendResult.repo_id || f.repo_id,
             };
           });
         }
@@ -1505,114 +1505,40 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
       )}
 
       {/* ========================================================================= */}
-      {/* ⚡ STAGE 2: CALM, HUMAN-READABLE PROGRESS SCREEN (7 NODES) */}
+      {/* ⚡ STAGE 2: REAL-TIME PIPELINE PROGRESS SCREEN (SPEC-DRIVEN) */}
       {/* ========================================================================= */}
       {stage === 'scanning' && (
         <div className="flex-1 overflow-y-auto px-4 py-10 flex flex-col items-center justify-center animate-fadeIn select-text">
-          <div className="max-w-xl w-full space-y-6 my-auto">
-            
-            {/* Header */}
-            <div className="text-center space-y-2">
-              <div className="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-indigo-500/10 border border-indigo-500/20 text-indigo-300 text-xs font-medium">
-                <Activity className="w-3.5 h-3.5 animate-spin" />
-                <span>Auditing & Verifying Code (7 Agent Nodes)</span>
-              </div>
-              <h2 className="text-2xl font-bold text-white tracking-tight">
-                Reviewing <span className="text-indigo-400">{currentFile?.name || 'app.py'}</span>
-              </h2>
-              <p className="text-xs text-[#94a3b8]">
-                Scanning for vulnerabilities, grounding line citations, and verifying fixes with automated tests.
-              </p>
-            </div>
-
-            {/* Stepper Card */}
-            <div className="bg-[#151722] p-6 rounded-3xl border border-[#232638] shadow-xl space-y-4">
-              
-              <div className="space-y-2.5 max-h-[52vh] overflow-y-auto pr-1">
-                {VERIFICATION_STEPS.map((step, idx) => {
-                  const nodeStatus = pipelineState.nodes[step.agentNode]?.status;
-                  const isDone = nodeStatus === 'success';
-                  const isCurrent = nodeStatus === 'running' || (!isDone && pipelineState.activeNodeId === step.agentNode);
-
-                  return (
-                    <div 
-                      key={step.id}
-                      className={`p-3 rounded-2xl border transition-all flex items-start space-x-3.5 ${
-                        isDone 
-                          ? 'bg-[#11131c] border-emerald-500/30' 
-                          : isCurrent 
-                            ? 'bg-indigo-950/20 border-indigo-500/50 shadow-sm'
-                            : 'bg-[#11131c]/60 border-[#1f2233] opacity-60'
-                      }`}
-                    >
-                      {/* Status Icon */}
-                      <div className="mt-0.5 flex-shrink-0">
-                        {isDone ? (
-                          <div className="w-5 h-5 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center">
-                            <Check className="w-3 h-3 stroke-[3]" />
-                          </div>
-                        ) : isCurrent ? (
-                          <div className="w-5 h-5 rounded-full bg-indigo-500/20 text-indigo-400 flex items-center justify-center">
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          </div>
-                        ) : (
-                          <div className="w-5 h-5 rounded-full bg-[#232638] text-[#64748b] flex items-center justify-center text-[10px] font-bold">
-                            {idx + 1}
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Text */}
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center justify-between">
-                          <span className={`text-xs font-semibold ${isDone ? 'text-emerald-300' : isCurrent ? 'text-white font-bold' : 'text-[#94a3b8]'}`}>
-                            {step.title}
-                          </span>
-                          {isDone && (
-                            <span className="text-[10px] text-emerald-400 font-medium bg-emerald-950/60 px-2 py-0.5 rounded-md border border-emerald-500/20">
-                              Completed
-                            </span>
-                          )}
-                          {isCurrent && (
-                            <span className="text-[10px] text-indigo-400 font-medium bg-indigo-950/60 px-2 py-0.5 rounded-md border border-indigo-500/20 animate-pulse">
-                              Running...
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-[11px] text-[#94a3b8] mt-0.5 leading-relaxed">
-                          {step.description}
-                        </p>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* Terminal Logs Collapsible */}
-              <div className="border-t border-[#232638] pt-3">
-                <button
-                  onClick={() => setShowScanningLogs(!showScanningLogs)}
-                  className="flex items-center space-x-1.5 text-xs text-[#94a3b8] hover:text-white cursor-pointer transition-colors"
-                >
-                  <Terminal className="w-3.5 h-3.5" />
-                  <span>{showScanningLogs ? 'Hide detailed execution logs' : 'Show detailed execution logs'}</span>
-                  {showScanningLogs ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
-                </button>
-
-                {showScanningLogs && (
-                  <div className="mt-3 bg-[#0a0b10] p-3 rounded-xl border border-[#232638] font-mono text-[11px] text-emerald-400 space-y-1 max-h-36 overflow-y-auto">
-                    {pipelineState.logs.map((log, i) => (
-                      <div key={i} className="leading-relaxed">
-                        <span className="text-[#64748b] select-none mr-2">&gt;</span>
-                        <span>{log}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-            </div>
-          </div>
+          <PipelineProgressPanel
+            spec={pipelineState.spec || null}
+            specError={pipelineState.specError}
+            fileProgressMap={
+              repoJobProgress.isActive
+                ? repoJobProgress.fileProgressMap
+                : (pipelineState.fileProgressMap || {})
+            }
+            events={
+              repoJobProgress.isActive
+                ? repoJobProgress.events
+                : (pipelineState.events || [])
+            }
+            activeFile={
+              repoJobProgress.isActive
+                ? undefined
+                : (pipelineState.activeFile || currentFile?.path || currentFile?.name)
+            }
+            jobStatus={
+              repoJobProgress.isActive
+                ? repoJobProgress.status
+                : (pipelineState.jobStatus || (pipelineState.isExecuting ? 'running' : 'idle'))
+            }
+            errorMessage={
+              repoJobProgress.isActive
+                ? repoJobProgress.errorMessage
+                : pipelineState.errorMessage
+            }
+            isRepoMode={repoJobProgress.isActive}
+          />
         </div>
       )}
 

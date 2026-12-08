@@ -8,6 +8,7 @@ and throttle accounting.
 from __future__ import annotations
 
 import hashlib
+import contextvars
 import json
 import logging
 import os
@@ -45,6 +46,20 @@ _THROTTLE_STATS: Dict[str, Any] = {
     "skipped_models": [],
     "json_400_retries": 0,
 }
+
+_THROTTLE_LISTENER: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
+    "cg_throttle_listener", default=None
+)
+
+
+def set_throttle_listener(listener: Optional[Any]) -> contextvars.Token:
+    """Register a per-context callback `(model: str, wait_seconds: float) -> None` for 429 waits."""
+    return _THROTTLE_LISTENER.set(listener)
+
+
+def reset_throttle_listener(token: contextvars.Token) -> None:
+    """Restore previous throttle listener."""
+    _THROTTLE_LISTENER.reset(token)
 
 _MODELS_CACHE_LOCK = threading.Lock()
 _MODELS_CACHE: Dict[str, List[str]] = {}
@@ -176,16 +191,48 @@ def discover_accessible_groq_models(
 
 def resolve_groq_chain(
     api_key: Optional[str] = None,
+    task_tier: str = "strong",
+    preferred_model: Optional[str] = None,
 ) -> Tuple[List[str], List[str], Optional[List[str]]]:
     """
     Build the active Groq model chain filtered against accessible chat models.
+    Supports tiered routing (`strong` for complex detection/patching/test-gen,
+    `fast` for lighter verification/review/security/docstring tasks) and optional
+    explicit `preferred_model`.
     Returns `(active_chain, skipped_reasons, accessible_chat_models)`.
     """
     settings = get_settings()
-    primary = (os.getenv("GROQ_MODEL") or settings.groq_model).strip() or settings.groq_model
-    raw_chain = [primary] + [
-        m.strip() for m in settings.groq_fallback_models.split(",") if m.strip() and m.strip() != primary
-    ]
+    env_primary = (os.getenv("GROQ_MODEL") or "").strip()
+    env_fallbacks = os.getenv("GROQ_FALLBACK_MODELS")
+    strong_m = (env_primary or settings.effective_strong_model).strip()
+    fast_m = settings.effective_fast_model.strip()
+
+    raw_chain: List[str] = []
+    if preferred_model and preferred_model.strip() and preferred_model.strip().lower() != "auto":
+        pm = preferred_model.strip()
+        if pm not in raw_chain:
+            raw_chain.append(pm)
+
+    tier = (task_tier or "strong").strip().lower()
+    if tier == "fast":
+        for m in (fast_m, strong_m):
+            if m and m not in raw_chain:
+                raw_chain.append(m)
+    elif env_primary and env_fallbacks is not None:
+        if strong_m and strong_m not in raw_chain:
+            raw_chain.append(strong_m)
+    else:
+        for m in (strong_m, fast_m):
+            if m and m not in raw_chain:
+                raw_chain.append(m)
+
+    for m in settings.groq_fallback_models.split(","):
+        m_clean = m.strip()
+        if m_clean and m_clean not in raw_chain:
+            raw_chain.append(m_clean)
+
+    if fast_m and fast_m not in raw_chain:
+        raw_chain.append(fast_m)
 
     key = (api_key or os.getenv("GROQ_API_KEY") or settings.groq_api_key or "").strip().strip("'\"")
     accessible = discover_accessible_groq_models(key) if key else None
@@ -245,6 +292,8 @@ def call_groq_chat_with_meta(
     json_mode: bool = False,
     timeout: Optional[float] = None,
     max_wait_seconds: Optional[float] = None,
+    task_tier: str = "strong",
+    preferred_model: Optional[str] = None,
 ) -> Tuple[Optional[str], Optional[str]]:
     """
     Execute a Groq chat completion across the resolved model chain, returning
@@ -269,7 +318,11 @@ def call_groq_chat_with_meta(
     else:
         wait_budget = float(settings.groq_max_retry_wait_seconds)
 
-    chain, _skipped, accessible = resolve_groq_chain(key)
+    chain, _skipped, accessible = resolve_groq_chain(
+        key,
+        task_tier=task_tier,
+        preferred_model=preferred_model,
+    )
     if not chain:
         logger.error(
             "No configured Groq models are accessible for this key. Accessible chat models: %s",
@@ -341,6 +394,12 @@ def call_groq_chat_with_meta(
                         "Groq 429 on %s; waiting %.2fs (used %.2fs/%.2fs, Retry-After=%s)",
                         model, wait_s, wait_used, wait_budget, ra,
                     )
+                    listener = _THROTTLE_LISTENER.get()
+                    if listener is not None:
+                        try:
+                            listener(model, wait_s)
+                        except Exception:
+                            pass
                     time.sleep(wait_s)
                     wait_used += wait_s
                     with _STATS_LOCK:
@@ -385,6 +444,8 @@ def call_groq_chat(
     json_mode: bool = False,
     timeout: Optional[float] = None,
     max_wait_seconds: Optional[float] = None,
+    task_tier: str = "strong",
+    preferred_model: Optional[str] = None,
 ) -> Optional[str]:
     """
     Execute a Groq chat completion across the resolved model chain, respecting
@@ -399,5 +460,7 @@ def call_groq_chat(
         json_mode=json_mode,
         timeout=timeout,
         max_wait_seconds=max_wait_seconds,
+        task_tier=task_tier,
+        preferred_model=preferred_model,
     )
     return content

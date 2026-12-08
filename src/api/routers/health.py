@@ -30,16 +30,20 @@ def _check_db_sync() -> None:
 @router.api_route("/health", methods=["GET", "HEAD"], response_model=HealthResponse)
 async def health_check() -> HealthResponse:
     """Check the health status of DB, ChromaDB, sandbox backend, LLM providers, and job store."""
-    db_status = "connected"
-    try:
-        await asyncio.to_thread(_check_db_sync)
-    except Exception as err:
-        logger.warning("Database health check failed: %s", err)
-        db_status = "disconnected"
+    async def _check_db() -> str:
+        try:
+            await asyncio.to_thread(_check_db_sync)
+            return "connected"
+        except Exception as err:
+            logger.warning("Database health check failed: %s", err)
+            return "disconnected"
 
-    chroma_info = await asyncio.to_thread(chroma_health_check)
-    sandbox_info = await asyncio.to_thread(get_sandbox_health)
-    job_store_info = await asyncio.to_thread(lambda: JobStore().health_check())
+    db_status, chroma_info, sandbox_info, job_store_info = await asyncio.gather(
+        _check_db(),
+        asyncio.to_thread(chroma_health_check),
+        asyncio.to_thread(get_sandbox_health),
+        asyncio.to_thread(lambda: JobStore().health_check()),
+    )
     from src.retrieval.reranker import get_reranker_status
     reranker_info = get_reranker_status()
 

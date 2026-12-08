@@ -18,6 +18,7 @@ import httpx
 from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
+from src.config.settings import get_settings
 from src.db.session import SessionLocal
 from src.db import crud
 
@@ -27,11 +28,13 @@ logger = logging.getLogger("ai_engineer.api.github")
 def verify_github_signature(payload_body: bytes, signature_header: Optional[str], secret: Optional[str] = None) -> bool:
     """
     Verify HMAC SHA-256 signature from GitHub webhook request ('X-Hub-Signature-256').
+    Fails closed when GITHUB_WEBHOOK_SECRET is unset unless ALLOW_UNSIGNED_WEBHOOKS=true outside production.
     """
-    webhook_secret = secret or os.getenv("GITHUB_WEBHOOK_SECRET")
+    webhook_secret = secret if secret not in (None, "") else os.getenv("GITHUB_WEBHOOK_SECRET", "").strip()
     if not webhook_secret:
-        # If no secret is configured, bypass check in dev/test mode
-        return True
+        if get_settings().effective_allow_unsigned_webhooks:
+            return True
+        return False
     
     if not signature_header:
         return False
@@ -479,6 +482,7 @@ async def fetch_and_analyze_repository(
                 return {
                     "status": "queued",
                     "job_id": job_id,
+                    "repo_id": repo_id,
                     "repo_name": repo,
                     "owner": owner,
                     "default_branch": default_branch,
@@ -507,6 +511,7 @@ async def fetch_and_analyze_repository(
             return {
                 "status": "success",
                 "job_id": report["job_id"],
+                "repo_id": repo_id,
                 "repo_name": repo,
                 "owner": owner,
                 "default_branch": default_branch,

@@ -5,7 +5,7 @@ All paths, URLs, model names, timeouts, and budgets are configurable via environ
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Literal
+from typing import Literal, Optional
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -19,7 +19,17 @@ class Settings(BaseSettings):
         protected_namespaces=(),
     )
 
-    # --- LLM Providers ---
+    # --- Runtime Environment & Security ---
+    app_env: Literal["development", "test", "production"] = Field(
+        default="development", alias="APP_ENV"
+    )
+    jwt_secret_key: str = Field(default="", alias="JWT_SECRET_KEY")
+    allow_anon_dev: Optional[bool] = Field(default=None, alias="ALLOW_ANON_DEV")
+    allow_sqlite_fallback: Optional[bool] = Field(default=None, alias="ALLOW_SQLITE_FALLBACK")
+    allow_unsigned_webhooks: Optional[bool] = Field(default=None, alias="ALLOW_UNSIGNED_WEBHOOKS")
+    allowed_workspace_roots: str = Field(default="", alias="ALLOWED_WORKSPACE_ROOTS")
+
+    # --- LLM Providers (Tiered: Strong for hard tasks, Fast for easy tasks) ---
     ollama_base_url: str = Field(default="http://localhost:11434", alias="OLLAMA_BASE_URL")
     ollama_model: str = Field(default="qwen2.5:7b", alias="OLLAMA_MODEL")
     ollama_coder_model: str = Field(default="qwen2.5-coder:7b", alias="OLLAMA_CODER_MODEL")
@@ -28,11 +38,15 @@ class Settings(BaseSettings):
         alias="GROQ_API_URL",
     )
     groq_model: str = Field(default="openai/gpt-oss-120b", alias="GROQ_MODEL")
+    groq_strong_model: str = Field(default="", alias="GROQ_STRONG_MODEL")
+    groq_fast_model: str = Field(default="openai/gpt-oss-20b", alias="GROQ_FAST_MODEL")
     groq_fallback_models: str = Field(
         default="openai/gpt-oss-20b,qwen/qwen3.8-27b",
         alias="GROQ_FALLBACK_MODELS",
     )
     groq_api_key: str = Field(default="", alias="GROQ_API_KEY")
+    gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
+    gemini_embedding_model: str = Field(default="text-embedding-004", alias="GEMINI_EMBEDDING_MODEL")
     groq_input_token_budget: int = Field(default=6000, alias="GROQ_INPUT_TOKEN_BUDGET")
     groq_models_discovery_enabled: bool = Field(
         default=True, alias="GROQ_MODELS_DISCOVERY_ENABLED"
@@ -49,6 +63,13 @@ class Settings(BaseSettings):
     llm_max_retries: int = Field(default=3, alias="LLM_MAX_RETRIES")
 
     # --- Vector Store & Embeddings ---
+    vector_store_backend: Literal["auto", "chroma", "pgvector"] = Field(
+        default="auto", alias="VECTOR_STORE_BACKEND"
+    )
+    embedding_provider: Literal["auto", "local", "gemini", "http"] = Field(
+        default="auto", alias="EMBEDDING_PROVIDER"
+    )
+    embedding_http_url: str = Field(default="", alias="EMBEDDING_HTTP_URL")
     chroma_persist_path: str = Field(default="./chroma_db", alias="CHROMA_PERSIST_PATH")
     chroma_host: str = Field(default="", alias="CHROMA_HOST")
     chroma_port: int = Field(default=8000, alias="CHROMA_PORT")
@@ -79,7 +100,7 @@ class Settings(BaseSettings):
 
     # --- Sandbox ---
     enable_sandbox: bool = Field(default=True, alias="ENABLE_SANDBOX")
-    sandbox_backend: Literal["docker", "remote", "auto"] = Field(
+    sandbox_backend: Literal["docker", "remote", "e2b", "auto"] = Field(
         default="auto", alias="SANDBOX_BACKEND"
     )
     sandbox_image: str = Field(default="codesandbox-runner:latest", alias="SANDBOX_IMAGE")
@@ -94,6 +115,9 @@ class Settings(BaseSettings):
     sandbox_remote_timeout_seconds: float = Field(
         default=45.0, alias="SANDBOX_REMOTE_TIMEOUT_SECONDS"
     )
+    e2b_api_key: str = Field(default="", alias="E2B_API_KEY")
+    e2b_template: str = Field(default="base", alias="E2B_TEMPLATE")
+    e2b_timeout_seconds: float = Field(default=45.0, alias="E2B_TIMEOUT_SECONDS")
     sandbox_infra_max_retries: int = Field(default=2, alias="SANDBOX_INFRA_MAX_RETRIES")
 
     # --- Repo Orchestrator & Job Store ---
@@ -121,6 +145,36 @@ class Settings(BaseSettings):
 
     # --- Database ---
     database_url: str = Field(default="sqlite:///./data/ai_engineer.db", alias="DATABASE_URL")
+
+    @property
+    def is_production(self) -> bool:
+        return self.app_env == "production"
+
+    @property
+    def effective_allow_anon(self) -> bool:
+        if self.allow_anon_dev is not None:
+            return bool(self.allow_anon_dev)
+        return not self.is_production
+
+    @property
+    def effective_allow_sqlite_fallback(self) -> bool:
+        if self.allow_sqlite_fallback is not None:
+            return bool(self.allow_sqlite_fallback)
+        return not self.is_production
+
+    @property
+    def effective_allow_unsigned_webhooks(self) -> bool:
+        if self.is_production:
+            return False
+        return bool(self.allow_unsigned_webhooks)
+
+    @property
+    def effective_strong_model(self) -> str:
+        return (self.groq_strong_model or self.groq_model or "openai/gpt-oss-120b").strip()
+
+    @property
+    def effective_fast_model(self) -> str:
+        return (self.groq_fast_model or "openai/gpt-oss-20b").strip()
 
 
 @lru_cache(maxsize=1)

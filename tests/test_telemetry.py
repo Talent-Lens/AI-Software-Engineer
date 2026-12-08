@@ -179,9 +179,37 @@ def test_api_telemetry_reset_endpoint():
 # LANGGRAPH PIPELINE INSTRUMENTATION TEST
 # ==========================================
 
-def test_langgraph_pipeline_tracing():
+def test_langgraph_pipeline_tracing(monkeypatch):
+    from unittest.mock import patch
+    from src.config.settings import get_settings
+
+    monkeypatch.setenv("ENABLE_SANDBOX", "false")
+    get_settings.cache_clear()
     collector.reset()
-    res = run_pipeline("graph.py")
+
+    fake_detect = {
+        "agent_name": "bug_detection",
+        "summary": "Clean.",
+        "details": {"raw_findings": "", "filepath": "graph.py", "bug_detected": False},
+        "confidence": 0.9,
+    }
+    fake_review = {"agent_name": "review_agent", "approved": True, "review_status": "approved", "issues": [], "llm_available": False}
+    fake_sec = {"agent_name": "security_auditor", "summary": "ok", "details": {"scorecard": {"status": "PASS", "score": 100, "vulnerabilities": []}}}
+
+    with (
+        patch("graph.analyze_and_explain", return_value=fake_detect),
+        patch("graph.review_bug_detection_output", return_value=fake_review),
+        patch("graph.audit_file", return_value=fake_sec),
+        patch("src.agents.test_generation.generate_test_suite_for_file", return_value={
+            "status": "NO_TESTS",
+            "per_function": {},
+            "function_code": {},
+            "generation_errors": {},
+            "summary": "0 functions",
+        }),
+    ):
+        res = run_pipeline("graph.py")
+    get_settings.cache_clear()
     assert res is not None
 
     traces = collector.get_traces(limit=20)

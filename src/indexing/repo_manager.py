@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import logging
 import os
-import sqlite3
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.config.settings import get_settings
+from src.db.models import ManagedRepository
+from src.db.session import get_store_session_factory
 from src.indexing.indexer import index_repository, index_repository_incremental
 from src.indexing.vector_store import get_collection, make_repo_collection_name
 
@@ -32,41 +33,33 @@ def _get_git_head_sha(local_path: str | Path) -> Optional[str]:
         return None
 
 
+def _row_to_dict(row: ManagedRepository) -> Dict[str, Any]:
+    return {
+        "tenant_id": row.tenant_id,
+        "repo_id": row.repo_id,
+        "source_url": row.source_url,
+        "default_branch": row.default_branch,
+        "local_path": row.local_path,
+        "last_indexed_commit": row.last_indexed_commit,
+        "index_status": row.index_status,
+        "index_error": row.index_error,
+        "updated_at": row.updated_at,
+    }
+
+
 class RepositoryManager:
-    """Tenant-scoped repository registry and automatic background indexer."""
+    """Tenant-scoped repository registry and automatic background indexer backed by primary DB."""
 
     def __init__(self, db_path: str | None = None, persist_path: str | None = None) -> None:
         settings = get_settings()
-        self.db_path = db_path or settings.job_store_path
+        self.db_path = db_path or "primary_db"
         self.persist_path = persist_path or settings.chroma_persist_path
-        parent = os.path.dirname(os.path.abspath(self.db_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
+        self._session_factory, self._local_engine = get_store_session_factory(db_path)
         self._events: Dict[tuple[str, str], threading.Event] = {}
-        self._init_schema()
 
-    def _init_schema(self) -> None:
-        with self._lock:
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS repositories (
-                    tenant_id TEXT NOT NULL,
-                    repo_id TEXT NOT NULL,
-                    source_url TEXT NOT NULL DEFAULT '',
-                    default_branch TEXT NOT NULL DEFAULT 'main',
-                    local_path TEXT,
-                    last_indexed_commit TEXT,
-                    index_status TEXT NOT NULL DEFAULT 'pending',
-                    index_error TEXT,
-                    updated_at REAL NOT NULL,
-                    PRIMARY KEY (tenant_id, repo_id)
-                )
-                """
-            )
-            self._conn.commit()
+    def _session(self):
+        return self._session_factory()
 
     def register_repo(
         self,
@@ -78,49 +71,70 @@ class RepositoryManager:
     ) -> Dict[str, Any]:
         now = time.time()
         with self._lock:
-            existing = self._conn.execute(
-                "SELECT * FROM repositories WHERE tenant_id = ? AND repo_id = ?",
-                (tenant_id, repo_id),
-            ).fetchone()
-            if existing is None:
-                self._conn.execute(
-                    """
-                    INSERT INTO repositories
-                    (tenant_id, repo_id, source_url, default_branch, local_path, index_status, updated_at)
-                    VALUES (?, ?, ?, ?, ?, 'pending', ?)
-                    """,
-                    (tenant_id, repo_id, source_url, default_branch, local_path, now),
+            db = self._session()
+            try:
+                existing = (
+                    db.query(ManagedRepository)
+                    .filter(
+                        ManagedRepository.tenant_id == tenant_id,
+                        ManagedRepository.repo_id == repo_id,
+                    )
+                    .first()
                 )
-            else:
-                self._conn.execute(
-                    """
-                    UPDATE repositories
-                    SET source_url = COALESCE(NULLIF(?, ''), source_url),
-                        default_branch = COALESCE(NULLIF(?, ''), default_branch),
-                        local_path = COALESCE(?, local_path),
-                        updated_at = ?
-                    WHERE tenant_id = ? AND repo_id = ?
-                    """,
-                    (source_url, default_branch, local_path, now, tenant_id, repo_id),
-                )
-            self._conn.commit()
+                if existing is None:
+                    db.add(
+                        ManagedRepository(
+                            tenant_id=tenant_id,
+                            repo_id=repo_id,
+                            source_url=source_url,
+                            default_branch=default_branch,
+                            local_path=local_path,
+                            index_status="pending",
+                            updated_at=now,
+                        )
+                    )
+                else:
+                    if source_url:
+                        existing.source_url = source_url
+                    if default_branch:
+                        existing.default_branch = default_branch
+                    if local_path is not None:
+                        existing.local_path = local_path
+                    existing.updated_at = now
+                db.commit()
+            finally:
+                db.close()
         return self.get_repo(tenant_id, repo_id) or {}
 
     def get_repo(self, tenant_id: str, repo_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM repositories WHERE tenant_id = ? AND repo_id = ?",
-                (tenant_id, repo_id),
-            ).fetchone()
-        return dict(row) if row else None
+            db = self._session()
+            try:
+                row = (
+                    db.query(ManagedRepository)
+                    .filter(
+                        ManagedRepository.tenant_id == tenant_id,
+                        ManagedRepository.repo_id == repo_id,
+                    )
+                    .first()
+                )
+                return _row_to_dict(row) if row else None
+            finally:
+                db.close()
 
     def list_repos(self, tenant_id: str) -> List[Dict[str, Any]]:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM repositories WHERE tenant_id = ? ORDER BY updated_at DESC",
-                (tenant_id,),
-            ).fetchall()
-        return [dict(r) for r in rows]
+            db = self._session()
+            try:
+                rows = (
+                    db.query(ManagedRepository)
+                    .filter(ManagedRepository.tenant_id == tenant_id)
+                    .order_by(ManagedRepository.updated_at.desc())
+                    .all()
+                )
+                return [_row_to_dict(r) for r in rows]
+            finally:
+                db.close()
 
     def _set_status(
         self,
@@ -132,17 +146,26 @@ class RepositoryManager:
     ) -> None:
         now = time.time()
         with self._lock:
-            fields = ["index_status = ?", "updated_at = ?", "index_error = ?"]
-            params: list[Any] = [status, now, error]
-            if commit_sha is not None:
-                fields.append("last_indexed_commit = ?")
-                params.append(commit_sha)
-            params.extend([tenant_id, repo_id])
-            self._conn.execute(
-                f"UPDATE repositories SET {', '.join(fields)} WHERE tenant_id = ? AND repo_id = ?",
-                tuple(params),
-            )
-            self._conn.commit()
+            db = self._session()
+            try:
+                row = (
+                    db.query(ManagedRepository)
+                    .filter(
+                        ManagedRepository.tenant_id == tenant_id,
+                        ManagedRepository.repo_id == repo_id,
+                    )
+                    .first()
+                )
+                if row is None:
+                    return
+                row.index_status = status
+                row.updated_at = now
+                row.index_error = error
+                if commit_sha is not None:
+                    row.last_indexed_commit = commit_sha
+                db.commit()
+            finally:
+                db.close()
 
     def ensure_indexed(
         self,
@@ -153,7 +176,7 @@ class RepositoryManager:
         force_full: bool = False,
     ) -> Dict[str, Any]:
         """
-        Ensure the repo is indexed into its tenant-scoped ChromaDB collection.
+        Ensure the repo is indexed into its tenant-scoped vector collection.
         Triggers full index on first load or incremental index when HEAD differs
         from `last_indexed_commit`.
         """
@@ -173,7 +196,12 @@ class RepositoryManager:
                 from src.indexing.vector_store import check_collection_embedding_compatibility
 
                 col_name = make_repo_collection_name(tenant_id, repo_id)
-                col = get_collection(name=col_name, persist_path=self.persist_path)
+                col = get_collection(
+                    name=col_name,
+                    persist_path=self.persist_path,
+                    tenant_id=tenant_id,
+                    repo_id=repo_id,
+                )
                 compat, reason = check_collection_embedding_compatibility(col)
                 if compat:
                     return rec
@@ -191,7 +219,13 @@ class RepositoryManager:
         def _do_index() -> None:
             try:
                 col_name = make_repo_collection_name(tenant_id, repo_id)
-                col = get_collection(name=col_name, persist_path=self.persist_path, reset=force_full)
+                col = get_collection(
+                    name=col_name,
+                    persist_path=self.persist_path,
+                    reset=force_full,
+                    tenant_id=tenant_id,
+                    repo_id=repo_id,
+                )
                 if not force_full and last_sha and head_sha and (Path(eff_path) / ".git").exists():
                     index_repository_incremental(
                         folder_path=eff_path,
@@ -233,8 +267,5 @@ class RepositoryManager:
         return ev.wait(timeout=wait_to)
 
     def close(self) -> None:
-        with self._lock:
-            try:
-                self._conn.close()
-            except Exception:
-                pass
+        if self._local_engine is not None:
+            self._local_engine.dispose()

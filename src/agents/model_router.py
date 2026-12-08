@@ -194,13 +194,21 @@ class ModelProviderChain:
                     chain.append(("groq", "qwen/qwen3.8-27b"))
                 chain.append(("ollama", "qwen2.5:3b"))
 
-        # 2. Add available cloud providers
+        # 2. Add available cloud providers (weak/fast for FAST, strong for DEEP_REASONING)
         if groq_key:
+            from src.config.settings import get_settings
+
+            _s = get_settings()
+            strong_m = _s.effective_strong_model
+            fast_m = _s.effective_fast_model
             if complexity.tier == ComplexityTier.DEEP_REASONING:
-                chain.append(("groq", "openai/gpt-oss-120b"))
-                chain.append(("groq", "openai/gpt-oss-20b"))
+                chain.append(("groq", strong_m))
+                chain.append(("groq", fast_m))
+            elif complexity.tier == ComplexityTier.BALANCED:
+                chain.append(("groq", fast_m))
+                chain.append(("groq", strong_m))
             else:
-                chain.append(("groq", "openai/gpt-oss-120b"))
+                chain.append(("groq", fast_m))
                 chain.append(("groq", "qwen/qwen3.8-27b"))
 
         if gemini_key:

@@ -1,4 +1,4 @@
-import { EvalReport, BenchmarkTestCase, UserFeedbackRequest, RepoBenchmarkResponse, BackendAnalysisResult } from '../types';
+import { EvalReport, BenchmarkTestCase, UserFeedbackRequest, RepoBenchmarkResponse, BackendAnalysisResult, PipelineSpec } from '../types';
 
 function formatApiBaseUrl(raw: string | undefined): string {
   if (!raw) return '';
@@ -6,7 +6,7 @@ function formatApiBaseUrl(raw: string | undefined): string {
   if (!url) return '';
 
   const clean = url.replace(/^https?:\/\//, '').replace(/\/+$/, '');
-  
+
   // If it's a Render internal service name without a TLD (e.g. ai-software-engineer-backend-tjbe)
   if (!clean.includes('.') && !clean.includes('localhost') && !clean.includes('127.0.0.1')) {
     return `https://${clean}.onrender.com`;
@@ -32,16 +32,56 @@ export async function fetchHealthStatus(): Promise<{ status: string; version: st
   }
 }
 
+export async function fetchPipelineSpec(): Promise<PipelineSpec> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/pipeline/spec`);
+  if (!res.ok) {
+    const err = new Error(`Failed to load pipeline spec: HTTP ${res.status}`) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
+  }
+  return await res.json();
+}
+
+export async function startAnalyzeJob(
+  filepath: string,
+  query?: string,
+  code?: string,
+  language?: string,
+  repoId?: string,
+  model?: string
+): Promise<{ job_id: string; run_id: string; status: string; filepath: string }> {
+  const res = await authFetch(`${API_BASE_URL}/api/v1/analyze/jobs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filepath, query, code, language, repo_id: repoId, model }),
+  });
+  if (!res.ok) {
+    let errorDetail = `Failed to start analysis job (HTTP ${res.status})`;
+    try {
+      const errJson = await res.json();
+      if (errJson.detail) {
+        errorDetail = typeof errJson.detail === 'string' ? errJson.detail : JSON.stringify(errJson.detail);
+      }
+    } catch (_) {}
+    const err = new Error(errorDetail) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
+  }
+  return await res.json();
+}
+
 export async function analyzeCode(
   filepath: string,
   query?: string,
   code?: string,
-  language?: string
+  language?: string,
+  repoId?: string,
+  model?: string
 ): Promise<BackendAnalysisResult> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/analyze`, {
+  const res = await authFetch(`${API_BASE_URL}/api/v1/analyze`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ filepath, query, code, language }),
+    body: JSON.stringify({ filepath, query, code, language, repo_id: repoId, model }),
   });
   if (!res.ok) {
     let errorDetail = `Analysis failed with HTTP ${res.status}`;
@@ -50,7 +90,7 @@ export async function analyzeCode(
       if (errJson.detail) {
         errorDetail = typeof errJson.detail === 'string' ? errJson.detail : JSON.stringify(errJson.detail);
       }
-    } catch (_) {}
+    } catch (_) { }
     throw new Error(errorDetail);
   }
   return await res.json();
@@ -189,7 +229,7 @@ export function normalizeEvalReport(data: any): EvalReport {
 
 export async function runEvaluation(): Promise<EvalReport> {
   try {
-    const res = await fetch(`${API_BASE_URL}/api/v1/eval/run`, {
+    const res = await authFetch(`${API_BASE_URL}/api/v1/eval/run`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({}),
@@ -200,7 +240,7 @@ export async function runEvaluation(): Promise<EvalReport> {
       try {
         const errJson = await res.json();
         if (errJson.detail) errorMsg = typeof errJson.detail === 'string' ? errJson.detail : JSON.stringify(errJson.detail);
-      } catch (_) {}
+      } catch (_) { }
       throw new Error(errorMsg);
     }
 
@@ -221,7 +261,7 @@ export async function runEvaluation(): Promise<EvalReport> {
 
 export async function submitUserFeedback(feedback: UserFeedbackRequest): Promise<boolean> {
   try {
-    const res = await fetch(`${API_BASE_URL}/api/v1/feedback`, {
+    const res = await authFetch(`${API_BASE_URL}/api/v1/feedback`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(feedback),
@@ -236,22 +276,26 @@ export async function submitUserFeedback(feedback: UserFeedbackRequest): Promise
 export async function analyzeGithubRepository(
   repoUrl: string,
   token?: string,
-  maxFiles: number = 10
+  maxFiles: number = 10,
+  asyncMode: boolean = false
 ): Promise<{
   status: string;
-  repo_name: string;
-  owner: string;
-  default_branch: string;
-  files_analyzed: number;
-  files: any[];
+  job_id?: string;
+  repo_id?: string;
+  repo_name?: string;
+  owner?: string;
+  default_branch?: string;
+  files_analyzed?: number;
+  files?: any[];
 }> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/github/analyze-repo`, {
+  const res = await authFetch(`${API_BASE_URL}/api/v1/github/analyze-repo`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       repo_url: repoUrl,
       token: token || undefined,
       max_files: maxFiles,
+      async_mode: asyncMode,
     }),
   });
 
@@ -291,7 +335,7 @@ export interface ChatResponsePayload {
 }
 
 export async function sendCodeChatMessage(payload: ChatRequestPayload): Promise<ChatResponsePayload> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/chat/code`, {
+  const res = await authFetch(`${API_BASE_URL}/api/v1/chat/code`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -318,7 +362,7 @@ export async function fetchLaunchChecklist(repoPath?: string, files?: Record<str
   if (repoPath) payload.repo_path = repoPath;
   if (files) payload.files = files;
 
-  const res = await fetch(`${API_BASE_URL}/api/v1/security/launch-checklist`, {
+  const res = await authFetch(`${API_BASE_URL}/api/v1/security/launch-checklist`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -331,7 +375,7 @@ export async function fetchLaunchChecklist(repoPath?: string, files?: Record<str
       if (errorJson.detail) {
         errorDetail = typeof errorJson.detail === 'string' ? errorJson.detail : JSON.stringify(errorJson.detail);
       }
-    } catch (_) {}
+    } catch (_) { }
     throw new Error(errorDetail);
   }
 
@@ -358,7 +402,7 @@ export async function runRepoBenchmark(
       if (errorJson.detail) {
         errorDetail = typeof errorJson.detail === 'string' ? errorJson.detail : JSON.stringify(errorJson.detail);
       }
-    } catch (_) {}
+    } catch (_) { }
     throw new Error(errorDetail);
   }
 
@@ -585,6 +629,76 @@ export function getAuthHeaders(): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
+let refreshInFlight: Promise<string | null> | null = null;
+
+export async function refreshAccessToken(): Promise<string | null> {
+  if (refreshInFlight) {
+    return refreshInFlight;
+  }
+  const refreshToken = localStorage.getItem('refresh_token');
+  if (!refreshToken) {
+    return null;
+  }
+
+  refreshInFlight = (async () => {
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/v1/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: refreshToken }),
+      });
+      if (!res.ok) {
+        logoutUser();
+        return null;
+      }
+      const data = await res.json();
+      if (data.access_token) {
+        localStorage.setItem('access_token', data.access_token);
+        if (data.refresh_token) {
+          localStorage.setItem('refresh_token', data.refresh_token);
+        }
+        return data.access_token as string;
+      }
+      logoutUser();
+      return null;
+    } catch {
+      return null;
+    } finally {
+      refreshInFlight = null;
+    }
+  })();
+
+  return refreshInFlight;
+}
+
+export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  const baseHeaders = (init.headers as Record<string, string> | undefined) || {};
+  const res = await fetch(input, {
+    ...init,
+    headers: {
+      ...baseHeaders,
+      ...getAuthHeaders(),
+    },
+  });
+
+  if (res.status !== 401 || input.includes('/api/v1/auth/login') || input.includes('/api/v1/auth/refresh')) {
+    return res;
+  }
+
+  const newToken = await refreshAccessToken();
+  if (!newToken) {
+    return res;
+  }
+
+  return await fetch(input, {
+    ...init,
+    headers: {
+      ...baseHeaders,
+      Authorization: `Bearer ${newToken}`,
+    },
+  });
+}
+
 export async function registerUser(
   email: string,
   username: string,
@@ -635,10 +749,9 @@ export async function loginUser(
 }
 
 export async function fetchCurrentUser(): Promise<any> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/auth/me`, {
+  const res = await authFetch(`${API_BASE_URL}/api/v1/auth/me`, {
     headers: {
       'Content-Type': 'application/json',
-      ...getAuthHeaders(),
     },
   });
 
@@ -659,10 +772,9 @@ export function logoutUser(): void {
 // ==========================================
 
 export async function fetchGitHubConnectUrl(): Promise<string> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/github/app/connect`, {
+  const res = await authFetch(`${API_BASE_URL}/api/v1/github/app/connect`, {
     headers: {
       'Content-Type': 'application/json',
-      ...getAuthHeaders(),
     },
   });
 
@@ -682,10 +794,9 @@ export async function fetchGitHubInstallationStatus(): Promise<{
   app_configured: boolean;
   error?: string;
 }> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/github/installation`, {
+  const res = await authFetch(`${API_BASE_URL}/api/v1/github/installation`, {
     headers: {
       'Content-Type': 'application/json',
-      ...getAuthHeaders(),
     },
   });
 
@@ -697,10 +808,9 @@ export async function fetchGitHubInstallationStatus(): Promise<{
 }
 
 export async function fetchGitHubBranches(owner: string, repo: string): Promise<string[]> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/github/branches?owner=${encodeURIComponent(owner)}&repo=${encodeURIComponent(repo)}`, {
+  const res = await authFetch(`${API_BASE_URL}/api/v1/github/branches?owner=${encodeURIComponent(owner)}&repo=${encodeURIComponent(repo)}`, {
     headers: {
       'Content-Type': 'application/json',
-      ...getAuthHeaders(),
     },
   });
 
@@ -713,11 +823,10 @@ export async function fetchGitHubBranches(owner: string, repo: string): Promise<
 }
 
 export async function disconnectGitHubApp(): Promise<boolean> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/github/disconnect`, {
+  const res = await authFetch(`${API_BASE_URL}/api/v1/github/disconnect`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      ...getAuthHeaders(),
     },
   });
 
@@ -744,11 +853,10 @@ export interface CreatePRResponse {
 }
 
 export async function createGitHubPullRequest(payload: CreatePRPayload): Promise<CreatePRResponse> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/github/create-pr`, {
+  const res = await authFetch(`${API_BASE_URL}/api/v1/github/create-pr`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      ...getAuthHeaders(),
     },
     body: JSON.stringify(payload),
   });
@@ -772,10 +880,14 @@ export async function createGitHubPullRequest(payload: CreatePRPayload): Promise
 
 
 
-export async function fetchJobStatus(jobId: string): Promise<any> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/jobs/${encodeURIComponent(jobId)}`);
+export async function fetchJobStatus(jobId: string, signal?: AbortSignal): Promise<any> {
+  const res = await authFetch(`${API_BASE_URL}/api/v1/jobs/${encodeURIComponent(jobId)}`, {
+    signal,
+  });
   if (!res.ok) {
-    throw new Error(`Failed to fetch job ${jobId}: HTTP ${res.status}`);
+    const err = new Error(`Failed to fetch job ${jobId}: HTTP ${res.status}`) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
   }
   return await res.json();
 }
@@ -785,7 +897,7 @@ export async function runIntegrationCheck(
   patches: { path: string; patched_code: string }[],
   timeoutSeconds: number = 30
 ): Promise<{ applied: string[]; conflicts: { path: string; reason: string }[]; has_tests: boolean; tests_passed: boolean | null; output: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/jobs/integration-check`, {
+  const res = await authFetch(`${API_BASE_URL}/api/v1/jobs/integration-check`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ repo_root: repoRoot, patches, timeout_seconds: timeoutSeconds }),

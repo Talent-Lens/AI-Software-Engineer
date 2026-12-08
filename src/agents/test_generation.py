@@ -108,6 +108,7 @@ def _call_groq_for_tests(prompt: str, timeout: float = DEFAULT_LLM_TIMEOUT) -> s
         temperature=0.1,
         json_mode=False,
         timeout=timeout,
+        task_tier="strong",
     )
     if res is None:
         raise RuntimeError("Groq API failed or rate-limited across all configured models")

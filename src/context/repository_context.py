@@ -334,6 +334,23 @@ class RepositoryContextService:
     def _get_retriever(self) -> Any | None:
         if self.retriever is not None:
             return self.retriever
+        if self.collection is None and self.repo_id and self.repo_id != "default":
+            try:
+                from src.indexing.repo_manager import RepositoryManager
+                from src.indexing.vector_store import get_collection, make_repo_collection_name
+
+                mgr = RepositoryManager()
+                rec = mgr.get_repo(self.tenant_id, self.repo_id)
+                if rec and rec.get("index_status") == "ready":
+                    col_name = make_repo_collection_name(self.tenant_id, self.repo_id)
+                    self.collection = get_collection(
+                        name=col_name,
+                        tenant_id=self.tenant_id,
+                        repo_id=self.repo_id,
+                    )
+            except Exception as err:
+                logger.debug("Auto-lookup collection for repo=%s skipped: %s", self.repo_id, err)
+
         if self.collection is not None:
             try:
                 from src.retrieval.retriever import HybridRetriever
@@ -619,8 +636,22 @@ class RepositoryContextService:
 
         query_lines = [line for line in source.splitlines()[:40] if line.strip()]
         query = f"{rel_target}\n" + "\n".join(query_lines[:15])
+        target_k = top_k + len(resolved_imports) + 2
         try:
-            results = retriever.retrieve(query=query, top_k=top_k + len(resolved_imports) + 2)
+            bm25 = getattr(retriever, "bm25_indexer", None)
+            bm25_chunks = getattr(bm25, "chunks", None) if bm25 is not None else None
+            if bm25_chunks:
+                from src.retrieval.graph_rag import GraphRetriever
+
+                g_ret = GraphRetriever(hybrid_retriever=retriever)
+                results = g_ret.retrieve(
+                    query=query,
+                    top_k=target_k,
+                    enable_graph_expansion=True,
+                    max_hops=1,
+                )
+            else:
+                results = retriever.retrieve(query=query, top_k=target_k)
         except Exception as err:
             logger.warning("HybridRetriever.retrieve failed for repo=%s: %s", self.repo_id, err)
             return [], f"Retriever error: {err}"

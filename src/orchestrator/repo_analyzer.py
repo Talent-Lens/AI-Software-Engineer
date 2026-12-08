@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import ast
 import concurrent.futures
+from datetime import datetime, timezone
 import hashlib
+import inspect
 import logging
 import os
 import re
@@ -404,29 +406,55 @@ def run_integration_check(
         has_tests = any(scratch.rglob("test_*.py")) or any(scratch.rglob("*_test.py"))
         tests_passed: Optional[bool] = None
         output = ""
+        executed_in_sandbox = False
+        sandbox_backend_name = "none"
         if has_tests and not conflicts:
-            try:
-                proc = subprocess.run(
-                    [sys.executable, "-m", "pytest", "-q", "--tb=short"],
-                    cwd=str(scratch),
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_seconds,
+            rel_files = [
+                p.relative_to(scratch).as_posix()
+                for p in scratch.rglob("*")
+                if p.is_file()
+                and not any(
+                    part in {".git", "node_modules", "venv", ".venv", "__pycache__", ".pytest_cache"}
+                    for part in p.parts
                 )
-                tests_passed = proc.returncode == 0
-                output = (proc.stdout + "\n" + proc.stderr).strip()[:2000]
-            except subprocess.TimeoutExpired:
-                tests_passed = False
-                output = f"Integration pytest timed out after {timeout_seconds}s."
-            except Exception as err:
-                tests_passed = False
-                output = f"Integration pytest error: {err}"
+            ]
+            if rel_files:
+                from src.sandbox.backends import SandboxSpec, select_sandbox_backend
+
+                target_rel = next(
+                    (r for r in rel_files if r.endswith(".py") and not Path(r).name.startswith("test_")),
+                    rel_files[0],
+                )
+                spec = SandboxSpec(
+                    source_filepath=str((scratch / target_rel).resolve()),
+                    test_code="",
+                    sandbox_filename="__REPO_PYTEST__",
+                    repo_root=str(scratch),
+                    target_relpath=target_rel,
+                    dependency_files=[r for r in rel_files if r != target_rel],
+                    timeout_seconds=timeout_seconds,
+                )
+                backend = select_sandbox_backend()
+                sandbox_backend_name = backend.name
+                sbx_res = backend.run(spec)
+                executed_in_sandbox = bool(sbx_res.executed_in_container)
+                if sbx_res.status == "PASSED":
+                    tests_passed = True
+                elif sbx_res.is_infra_error or sbx_res.status == "SKIPPED":
+                    tests_passed = None
+                else:
+                    tests_passed = False
+                output = "\n".join(
+                    part for part in (sbx_res.stdout, sbx_res.stderr, sbx_res.error_traceback) if part
+                ).strip()[:2000]
 
         return {
             "applied": applied,
             "conflicts": conflicts,
             "has_tests": has_tests,
             "tests_passed": tests_passed,
+            "executed_in_sandbox": executed_in_sandbox,
+            "sandbox_backend": sandbox_backend_name,
             "output": output,
         }
 
@@ -489,12 +517,33 @@ class RepoAnalyzer:
                 cached_copy["cached"] = True
                 cached_copy["path"] = relpath
                 cached_copy["filepath"] = relpath
+                self.job_store.append_event(job_id, tenant_id, {
+                    "event_type": "pipeline_finished",
+                    "run_id": f"cache_{uuid.uuid4().hex[:8]}",
+                    "job_id": job_id,
+                    "tenant_id": tenant_id,
+                    "file": relpath,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "summary": "Loaded cached analysis result",
+                    "metadata": {"cached": True, "analysis_mode": cached_copy.get("analysis_mode", "langgraph")},
+                })
                 return cached_copy
 
         exhausted = budget.is_exhausted()
         if exhausted:
             res = _static_only_scan(abspath, relpath)
             res["static_only_reason"] = exhausted
+            self.job_store.append_event(job_id, tenant_id, {
+                "event_type": "static_fallback",
+                "run_id": f"static_{uuid.uuid4().hex[:8]}",
+                "job_id": job_id,
+                "tenant_id": tenant_id,
+                "file": relpath,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "reason": exhausted,
+                "summary": f"Static-only fallback: {exhausted}",
+                "metadata": {"analysis_mode": "static-only", "static_only_reason": exhausted},
+            })
             return res
 
         runner_fn = self._pipeline_runner
@@ -505,6 +554,27 @@ class RepoAnalyzer:
         # Run LangGraph pipeline under shared LLM semaphore & active-compute per-file timeout
         # (excluding time spent sleeping on provider Retry-After backoffs).
         from src.agents.llm_client import get_throttle_wait_seconds
+
+        file_run_id = f"run_{uuid.uuid4().hex[:12]}"
+
+        def _persist_event(ev: Dict[str, Any]) -> None:
+            try:
+                self.job_store.append_event(job_id, tenant_id, ev)
+            except Exception as ev_err:
+                logger.debug("Failed to persist job event: %s", ev_err)
+
+        sig_params = inspect.signature(runner_fn).parameters
+        accepts_events = "event_callback" in sig_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+        )
+        runner_kwargs: Dict[str, Any] = {}
+        if accepts_events:
+            runner_kwargs = {
+                "event_callback": _persist_event,
+                "run_id": file_run_id,
+                "job_id": job_id,
+                "display_filepath": relpath,
+            }
 
         with self.llm_semaphore:
             ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
@@ -517,6 +587,7 @@ class RepoAnalyzer:
                 repo_id,
                 tenant_id,
                 context_service,
+                **runner_kwargs,
             )
             try:
                 active_limit = max(0.01, float(self.settings.per_file_timeout_seconds))
@@ -539,7 +610,19 @@ class RepoAnalyzer:
             except concurrent.futures.TimeoutError:
                 ex.shutdown(wait=False)
                 res = _static_only_scan(abspath, relpath)
-                res["static_only_reason"] = f"per_file_timeout ({self.settings.per_file_timeout_seconds}s)"
+                reason = f"per_file_timeout ({self.settings.per_file_timeout_seconds}s)"
+                res["static_only_reason"] = reason
+                _persist_event({
+                    "event_type": "static_fallback",
+                    "run_id": file_run_id,
+                    "job_id": job_id,
+                    "tenant_id": tenant_id,
+                    "file": relpath,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "reason": reason,
+                    "summary": f"Static-only fallback: {reason}",
+                    "metadata": {"analysis_mode": "static-only", "static_only_reason": reason},
+                })
                 return res
             except Exception as err:
                 ex.shutdown(wait=False)
@@ -547,7 +630,19 @@ class RepoAnalyzer:
                     raise
                 logger.warning("Pipeline failed for %s: %s", relpath, err)
                 res = _static_only_scan(abspath, relpath)
-                res["static_only_reason"] = f"pipeline_error: {err}"
+                reason = f"pipeline_error: {err}"
+                res["static_only_reason"] = reason
+                _persist_event({
+                    "event_type": "static_fallback",
+                    "run_id": file_run_id,
+                    "job_id": job_id,
+                    "tenant_id": tenant_id,
+                    "file": relpath,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "reason": reason,
+                    "summary": f"Static-only fallback: {reason}",
+                    "metadata": {"analysis_mode": "static-only", "static_only_reason": reason},
+                })
                 return res
 
         budget.consume_llm_calls(int(raw.get("llm_calls_used", 0) or 0))
@@ -645,10 +740,37 @@ class RepoAnalyzer:
             self.job_store.create_job(jid, repo_id=repo_id, tenant_id=tenant_id, total_files=len(selected))
         self.job_store.update_job_status(jid, "running", total_files=len(selected))
 
+        eff_collection = collection
+        if eff_collection is None and self._pipeline_runner is None:
+            try:
+                from src.indexing.repo_manager import RepositoryManager
+                from src.indexing.vector_store import get_collection, make_repo_collection_name
+
+                mgr = RepositoryManager()
+                wait_for_index = self.settings.index_wait_policy == "wait"
+                mgr.ensure_indexed(
+                    tenant_id=tenant_id,
+                    repo_id=repo_id,
+                    local_path=str(repo_root),
+                    background=not wait_for_index,
+                )
+                if wait_for_index:
+                    mgr.wait_for_index(tenant_id, repo_id, timeout=self.settings.index_wait_timeout_seconds)
+                rec = mgr.get_repo(tenant_id, repo_id)
+                if rec and rec.get("index_status") == "ready":
+                    col_name = make_repo_collection_name(tenant_id, repo_id)
+                    eff_collection = get_collection(
+                        name=col_name,
+                        tenant_id=tenant_id,
+                        repo_id=repo_id,
+                    )
+            except Exception as idx_err:
+                logger.debug("Repo pre-index skipped for repo=%s: %s", repo_id, idx_err)
+
         ctx_svc = RepositoryContextService(
             repo_id=repo_id,
             repo_root=repo_root,
-            collection=collection,
+            collection=eff_collection,
             commit_sha=commit_sha,
             tenant_id=tenant_id,
         )

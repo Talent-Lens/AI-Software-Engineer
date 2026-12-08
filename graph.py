@@ -12,12 +12,14 @@ Bounded loops:
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import logging
 import os
 import shutil
 import tempfile
 import time
-from typing import Any, Optional, TypedDict, cast
+import uuid
+from typing import Any, Callable, Optional, TypedDict, cast
 from langgraph.graph import END, StateGraph
 
 from src.agents import test_generation
@@ -42,6 +44,7 @@ class PipelineState(TypedDict):
     filepath: str
     repo_id: Optional[str]
     tenant_id: Optional[str]
+    preferred_model: Optional[str]
     context_bundle: dict
     context_prefix: str
     dependency_files: list[str]
@@ -87,6 +90,7 @@ def build_initial_state(
     filepath: str,
     repo_id: str | None = None,
     tenant_id: str | None = None,
+    preferred_model: str | None = None,
 ) -> PipelineState:
     """Creates a complete initial PipelineState shared by REST, WebSocket, and GitHub callers."""
     from src.agents.llm_client import get_throttle_wait_seconds
@@ -95,6 +99,7 @@ def build_initial_state(
         "filepath": filepath,
         "repo_id": repo_id,
         "tenant_id": tenant_id or "default",
+        "preferred_model": preferred_model,
         "context_bundle": {},
         "context_prefix": "",
         "dependency_files": [],
@@ -254,6 +259,8 @@ def detect_node(state: PipelineState) -> dict:
             detect_kwargs["context_prefix"] = state["context_prefix"]
         if state.get("context_bundle") and ("context_bundle" in sig_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())):
             detect_kwargs["context_bundle"] = state["context_bundle"]
+        if state.get("preferred_model") and ("preferred_model" in sig_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())):
+            detect_kwargs["preferred_model"] = state["preferred_model"]
         result = analyze_and_explain(filepath, **detect_kwargs)
 
         details = result.get("details") or {}
@@ -794,16 +801,302 @@ def route_after_test_analysis(state: PipelineState) -> str:
     return "end"
 
 
-def build_graph(context_service: RepositoryContextService | None = None):
+def _make_node_event(
+    event_type: str,
+    *,
+    run_id: str,
+    job_id: str | None,
+    tenant_id: str,
+    file: str,
+    node: str | None = None,
+    duration_ms: float | None = None,
+    summary: str | None = None,
+    reason: str | None = None,
+    attempt: int | None = None,
+    max_attempts: int | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    ev: dict[str, Any] = {
+        "event_type": event_type,
+        "run_id": run_id,
+        "job_id": job_id,
+        "tenant_id": tenant_id,
+        "file": file,
+        "node": node,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    if duration_ms is not None:
+        ev["duration_ms"] = round(float(duration_ms), 2)
+    if summary is not None:
+        ev["summary"] = summary
+    if reason is not None:
+        ev["reason"] = reason
+    if attempt is not None:
+        ev["attempt"] = attempt
+    if max_attempts is not None:
+        ev["max_attempts"] = max_attempts
+    if metadata:
+        ev["metadata"] = metadata
+    return ev
+
+
+def _emit_node_completion(
+    emitter: Callable[[dict[str, Any]], None],
+    node_id: str,
+    state: PipelineState,
+    out: dict[str, Any],
+    duration_ms: float,
+    *,
+    run_id: str,
+    job_id: str | None,
+    tenant_id: str,
+    file: str,
+) -> None:
+    if node_id == "context":
+        ctx_status = out.get("context_status", "unavailable")
+        ctx_reason = out.get("context_reason", "")
+        if ctx_status == "unavailable" and "Budget exceeded" in ctx_reason:
+            emitter(_make_node_event(
+                "node_skipped", run_id=run_id, job_id=job_id, tenant_id=tenant_id, file=file,
+                node="context", duration_ms=duration_ms, reason=ctx_reason,
+                metadata={"context_status": ctx_status, "context_reason": ctx_reason},
+            ))
+        else:
+            deps = len(out.get("dependency_files") or [])
+            emitter(_make_node_event(
+                "node_finished", run_id=run_id, job_id=job_id, tenant_id=tenant_id, file=file,
+                node="context", duration_ms=duration_ms,
+                summary=f"Context {ctx_status} ({deps} dependencies)",
+                metadata={"context_status": ctx_status, "context_reason": ctx_reason, "dependency_files": deps},
+            ))
+        return
+
+    if node_id == "detect":
+        att = out.get("attempts", state.get("attempts", 0) + 1)
+        patch_st = out.get("patch_status", "no_fix_proposed")
+        bug_det = bool((out.get("agent_response") or {}).get("details", {}).get("bug_detected"))
+        summary = (out.get("agent_response") or {}).get("summary") or f"Detect attempt {att}/{MAX_ATTEMPTS} ({patch_st})"
+        emitter(_make_node_event(
+            "node_finished", run_id=run_id, job_id=job_id, tenant_id=tenant_id, file=file,
+            node="detect", duration_ms=duration_ms, summary=str(summary)[:200],
+            attempt=att, max_attempts=MAX_ATTEMPTS,
+            metadata={"patch_status": patch_st, "bug_detected": bug_det, "repair_attempt": state.get("repair_attempts", 0)},
+        ))
+        return
+
+    if node_id == "review":
+        rev = out.get("review") or {}
+        rev_status = out.get("review_status") or rev.get("review_status") or ("approved" if rev.get("approved") else "rejected")
+        emitter(_make_node_event(
+            "node_finished", run_id=run_id, job_id=job_id, tenant_id=tenant_id, file=file,
+            node="review", duration_ms=duration_ms,
+            summary=f"Review {rev_status}",
+            metadata={"review_status": rev_status, "approved": bool(rev.get("approved", False)), "issues": rev.get("issues", [])[:3]},
+        ))
+        return
+
+    if node_id == "security":
+        sec = out.get("security_response") or {}
+        sec_diff = out.get("security_diff") or {}
+        new_f = len(sec_diff.get("new_findings_introduced_by_patch") or [])
+        sec_status = (sec.get("details") or {}).get("scorecard", {}).get("status", "PASS")
+        emitter(_make_node_event(
+            "node_finished", run_id=run_id, job_id=job_id, tenant_id=tenant_id, file=file,
+            node="security", duration_ms=duration_ms,
+            summary=f"Security {sec_status} ({new_f} new patch findings)",
+            metadata={"security_status": sec_status, "new_findings": new_f},
+        ))
+        return
+
+    if node_id == "generate_tests":
+        tg = out.get("test_generation") or {}
+        tg_status = tg.get("status", "READY")
+        att = out.get("test_attempts", state.get("test_attempts", 0) + 1)
+        if tg_status == "SKIPPED":
+            reason = tg.get("reason") or "Test generation skipped"
+            emitter(_make_node_event(
+                "node_skipped", run_id=run_id, job_id=job_id, tenant_id=tenant_id, file=file,
+                node="generate_tests", duration_ms=duration_ms, reason=reason,
+                attempt=att, max_attempts=MAX_TEST_ATTEMPTS,
+            ))
+        else:
+            emitter(_make_node_event(
+                "node_finished", run_id=run_id, job_id=job_id, tenant_id=tenant_id, file=file,
+                node="generate_tests", duration_ms=duration_ms,
+                summary=f"Tests {tg_status} (attempt {att}/{MAX_TEST_ATTEMPTS})",
+                attempt=att, max_attempts=MAX_TEST_ATTEMPTS,
+                metadata={"test_generation_status": tg_status},
+            ))
+        if tg_status in ("SKIPPED", "ERROR"):
+            skip_reason = tg.get("reason") or f"Skipped because generate_tests returned {tg_status}"
+            emitter(_make_node_event(
+                "node_skipped", run_id=run_id, job_id=job_id, tenant_id=tenant_id, file=file,
+                node="sandbox", reason=skip_reason,
+                metadata={"sandbox_status": "skipped", "sandbox_reason": skip_reason},
+            ))
+        return
+
+    if node_id == "sandbox":
+        orig = out.get("sandbox_results_original") or {}
+        patched = out.get("sandbox_results_patched") or {}
+        orig_st = orig.get("status", "SKIPPED")
+        patch_st = patched.get("status", "SKIPPED")
+        is_infra = bool(orig.get("is_infra_error")) or bool(patched.get("is_infra_error"))
+        if out.get("sandbox_status"):
+            sb_status = out["sandbox_status"]
+        elif is_infra:
+            sb_status = "unavailable"
+        elif orig_st == "SKIPPED" and patch_st == "SKIPPED":
+            sb_status = "skipped"
+        else:
+            sb_status = "executed"
+        sb_reason = out.get("sandbox_reason", "")
+        meta = {
+            "sandbox_status": sb_status,
+            "sandbox_reason": sb_reason,
+            "original_status": orig.get("status"),
+            "patched_status": patched.get("status"),
+            "original_executed": bool(orig.get("executed_in_container")),
+            "patched_executed": bool(patched.get("executed_in_container")),
+        }
+        if sb_status == "skipped":
+            emitter(_make_node_event(
+                "node_skipped", run_id=run_id, job_id=job_id, tenant_id=tenant_id, file=file,
+                node="sandbox", duration_ms=duration_ms, reason=sb_reason or "Sandbox skipped",
+                metadata=meta,
+            ))
+        else:
+            emitter(_make_node_event(
+                "node_finished", run_id=run_id, job_id=job_id, tenant_id=tenant_id, file=file,
+                node="sandbox", duration_ms=duration_ms,
+                summary=f"Sandbox {sb_status} (orig={orig.get('status', 'N/A')}, patched={patched.get('status', 'N/A')})",
+                metadata=meta,
+            ))
+        return
+
+    if node_id == "analyze_results":
+        ta = out.get("test_analysis") or {}
+        classification = ta.get("classification") or ta.get("verdict") or "unknown"
+        fix_status = out.get("fix_status", "no_fix_proposed")
+        sb_status = out.get("sandbox_status", "skipped")
+        emitter(_make_node_event(
+            "node_finished", run_id=run_id, job_id=job_id, tenant_id=tenant_id, file=file,
+            node="analyze_results", duration_ms=duration_ms,
+            summary=f"{classification} (fix={fix_status})",
+            metadata={
+                "classification": classification,
+                "fix_status": fix_status,
+                "sandbox_status": sb_status,
+                "sandbox_reason": out.get("sandbox_reason", ""),
+                "pipeline_status": out.get("pipeline_status"),
+                "exit_reason": out.get("exit_reason"),
+            },
+        ))
+        return
+
+    if node_id == "prepare_repair":
+        next_rep = int(out.get("repair_attempts", 1))
+        reason = state.get("repair_feedback") or "Repair loop triggered by result analysis"
+        emitter(_make_node_event(
+            "node_finished", run_id=run_id, job_id=job_id, tenant_id=tenant_id, file=file,
+            node="prepare_repair", duration_ms=duration_ms,
+            summary=f"Repair {next_rep} of {MAX_REPAIR_ATTEMPTS}",
+            attempt=next_rep, max_attempts=MAX_REPAIR_ATTEMPTS,
+        ))
+        emitter(_make_node_event(
+            "repair", run_id=run_id, job_id=job_id, tenant_id=tenant_id, file=file,
+            node="prepare_repair", attempt=next_rep, max_attempts=MAX_REPAIR_ATTEMPTS,
+            reason=str(reason)[:200],
+            summary=f"Repair {next_rep} of {MAX_REPAIR_ATTEMPTS}: {str(reason)[:120]}",
+        ))
+        return
+
+    emitter(_make_node_event(
+        "node_finished", run_id=run_id, job_id=job_id, tenant_id=tenant_id, file=file,
+        node=node_id, duration_ms=duration_ms, summary=f"{node_id} completed",
+    ))
+
+
+def build_graph(
+    context_service: RepositoryContextService | None = None,
+    event_emitter: Callable[[dict[str, Any]], None] | None = None,
+    *,
+    run_id: str | None = None,
+    job_id: str | None = None,
+    display_filepath: str | None = None,
+    active_node_ref: dict[str, str | None] | None = None,
+):
+    def _wrap(node_id: str, fn: Callable[[PipelineState], dict]) -> Callable[[PipelineState], dict]:
+        if event_emitter is None:
+            return fn
+
+        def _wrapped(state: PipelineState) -> dict:
+            eff_run = run_id or "run_default"
+            eff_file = display_filepath or state["filepath"]
+            eff_tenant = state.get("tenant_id") or "default"
+            if active_node_ref is not None:
+                active_node_ref["node"] = node_id
+
+            att: int | None = None
+            max_att: int | None = None
+            if node_id == "detect":
+                att = int(state.get("attempts", 0)) + 1
+                max_att = MAX_ATTEMPTS
+                if att > 1:
+                    event_emitter(_make_node_event(
+                        "retry", run_id=eff_run, job_id=job_id, tenant_id=eff_tenant, file=eff_file,
+                        node="detect", attempt=att, max_attempts=max_att,
+                        reason="Review rejected previous patch; retrying detection",
+                        summary=f"Detect: attempt {att} of {max_att}",
+                    ))
+            elif node_id == "generate_tests":
+                att = int(state.get("test_attempts", 0)) + 1
+                max_att = MAX_TEST_ATTEMPTS
+                if att > 1:
+                    event_emitter(_make_node_event(
+                        "retry", run_id=eff_run, job_id=job_id, tenant_id=eff_tenant, file=eff_file,
+                        node="generate_tests", attempt=att, max_attempts=max_att,
+                        reason="Refining broken generated tests",
+                        summary=f"Generate Tests: attempt {att} of {max_att}",
+                    ))
+            elif node_id == "prepare_repair":
+                att = int(state.get("repair_attempts", 0)) + 1
+                max_att = MAX_REPAIR_ATTEMPTS
+
+            event_emitter(_make_node_event(
+                "node_started", run_id=eff_run, job_id=job_id, tenant_id=eff_tenant, file=eff_file,
+                node=node_id, attempt=att, max_attempts=max_att,
+                summary=f"Running {node_id}" + (f" (attempt {att}/{max_att})" if att and max_att else ""),
+            ))
+            t0 = time.perf_counter()
+            try:
+                out = fn(state)
+            except Exception as err:
+                dur = (time.perf_counter() - t0) * 1000.0
+                event_emitter(_make_node_event(
+                    "node_failed", run_id=eff_run, job_id=job_id, tenant_id=eff_tenant, file=eff_file,
+                    node=node_id, duration_ms=dur, reason=str(err),
+                    summary=f"{node_id} failed: {err}",
+                ))
+                raise
+            dur = (time.perf_counter() - t0) * 1000.0
+            _emit_node_completion(
+                event_emitter, node_id, state, out, dur,
+                run_id=eff_run, job_id=job_id, tenant_id=eff_tenant, file=eff_file,
+            )
+            return out
+
+        return _wrapped
+
     g = StateGraph(cast(Any, PipelineState))
-    g.add_node("context", lambda s: context_node(s, context_service=context_service))
-    g.add_node("detect", detect_node)
-    g.add_node("review", review_node)
-    g.add_node("security", security_node)
-    g.add_node("generate_tests", generate_tests_node)
-    g.add_node("sandbox", sandbox_execute_node)
-    g.add_node("analyze_results", analyze_test_results_node)
-    g.add_node("prepare_repair", prepare_repair_node)
+    g.add_node("context", _wrap("context", lambda s: context_node(s, context_service=context_service)))
+    g.add_node("detect", _wrap("detect", detect_node))
+    g.add_node("review", _wrap("review", review_node))
+    g.add_node("security", _wrap("security", security_node))
+    g.add_node("generate_tests", _wrap("generate_tests", generate_tests_node))
+    g.add_node("sandbox", _wrap("sandbox", sandbox_execute_node))
+    g.add_node("analyze_results", _wrap("analyze_results", analyze_test_results_node))
+    g.add_node("prepare_repair", _wrap("prepare_repair", prepare_repair_node))
 
     g.set_entry_point("context")
     g.add_edge("context", "detect")
@@ -847,14 +1140,57 @@ def run_pipeline(
     repo_id: str | None = None,
     tenant_id: str | None = None,
     context_service: RepositoryContextService | None = None,
+    event_callback: Callable[[dict[str, Any]], None] | None = None,
+    run_id: str | None = None,
+    job_id: str | None = None,
+    display_filepath: str | None = None,
+    preferred_model: str | None = None,
 ) -> dict[str, Any]:
-    initial = build_initial_state(filepath, repo_id=repo_id, tenant_id=tenant_id)
+    from src.agents.llm_client import reset_throttle_listener, set_throttle_listener
+
+    initial = build_initial_state(
+        filepath,
+        repo_id=repo_id,
+        tenant_id=tenant_id,
+        preferred_model=preferred_model,
+    )
     accumulated: dict[str, Any] = dict(initial)
     if progress_state is not None:
         progress_state.update(accumulated)
 
-    compiled_app = build_graph(context_service=context_service) if context_service is not None else app
+    eff_run_id = run_id or f"run_{uuid.uuid4().hex[:12]}"
+    eff_file = display_filepath or filepath
+    eff_tenant = tenant_id or "default"
+    active_node_ref: dict[str, str | None] = {"node": None}
 
+    if event_callback is not None or context_service is not None:
+        compiled_app = build_graph(
+            context_service=context_service,
+            event_emitter=event_callback,
+            run_id=eff_run_id,
+            job_id=job_id,
+            display_filepath=eff_file,
+            active_node_ref=active_node_ref,
+        )
+    else:
+        compiled_app = app
+
+    def _on_throttle(model: str, wait_s: float) -> None:
+        if event_callback is None:
+            return
+        event_callback(_make_node_event(
+            "throttle_wait",
+            run_id=eff_run_id,
+            job_id=job_id,
+            tenant_id=eff_tenant,
+            file=eff_file,
+            node=active_node_ref.get("node"),
+            reason=f"Waiting on rate limit ({int(round(wait_s))}s)",
+            summary=f"Waiting on rate limit ({int(round(wait_s))}s) for {model}",
+            metadata={"model": model, "wait_seconds": round(float(wait_s), 2)},
+        ))
+
+    token = set_throttle_listener(_on_throttle if event_callback is not None else None)
     with trace_span("langgraph_pipeline:run_pipeline", attributes={"filepath": filepath, "repo_id": repo_id or "default"}):
         try:
             for chunk in compiled_app.stream(initial, config={"recursion_limit": 60}):
@@ -863,8 +1199,37 @@ def run_pipeline(
                         accumulated.update(node_output)
                         if progress_state is not None:
                             progress_state.update(accumulated)
-            return _sanitize_final_state(accumulated)
+            sanitized = _sanitize_final_state(accumulated)
+            if event_callback is not None:
+                event_callback(_make_node_event(
+                    "pipeline_finished",
+                    run_id=eff_run_id,
+                    job_id=job_id,
+                    tenant_id=eff_tenant,
+                    file=eff_file,
+                    summary=f"Completed ({sanitized.get('pipeline_status', 'completed')})",
+                    metadata={
+                        "pipeline_status": sanitized.get("pipeline_status"),
+                        "fix_status": sanitized.get("fix_status"),
+                        "exit_reason": sanitized.get("exit_reason"),
+                    },
+                ))
+            return sanitized
+        except Exception as err:
+            if event_callback is not None:
+                event_callback(_make_node_event(
+                    "pipeline_failed",
+                    run_id=eff_run_id,
+                    job_id=job_id,
+                    tenant_id=eff_tenant,
+                    file=eff_file,
+                    node=active_node_ref.get("node"),
+                    reason=str(err),
+                    summary=f"Pipeline failed: {err}",
+                ))
+            raise
         finally:
+            reset_throttle_listener(token)
             _cleanup_temp_patch_dir(accumulated.get("_temp_patch_dir"))
 
 

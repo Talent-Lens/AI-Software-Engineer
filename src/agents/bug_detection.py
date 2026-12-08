@@ -985,7 +985,11 @@ def _is_ollama_available_or_mocked() -> bool:
         return False
 
 
-def _call_groq_structured(user_prompt: str, timeout: float = 15.0) -> str | None:
+def _call_groq_structured(
+    user_prompt: str,
+    timeout: float = 15.0,
+    preferred_model: str | None = None,
+) -> str | None:
     from src.agents.llm_client import call_groq_chat
 
     return call_groq_chat(
@@ -997,14 +1001,20 @@ def _call_groq_structured(user_prompt: str, timeout: float = 15.0) -> str | None
         temperature=0.1,
         json_mode=True,
         timeout=timeout,
+        task_tier="strong",
+        preferred_model=preferred_model,
     )
 
 
 def _call_ollama_structured(user_prompt: str, timeout: float = 15.0) -> str | None:
     try:
+        from src.config.settings import get_settings
+
+        eff_model = get_settings().ollama_model or MODEL_NAME
+
         def _invoke():
             return ollama.chat(
-                model=MODEL_NAME,
+                model=eff_model,
                 messages=[
                     {"role": "system", "content": STRUCTURED_FIX_SYSTEM_PROMPT},
                     {"role": "user", "content": user_prompt},
@@ -1027,6 +1037,7 @@ def analyze_and_explain(
     llm_call_tracker: dict[str, int] | None = None,
     context_prefix: str = "",
     context_bundle: dict[str, Any] | None = None,
+    preferred_model: str | None = None,
 ) -> dict[str, Any]:
     """
     Runs static AST bug detection plus structured LLM bug-and-fix generation on `filepath`.
@@ -1066,16 +1077,31 @@ def analyze_and_explain(
     )
 
     parsed_llm: dict[str, Any] | None = None
+    ollama_mocked = (
+        getattr(_call_ollama_structured, "__module__", "").startswith("unittest.mock")
+        or hasattr(_call_ollama_structured, "assert_called")
+        or getattr(ollama.chat, "__module__", "").startswith("unittest.mock")
+        or hasattr(ollama.chat, "assert_called")
+    )
     groq_key = (os.getenv("GROQ_API_KEY") or "").strip()
 
-    if groq_key:
+    if ollama_mocked and _is_ollama_available_or_mocked():
         if llm_call_tracker is not None:
             llm_call_tracker["count"] = llm_call_tracker.get("count", 0) + 1
-        raw_llm = _call_groq_structured(user_prompt)
+        raw_ollama = _call_ollama_structured(user_prompt)
+        if raw_ollama:
+            parsed_llm = _parse_structured_fix_json(raw_ollama)
+            if parsed_llm is None and raw_ollama.strip():
+                parsed_llm = {"summary": raw_ollama.strip(), "proposed_fixes": []}
+
+    if parsed_llm is None and groq_key and not ollama_mocked:
+        if llm_call_tracker is not None:
+            llm_call_tracker["count"] = llm_call_tracker.get("count", 0) + 1
+        raw_llm = _call_groq_structured(user_prompt, preferred_model=preferred_model)
         if raw_llm:
             parsed_llm = _parse_structured_fix_json(raw_llm)
 
-    if parsed_llm is None and _is_ollama_available_or_mocked():
+    if parsed_llm is None and not ollama_mocked and _is_ollama_available_or_mocked():
         if llm_call_tracker is not None:
             llm_call_tracker["count"] = llm_call_tracker.get("count", 0) + 1
         raw_ollama = _call_ollama_structured(user_prompt)

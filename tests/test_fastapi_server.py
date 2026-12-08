@@ -41,8 +41,14 @@ def test_retrieval_search_endpoint():
 
 
 def test_security_audit_endpoint():
-    payload = {"filepath": "graph.py"}
-    response = client.post("/api/v1/security/audit", json=payload)
+    from unittest.mock import patch
+
+    with (
+        patch("src.agents.security_auditor.GroqSecurityAuditor._call_groq_api", return_value=None),
+        patch("src.agents.security_auditor.GroqSecurityAuditor._call_ollama_api", return_value=None),
+    ):
+        payload = {"filepath": "graph.py"}
+        response = client.post("/api/v1/security/audit", json=payload)
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "completed"
@@ -76,9 +82,36 @@ def test_eval_run_endpoint():
     assert "mean_context_precision" in data
 
 
-def test_analyze_endpoint():
-    payload = {"filepath": "graph.py"}
-    response = client.post("/api/v1/analyze", json=payload)
+def test_analyze_endpoint(monkeypatch):
+    from unittest.mock import patch
+    from src.config.settings import get_settings
+
+    monkeypatch.setenv("ENABLE_SANDBOX", "false")
+    get_settings.cache_clear()
+    fake_detect = {
+        "agent_name": "bug_detection",
+        "summary": "No critical bugs found.",
+        "details": {"raw_findings": "", "filepath": "graph.py", "bug_detected": False},
+        "confidence": 0.9,
+    }
+    fake_review = {"agent_name": "review_agent", "approved": True, "review_status": "approved", "issues": [], "llm_available": False}
+    fake_sec = {"agent_name": "security_auditor", "summary": "ok", "details": {"scorecard": {"status": "PASS", "score": 100, "vulnerabilities": []}}}
+
+    with (
+        patch("graph.analyze_and_explain", return_value=fake_detect),
+        patch("graph.review_bug_detection_output", return_value=fake_review),
+        patch("graph.audit_file", return_value=fake_sec),
+        patch("src.agents.test_generation.generate_test_suite_for_file", return_value={
+            "status": "NO_TESTS",
+            "per_function": {},
+            "function_code": {},
+            "generation_errors": {},
+            "summary": "0 functions",
+        }),
+    ):
+        payload = {"filepath": "graph.py"}
+        response = client.post("/api/v1/analyze", json=payload)
+    get_settings.cache_clear()
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "completed"
@@ -103,21 +136,48 @@ def test_websocket_ping_pong():
         assert response["event"] == "pong"
 
 
-def test_websocket_stream_analysis():
-    with client.websocket_connect("/ws/graph-stream") as websocket:
-        # First message: connection_established
-        conn_msg = websocket.receive_json()
-        assert conn_msg["event"] == "connection_established"
+def test_websocket_stream_analysis(monkeypatch):
+    from unittest.mock import patch
+    from src.config.settings import get_settings
 
-        # Send start_analysis
-        websocket.send_json({"action": "start_analysis", "filepath": "graph.py"})
+    monkeypatch.setenv("ENABLE_SANDBOX", "false")
+    get_settings.cache_clear()
+    fake_detect = {
+        "agent_name": "bug_detection",
+        "summary": "Clean.",
+        "details": {"raw_findings": "", "filepath": "graph.py", "bug_detected": False},
+        "confidence": 0.9,
+    }
+    fake_review = {"agent_name": "review_agent", "approved": True, "review_status": "approved", "issues": [], "llm_available": False}
+    fake_sec = {"agent_name": "security_auditor", "summary": "ok", "details": {"scorecard": {"status": "PASS", "score": 100, "vulnerabilities": []}}}
 
-        events = []
-        while True:
-            msg = websocket.receive_json()
-            events.append(msg["event"])
-            if msg["event"] in ("pipeline_complete", "pipeline_error"):
-                break
+    with (
+        patch("graph.analyze_and_explain", return_value=fake_detect),
+        patch("graph.review_bug_detection_output", return_value=fake_review),
+        patch("graph.audit_file", return_value=fake_sec),
+        patch("src.agents.test_generation.generate_test_suite_for_file", return_value={
+            "status": "NO_TESTS",
+            "per_function": {},
+            "function_code": {},
+            "generation_errors": {},
+            "summary": "0 functions",
+        }),
+    ):
+        with client.websocket_connect("/ws/graph-stream") as websocket:
+            # First message: connection_established
+            conn_msg = websocket.receive_json()
+            assert conn_msg["event"] == "connection_established"
 
-        assert "pipeline_start" in events
-        assert "pipeline_complete" in events
+            # Send start_analysis
+            websocket.send_json({"action": "start_analysis", "filepath": "graph.py"})
+
+            events = []
+            while True:
+                msg = websocket.receive_json()
+                events.append(msg["event"])
+                if msg["event"] in ("pipeline_complete", "pipeline_error"):
+                    break
+
+            assert "pipeline_start" in events
+            assert "pipeline_complete" in events
+    get_settings.cache_clear()

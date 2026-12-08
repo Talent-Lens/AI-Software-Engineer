@@ -66,7 +66,16 @@ async def github_webhook_listener(
     """
     body_bytes = await request.body()
 
-    # 1. Verify HMAC Signature
+    # 1. Verify HMAC Signature (fail closed when secret is unset unless dev bypass enabled)
+    from src.config.settings import get_settings
+
+    has_secret = bool(os.getenv("GITHUB_WEBHOOK_SECRET", "").strip())
+    if not has_secret and not get_settings().effective_allow_unsigned_webhooks:
+        logger.error("GitHub webhook rejected: GITHUB_WEBHOOK_SECRET is not configured.")
+        raise HTTPException(
+            status_code=503,
+            detail="Webhook signature verification unavailable: GITHUB_WEBHOOK_SECRET not configured.",
+        )
     if not verify_github_signature(body_bytes, x_hub_signature_256):
         logger.warning("Invalid GitHub webhook HMAC signature received.")
         raise HTTPException(status_code=401, detail="Invalid HMAC signature (X-Hub-Signature-256)")
@@ -98,10 +107,12 @@ async def github_webhook_listener(
 async def manual_pr_review(
     request: ManualPRReviewRequest,
     db: Session = Depends(get_db),
+    tenant_id: str = Depends(get_tenant_id),
 ) -> Dict[str, Any]:
     """
     Manually trigger AI Review on any GitHub Pull Request.
     """
+    _ = tenant_id
     try:
         mock_payload = {
             "action": "manual_review",

@@ -26,6 +26,9 @@ SANDBOX_SECURITY_PROFILE = {
     "pids_limit": "64",
     "user": "1000:1000",
     "read_only": True,
+    "sandbox_mount": "ro",
+    "cap_drop": ["ALL"],
+    "security_opt": ["no-new-privileges"],
     "tmpfs": "/tmp:rw,noexec,nosuid,size=64m",
 }
 

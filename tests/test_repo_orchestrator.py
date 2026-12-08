@@ -183,8 +183,46 @@ def test_dedupe_findings_and_integration_check(tmp_path: Path):
     repo.mkdir()
     (repo / "app.py").write_text("def f(): return 1\n", encoding="utf-8")
     (repo / "test_app.py").write_text("from app import f\ndef test_f(): assert f() == 2\n", encoding="utf-8")
-    res = run_integration_check(repo, [{"path": "app.py", "patched_code": "def f(): return 2\n"}])
+
+    import subprocess
+    import sys
+    from src.sandbox.backends.base import SandboxBackend, SandboxResult, SandboxSpec
+    from src.sandbox.backends.docker_backend import _materialize_sandbox_workspace
+
+    class _LocalTestSandboxBackend(SandboxBackend):
+        name = "test_local"
+
+        def health_check(self):
+            return {"available": True, "backend": self.name, "reason": "ok"}
+
+        def run(self, spec: SandboxSpec) -> SandboxResult:
+            import tempfile
+
+            with tempfile.TemporaryDirectory() as ws:
+                _materialize_sandbox_workspace(ws, spec)
+                proc = subprocess.run(
+                    [sys.executable, "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider"],
+                    cwd=ws,
+                    capture_output=True,
+                    text=True,
+                    timeout=spec.timeout_seconds,
+                )
+                return SandboxResult(
+                    status="PASSED" if proc.returncode == 0 else "FAILED",
+                    exit_code=proc.returncode,
+                    passed_count=1 if proc.returncode == 0 else 0,
+                    failed_count=0 if proc.returncode == 0 else 1,
+                    stdout=proc.stdout,
+                    stderr=proc.stderr,
+                    executed_in_container=True,
+                    cleanup_verified=True,
+                    backend=self.name,
+                )
+
+    with patch("src.sandbox.backends.select_sandbox_backend", return_value=_LocalTestSandboxBackend()):
+        res = run_integration_check(repo, [{"path": "app.py", "patched_code": "def f(): return 2\n"}])
     assert res["tests_passed"] is True
+    assert res["executed_in_sandbox"] is True
     assert res["conflicts"] == []
 
 

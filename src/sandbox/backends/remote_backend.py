@@ -112,6 +112,7 @@ class RemoteBackend(SandboxBackend):
         payload = {
             "target_relpath": target_rel,
             "test_code": spec.test_code,
+            "sandbox_filename": spec.sandbox_filename,
             "files": files_payload,
             "timeout_seconds": spec.timeout_seconds,
             "network": "none",

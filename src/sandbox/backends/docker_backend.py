@@ -103,6 +103,9 @@ def _materialize_sandbox_workspace(tmpdir: str, spec: SandboxSpec) -> tuple[str,
         pyproject_file.write_text("[tool.pytest.ini_options]\npythonpath = [\".\"]\n", encoding="utf-8")
 
     module_dotted = eff_target_rel[:-3].replace("/", ".") if eff_target_rel.endswith(".py") else os.path.splitext(os.path.basename(eff_target_rel))[0]
+    if spec.sandbox_filename == "__REPO_PYTEST__" and not (spec.test_code or "").strip():
+        return "", module_dotted
+
     base_mod = os.path.splitext(os.path.basename(eff_target_rel))[0]
     if wrap_pkg and base_mod.isidentifier() and base_mod not in pkg_modules:
         pkg_modules.append(base_mod)
@@ -185,7 +188,7 @@ class DockerBackend(SandboxBackend):
                 security_profile=dict(runner.SANDBOX_SECURITY_PROFILE),
             )
 
-        if not spec.test_code or not spec.test_code.strip():
+        if spec.sandbox_filename != "__REPO_PYTEST__" and (not spec.test_code or not spec.test_code.strip()):
             return SandboxResult(
                 status="ERROR",
                 stderr="No test code provided for sandbox execution",
@@ -224,13 +227,21 @@ class DockerBackend(SandboxBackend):
                 "--cpus", settings.sandbox_cpu_limit,
                 "--pids-limit", "64",
                 "--user", "1000:1000",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
                 "--read-only",
                 "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
                 "-e", "PYTHONPATH=/sandbox",
-                "-v", f"{mount_path}:/sandbox:rw",
+                "-e", "PYTHONDONTWRITEBYTECODE=1",
+                "-e", "HOME=/tmp",
+                "-v", f"{mount_path}:/sandbox:ro",
                 "-w", "/sandbox",
                 runner.SANDBOX_IMAGE,
-                "pytest", test_filename, "-v", "--tb=short", "-o", "cache_dir=/tmp/.pytest_cache",
+                *(
+                    ["pytest", test_filename, "-v", "--tb=short", "-p", "no:cacheprovider"]
+                    if test_filename
+                    else ["pytest", "-q", "--tb=short", "-p", "no:cacheprovider"]
+                ),
             ]
 
             container_started = False

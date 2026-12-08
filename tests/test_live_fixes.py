@@ -83,6 +83,7 @@ def test_task3_groq_limits_retry_after_and_400_fallback(monkeypatch):
     assert out == '{"ok": true}'
     assert seen_models == ["llama-3.1-8b-instant"]
     assert "qwen/qwen3.8-27b" in get_throttle_stats()["skipped_models"]
+    get_settings.cache_clear()
 
     # 2. 429 with Retry-After waits & retries, then 400 json_validate_failed retries without response_format
     reset_throttle_stats()

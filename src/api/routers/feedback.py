@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from src.api.schemas import FeedbackRequest, FeedbackResponse
+from src.api.services.auth_service import get_tenant_id
 from src.retrieval.hard_negative_store import HardNegativeStore
 from src.db.session import get_db
 from src.db import crud
@@ -17,16 +18,17 @@ router = APIRouter(tags=["Feedback & HITL"])
 
 
 @router.post("/feedback", response_model=FeedbackResponse)
-async def submit_feedback(
+def submit_feedback(
     request: FeedbackRequest,
     db: Session = Depends(get_db),
+    tenant_id: str = Depends(get_tenant_id),
 ) -> FeedbackResponse:
     """
-    Log user Accept/Reject feedback on retrieved code chunks into ChromaDB and Enterprise Relational DB.
+    Log user Accept/Reject feedback on retrieved code chunks into tenant-scoped stores.
     """
     try:
         # 1. Record into vector hard-negatives store
-        store = HardNegativeStore()
+        store = HardNegativeStore(tenant_id=tenant_id)
         event = store.record_feedback(
             query=request.query,
             chunk_id=request.chunk_id,
@@ -45,6 +47,7 @@ async def submit_feedback(
             code_snippet=request.code_snippet,
             feedback_type=event.feedback_type.value,
             user_comment=request.user_comment,
+            tenant_id=tenant_id,
         )
 
         return FeedbackResponse(

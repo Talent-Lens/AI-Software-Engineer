@@ -4,9 +4,11 @@ from __future__ import annotations
 from typing import Any, Dict, List
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from src.api.services.auth_service import get_tenant_id
+from src.api.services.path_guard import resolve_safe_workspace_path
 from src.orchestrator.job_store import JobStore
 from src.orchestrator.repo_analyzer import run_integration_check
 
@@ -20,7 +22,7 @@ class IntegrationCheckRequest(BaseModel):
 
 
 @router.get("/jobs/{job_id}")
-async def get_job_status(
+def get_job_status(
     job_id: str,
     tenant_id: str = Depends(get_tenant_id),
 ) -> Dict[str, Any]:
@@ -32,7 +34,7 @@ async def get_job_status(
 
 
 @router.post("/jobs/{job_id}/cancel")
-async def cancel_job(
+def cancel_job(
     job_id: str,
     tenant_id: str = Depends(get_tenant_id),
 ) -> Dict[str, Any]:
@@ -49,8 +51,10 @@ async def integration_check_endpoint(
     tenant_id: str = Depends(get_tenant_id),
 ) -> Dict[str, Any]:
     _ = tenant_id
-    return run_integration_check(
-        repo_root=request.repo_root,
+    safe_root = resolve_safe_workspace_path(request.repo_root)
+    return await run_in_threadpool(
+        run_integration_check,
+        repo_root=safe_root,
         patches=request.patches,
         timeout_seconds=request.timeout_seconds,
     )

@@ -1,61 +1,29 @@
-"""SQLite-backed persistent job store and per-file result cache."""
+"""Unified persistent job store, event stream, and per-file result cache."""
 from __future__ import annotations
 
 import json
 import os
-import sqlite3
 import threading
 import time
 from typing import Any, Dict, List, Optional
 
-from src.config.settings import get_settings
+from sqlalchemy import text
+
+from src.db.models import AnalysisJob, FileResultCacheRecord, JobEventRecord
+from src.db.session import get_store_session_factory
 
 
 class JobStore:
-    """Thread-safe persistent store for repo analysis jobs and file result cache."""
+    """Thread-safe persistent store for analysis jobs, lifecycle events, and file result cache."""
 
     def __init__(self, db_path: str | None = None) -> None:
-        settings = get_settings()
-        self.db_path = db_path or settings.job_store_path
-        parent = os.path.dirname(os.path.abspath(self.db_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
+        resolved_path = db_path or os.getenv("JOB_STORE_PATH", "").strip() or None
+        self.db_path = resolved_path or "primary_db"
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._init_schema()
+        self._session_factory, self._local_engine = get_store_session_factory(resolved_path)
 
-    def _init_schema(self) -> None:
-        with self._lock:
-            cur = self._conn.cursor()
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS analysis_jobs (
-                    job_id TEXT PRIMARY KEY,
-                    tenant_id TEXT NOT NULL,
-                    repo_id TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    total_files INTEGER NOT NULL DEFAULT 0,
-                    completed_files INTEGER NOT NULL DEFAULT 0,
-                    cancelled INTEGER NOT NULL DEFAULT 0,
-                    partial_results_json TEXT NOT NULL DEFAULT '[]',
-                    final_report_json TEXT,
-                    error TEXT,
-                    created_at REAL NOT NULL,
-                    updated_at REAL NOT NULL
-                )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS file_result_cache (
-                    cache_key TEXT PRIMARY KEY,
-                    result_json TEXT NOT NULL,
-                    created_at REAL NOT NULL
-                )
-                """
-            )
-            self._conn.commit()
+    def _session(self):
+        return self._session_factory()
 
     def create_job(
         self,
@@ -66,15 +34,24 @@ class JobStore:
     ) -> Dict[str, Any]:
         now = time.time()
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO analysis_jobs
-                (job_id, tenant_id, repo_id, status, total_files, completed_files, cancelled, partial_results_json, created_at, updated_at)
-                VALUES (?, ?, ?, 'queued', ?, 0, 0, '[]', ?, ?)
-                """,
-                (job_id, tenant_id, repo_id, total_files, now, now),
-            )
-            self._conn.commit()
+            db = self._session()
+            try:
+                rec = AnalysisJob(
+                    job_id=job_id,
+                    tenant_id=tenant_id,
+                    repo_id=repo_id,
+                    status="queued",
+                    total_files=total_files,
+                    completed_files=0,
+                    cancelled=False,
+                    partial_results_json="[]",
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(rec)
+                db.commit()
+            finally:
+                db.close()
         return self.get_job(job_id) or {}
 
     def update_job_status(
@@ -87,132 +64,231 @@ class JobStore:
     ) -> None:
         now = time.time()
         with self._lock:
-            fields = ["status = ?", "updated_at = ?"]
-            params: list[Any] = [status, now]
-            if total_files is not None:
-                fields.append("total_files = ?")
-                params.append(total_files)
-            if error is not None:
-                fields.append("error = ?")
-                params.append(error)
-            if final_report is not None:
-                fields.append("final_report_json = ?")
-                params.append(json.dumps(final_report, default=str))
-            params.append(job_id)
-            self._conn.execute(
-                f"UPDATE analysis_jobs SET {', '.join(fields)} WHERE job_id = ?",
-                tuple(params),
-            )
-            self._conn.commit()
+            db = self._session()
+            try:
+                rec = db.query(AnalysisJob).filter(AnalysisJob.job_id == job_id).first()
+                if rec is None:
+                    return
+                rec.status = status
+                rec.updated_at = now
+                if total_files is not None:
+                    rec.total_files = total_files
+                if error is not None:
+                    rec.error = error
+                if final_report is not None:
+                    rec.final_report_json = json.dumps(final_report, default=str)
+                db.commit()
+            finally:
+                db.close()
 
     def append_partial_result(self, job_id: str, file_result: Dict[str, Any]) -> None:
         now = time.time()
         with self._lock:
-            row = self._conn.execute(
-                "SELECT partial_results_json, completed_files FROM analysis_jobs WHERE job_id = ?",
-                (job_id,),
-            ).fetchone()
-            if row is None:
-                return
-            partials: List[Dict[str, Any]] = json.loads(row["partial_results_json"] or "[]")
-            partials.append(file_result)
-            completed = int(row["completed_files"] or 0) + 1
-            self._conn.execute(
-                """
-                UPDATE analysis_jobs
-                SET partial_results_json = ?, completed_files = ?, updated_at = ?
-                WHERE job_id = ?
-                """,
-                (json.dumps(partials, default=str), completed, now, job_id),
-            )
-            self._conn.commit()
+            db = self._session()
+            try:
+                rec = db.query(AnalysisJob).filter(AnalysisJob.job_id == job_id).first()
+                if rec is None:
+                    return
+                partials: List[Dict[str, Any]] = json.loads(rec.partial_results_json or "[]")
+                partials.append(file_result)
+                rec.partial_results_json = json.dumps(partials, default=str)
+                rec.completed_files = int(rec.completed_files or 0) + 1
+                rec.updated_at = now
+                db.commit()
+            finally:
+                db.close()
 
     def cancel_job(self, job_id: str, tenant_id: str | None = None) -> bool:
         now = time.time()
         with self._lock:
-            if tenant_id is not None:
-                cur = self._conn.execute(
-                    "UPDATE analysis_jobs SET cancelled = 1, status = 'cancelled', updated_at = ? WHERE job_id = ? AND tenant_id = ?",
-                    (now, job_id, tenant_id),
-                )
-            else:
-                cur = self._conn.execute(
-                    "UPDATE analysis_jobs SET cancelled = 1, status = 'cancelled', updated_at = ? WHERE job_id = ?",
-                    (now, job_id),
-                )
-            self._conn.commit()
-            return cur.rowcount > 0
+            db = self._session()
+            try:
+                q = db.query(AnalysisJob).filter(AnalysisJob.job_id == job_id)
+                if tenant_id is not None:
+                    q = q.filter(AnalysisJob.tenant_id == tenant_id)
+                rec = q.first()
+                if rec is None:
+                    return False
+                rec.cancelled = True
+                rec.status = "cancelled"
+                rec.updated_at = now
+                db.commit()
+                return True
+            finally:
+                db.close()
 
     def is_cancelled(self, job_id: str) -> bool:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT cancelled FROM analysis_jobs WHERE job_id = ?",
-                (job_id,),
-            ).fetchone()
-            return bool(row and row["cancelled"])
+            db = self._session()
+            try:
+                rec = db.query(AnalysisJob).filter(AnalysisJob.job_id == job_id).first()
+                return bool(rec and rec.cancelled)
+            finally:
+                db.close()
+
+    def append_event(self, job_id: str, tenant_id: str, event: Dict[str, Any]) -> None:
+        """Persist a single pipeline lifecycle event for a job."""
+        now = time.time()
+        file_key = str(event.get("file") or "")
+        payload = json.dumps(event, default=str)
+        with self._lock:
+            db = self._session()
+            try:
+                db.add(
+                    JobEventRecord(
+                        job_id=job_id,
+                        tenant_id=tenant_id,
+                        file=file_key,
+                        event_json=payload,
+                        created_at=now,
+                    )
+                )
+                rec = db.query(AnalysisJob).filter(AnalysisJob.job_id == job_id).first()
+                if rec is not None:
+                    rec.updated_at = now
+                db.commit()
+            finally:
+                db.close()
+
+    def get_events(
+        self,
+        job_id: str,
+        tenant_id: str | None = None,
+        after_seq: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """Fetch persisted lifecycle events for `job_id`, optionally tenant-scoped."""
+        with self._lock:
+            db = self._session()
+            try:
+                q = db.query(JobEventRecord).filter(
+                    JobEventRecord.job_id == job_id,
+                    JobEventRecord.seq > after_seq,
+                )
+                if tenant_id is not None:
+                    q = q.filter(JobEventRecord.tenant_id == tenant_id)
+                rows = q.order_by(JobEventRecord.seq.asc()).all()
+            finally:
+                db.close()
+
+        events: List[Dict[str, Any]] = []
+        for r in rows:
+            try:
+                ev = json.loads(r.event_json)
+                if isinstance(ev, dict):
+                    ev["seq"] = r.seq
+                    events.append(ev)
+            except Exception:
+                continue
+        return events
 
     def get_job(self, job_id: str, tenant_id: str | None = None) -> Optional[Dict[str, Any]]:
         with self._lock:
-            if tenant_id:
-                row = self._conn.execute(
-                    "SELECT * FROM analysis_jobs WHERE job_id = ? AND tenant_id = ?",
-                    (job_id, tenant_id),
-                ).fetchone()
-            else:
-                row = self._conn.execute(
-                    "SELECT * FROM analysis_jobs WHERE job_id = ?",
-                    (job_id,),
-                ).fetchone()
-        if row is None:
-            return None
-        return {
-            "job_id": row["job_id"],
-            "tenant_id": row["tenant_id"],
-            "repo_id": row["repo_id"],
-            "status": row["status"],
-            "total_files": row["total_files"],
-            "completed_files": row["completed_files"],
-            "cancelled": bool(row["cancelled"]),
-            "partial_results": json.loads(row["partial_results_json"] or "[]"),
-            "final_report": json.loads(row["final_report_json"]) if row["final_report_json"] else None,
-            "error": row["error"],
-            "created_at": row["created_at"],
-            "updated_at": row["updated_at"],
-        }
+            db = self._session()
+            try:
+                q = db.query(AnalysisJob).filter(AnalysisJob.job_id == job_id)
+                if tenant_id:
+                    q = q.filter(AnalysisJob.tenant_id == tenant_id)
+                row = q.first()
+                if row is None:
+                    return None
+                data = {
+                    "job_id": row.job_id,
+                    "tenant_id": row.tenant_id,
+                    "repo_id": row.repo_id,
+                    "status": row.status,
+                    "total_files": row.total_files,
+                    "completed_files": row.completed_files,
+                    "cancelled": bool(row.cancelled),
+                    "partial_results": json.loads(row.partial_results_json or "[]"),
+                    "final_report": json.loads(row.final_report_json) if row.final_report_json else None,
+                    "error": row.error,
+                    "created_at": row.created_at,
+                    "updated_at": row.updated_at,
+                }
+            finally:
+                db.close()
+        data["events"] = self.get_events(job_id, tenant_id=tenant_id)
+        return data
+
+    def recover_orphaned_jobs(self) -> int:
+        """Mark any jobs left in `running`/`queued` after an unclean process restart as `failed`."""
+        now = time.time()
+        with self._lock:
+            db = self._session()
+            try:
+                stuck = (
+                    db.query(AnalysisJob)
+                    .filter(AnalysisJob.status.in_(["running", "queued"]))
+                    .all()
+                )
+                count = 0
+                for job in stuck:
+                    job.status = "failed"
+                    job.error = job.error or "Job interrupted by server restart."
+                    job.updated_at = now
+                    count += 1
+                if count:
+                    db.commit()
+                return count
+            finally:
+                db.close()
 
     def get_cached_file_result(self, cache_key: str) -> Optional[Dict[str, Any]]:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT result_json FROM file_result_cache WHERE cache_key = ?",
-                (cache_key,),
-            ).fetchone()
-        if row is None:
-            return None
-        try:
-            return json.loads(row["result_json"])
-        except Exception:
-            return None
+            db = self._session()
+            try:
+                row = (
+                    db.query(FileResultCacheRecord)
+                    .filter(FileResultCacheRecord.cache_key == cache_key)
+                    .first()
+                )
+                if row is None:
+                    return None
+                return json.loads(row.result_json)
+            except Exception:
+                return None
+            finally:
+                db.close()
 
     def set_cached_file_result(self, cache_key: str, result: Dict[str, Any]) -> None:
         now = time.time()
+        payload = json.dumps(result, default=str)
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT OR REPLACE INTO file_result_cache (cache_key, result_json, created_at)
-                VALUES (?, ?, ?)
-                """,
-                (cache_key, json.dumps(result, default=str), now),
-            )
-            self._conn.commit()
+            db = self._session()
+            try:
+                existing = (
+                    db.query(FileResultCacheRecord)
+                    .filter(FileResultCacheRecord.cache_key == cache_key)
+                    .first()
+                )
+                if existing:
+                    existing.result_json = payload
+                    existing.created_at = now
+                else:
+                    db.add(
+                        FileResultCacheRecord(
+                            cache_key=cache_key,
+                            result_json=payload,
+                            created_at=now,
+                        )
+                    )
+                db.commit()
+            finally:
+                db.close()
 
     def close(self) -> None:
-        with self._lock:
-            self._conn.close()
+        if self._local_engine is not None:
+            self._local_engine.dispose()
 
     def health_check(self) -> Dict[str, Any]:
         try:
             with self._lock:
-                self._conn.execute("SELECT 1").fetchone()
-            return {"available": True, "backend": "sqlite", "path": self.db_path}
+                db = self._session()
+                try:
+                    db.execute(text("SELECT 1")).fetchone()
+                    dialect = db.bind.dialect.name if db.bind is not None else "sql"
+                finally:
+                    db.close()
+            return {"available": True, "backend": dialect, "path": self.db_path}
         except Exception as err:
-            return {"available": False, "backend": "sqlite", "reason": str(err)}
+            return {"available": False, "backend": "sql", "reason": str(err)}

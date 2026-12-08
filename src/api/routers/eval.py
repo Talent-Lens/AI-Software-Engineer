@@ -6,9 +6,12 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from src.api.schemas import EvalRequest, EvalResponse
+from src.api.services.auth_service import get_tenant_id
+from src.api.services.path_guard import resolve_safe_workspace_path
 from src.eval.eval_runner import RAGTriadEvalRunner
 from src.db.session import get_db
 from src.db import crud
@@ -21,6 +24,7 @@ router = APIRouter(tags=["Evaluation Suite"])
 async def run_eval_suite(
     request: EvalRequest,
     db: Session = Depends(get_db),
+    tenant_id: str = Depends(get_tenant_id),
 ) -> EvalResponse:
     """
     Run RAG Triad Evaluation Suite (Context Recall, Context Precision, Faithfulness, MRR, Hits@K)
@@ -29,9 +33,10 @@ async def run_eval_suite(
     try:
         runner = RAGTriadEvalRunner()
         if request.test_cases_file:
-            report = runner.run_eval(test_cases_path=request.test_cases_file)
+            safe_cases = str(resolve_safe_workspace_path(request.test_cases_file))
+            report = await run_in_threadpool(runner.run_eval, test_cases_path=safe_cases)
         else:
-            report = runner.run_eval()
+            report = await run_in_threadpool(runner.run_eval)
 
         results_list = [r.to_dict() for r in report.results]
 
@@ -51,6 +56,7 @@ async def run_eval_suite(
                 hits_at_5_rate=report.hits_at_5_rate,
                 hits_at_10_rate=report.hits_at_10_rate,
                 results_summary=results_list,
+                tenant_id=tenant_id,
             )
         except Exception as db_err:
             logger.warning("Failed to persist eval experiment to database: %s", db_err)

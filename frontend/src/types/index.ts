@@ -91,6 +91,7 @@ export interface BackendAnalysisResult {
   context_reason?: string;
   sandbox_status?: string;
   sandbox_reason?: string;
+  repo_id?: string;
 }
 
 export interface CodeFile {
@@ -126,6 +127,7 @@ export interface CodeFile {
   sandboxReason?: string;
   analysisMode?: string;
   staticOnlyReason?: string;
+  repoId?: string;
 }
 
 export type GraphNodeStatus = 'idle' | 'running' | 'success' | 'error';
@@ -142,6 +144,65 @@ export interface GraphNode {
   logs?: string[];
 }
 
+export type LiveNodeStatus = 'pending' | 'running' | 'done' | 'skipped' | 'failed' | 'retrying';
+
+export interface PipelineNodeSpec {
+  id: string;
+  label: string;
+  description: string;
+  order: number;
+  conditional: boolean;
+  max_attempts?: number;
+}
+
+export interface PipelineSpec {
+  version: string;
+  node_count: number;
+  max_review_attempts?: number;
+  max_test_attempts?: number;
+  max_repair_attempts?: number;
+  nodes: PipelineNodeSpec[];
+}
+
+export interface PipelineEvent {
+  seq?: number;
+  event_type: string;
+  run_id: string;
+  job_id?: string | null;
+  tenant_id?: string;
+  file: string;
+  node?: string | null;
+  timestamp: string;
+  duration_ms?: number;
+  summary?: string;
+  reason?: string;
+  attempt?: number;
+  max_attempts?: number;
+  metadata?: Record<string, any>;
+}
+
+export interface FileNodeProgress {
+  status: LiveNodeStatus;
+  durationMs?: number;
+  summary?: string;
+  reason?: string;
+  attempt?: number;
+  maxAttempts?: number;
+  metadata?: Record<string, any>;
+}
+
+export interface FileProgressState {
+  file: string;
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'static-only' | 'cached';
+  activeNodeId?: string | null;
+  repairAttempt: number;
+  maxRepairAttempts: number;
+  staticOnlyReason?: string;
+  throttleMessage?: string;
+  nodes: Record<string, FileNodeProgress>;
+  events: PipelineEvent[];
+}
+
 export interface PipelineExecutionState {
   isExecuting: boolean;
   activeNodeId: string | null;
@@ -150,6 +211,14 @@ export interface PipelineExecutionState {
   traceId?: string;
   startTime?: string;
   endTime?: string;
+  spec?: PipelineSpec | null;
+  specError?: string | null;
+  events?: PipelineEvent[];
+  fileProgressMap?: Record<string, FileProgressState>;
+  activeFile?: string;
+  jobId?: string | null;
+  jobStatus?: 'idle' | 'running' | 'completed' | 'failed' | 'cancelled';
+  errorMessage?: string | null;
 }
 
 export interface RAGTriadMetrics {

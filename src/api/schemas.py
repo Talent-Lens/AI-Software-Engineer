@@ -25,6 +25,8 @@ class AnalyzeRequest(BaseModel):
     query: Optional[str] = Field(None, description="Optional custom query or instructions for analysis")
     code: Optional[str] = Field(None, description="Optional inline source code for uploaded/pasted/remote files")
     language: Optional[str] = Field(None, description="Optional language hint for inline source code")
+    repo_id: Optional[str] = Field(None, description="Optional registered repository ID for RAG context retrieval")
+    model: Optional[str] = Field(None, description="Optional preferred LLM model identifier")
 
 
 class AnalyzeResponse(BaseModel):

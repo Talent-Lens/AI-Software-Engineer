@@ -275,22 +275,23 @@ export const QuickTourModal: React.FC<QuickTourModalProps> = ({
             <div className="space-y-3 animate-fadeIn">
               <div className="flex items-center justify-between">
                 <p className="text-[11px] text-[#94a3b8] leading-relaxed">
-                  CodeGuardian coordinates a 7-agent verification Directed Acyclic Graph (DAG) before proposing any patch:
+                  CodeGuardian coordinates an 8-node LangGraph verification and repair pipeline before proposing any patch:
                 </p>
                 <span className="text-[10px] bg-indigo-500/10 text-indigo-300 font-semibold px-2 py-0.5 rounded-full border border-indigo-500/20 flex-shrink-0">
-                  7 Active Nodes
+                  8 Active Nodes
                 </span>
               </div>
 
               <div className="space-y-2 max-h-[48vh] overflow-y-auto pr-1">
                 {[
-                  { title: 'Retrieval Agent', desc: 'Retrieves relevant repository context and symbols for analysis.' },
-                  { title: 'AST Bug Detector', desc: 'Builds Tree-Sitter syntax trees and scans code for bugs.' },
-                  { title: 'Syntax Verifier', desc: 'Validates proposed fixes for syntactic correctness.' },
-                  { title: 'SAST Security Auditor', desc: 'Scans for OWASP Top 10 risks and security vulnerabilities.' },
-                  { title: 'Line Grounding Verifier', desc: 'Confirms line numbers and grounding accuracy of suggested fixes.' },
-                  { title: 'Pytest Test Sandbox', desc: 'Executes unit tests in an isolated subprocess to confirm fix correctness.' },
-                  { title: 'Docstring Auto-Verifier', desc: 'Validates and generates accurate docstrings for changes.' },
+                  { title: 'Context', desc: 'Resolve imports + retrieve repo context.' },
+                  { title: 'Detect', desc: 'Find bugs, cite exact lines.' },
+                  { title: 'Review', desc: 'Validate citations and patch (approved / rejected / unreviewed).' },
+                  { title: 'Security', desc: 'SAST + patched-file scan.' },
+                  { title: 'Generate Tests', desc: 'Generate targeted pytest suite for original code.' },
+                  { title: 'Sandbox', desc: 'Original vs patched in isolated container.' },
+                  { title: 'Analyze Results', desc: 'Classify outcome.' },
+                  { title: 'Prepare Repair', desc: 'Conditional loop back to Detect, max 2.' },
                 ].map((step, i) => (
                   <div key={i} className="p-3 rounded-2xl bg-[#11131c] border border-[#232638] flex items-start space-x-3 hover:border-[#2f354d] transition-colors">
                     <div className="w-6 h-6 rounded-full bg-indigo-500/10 border border-indigo-500/30 text-indigo-300 flex items-center justify-center text-[10px] font-bold mt-0.5 flex-shrink-0">

@@ -186,19 +186,22 @@ class DocstringAgent:
 
     def __init__(
         self,
-        model: str = "qwen-2.5-coder-32b",
+        model: str | None = None,
         provider: str = "auto",
         llm_client: Any | None = None,
         timeout: int = 60,
     ) -> None:
-        self.model = model
+        from src.config.settings import get_settings
+
+        settings = get_settings()
+        self.model = model or settings.effective_fast_model
         self.provider = provider
         self.llm_client = llm_client
         self.timeout = timeout
         self.groq_api_key = os.environ.get("GROQ_API_KEY", "")
 
     def _call_llm(self, prompt: str) -> str:
-        """Invokes configured LLM backend (Groq, Ollama, or Mock)."""
+        """Invokes configured LLM backend (Groq fast tier, Ollama, or Mock)."""
         if self.llm_client is not None:
             if hasattr(self.llm_client, "generate"):
                 return self.llm_client.generate(prompt)
@@ -207,31 +210,29 @@ class DocstringAgent:
 
         if (self.provider in ("groq", "auto")) and self.groq_api_key:
             try:
-                headers = {
-                    "Authorization": f"Bearer {self.groq_api_key}",
-                    "Content-Type": "application/json",
-                }
-                payload = {
-                    "model": self.model if "coder" in self.model else "qwen-2.5-coder-32b",
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.2,
-                }
-                resp = requests.post(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    headers=headers,
-                    json=payload,
-                    timeout=self.timeout,
+                from src.agents.llm_client import call_groq_chat
+
+                content = call_groq_chat(
+                    messages=[{"role": "user", "content": prompt}],
+                    groq_api_key=self.groq_api_key,
+                    requested_max_tokens=700,
+                    temperature=0.2,
+                    timeout=float(self.timeout),
+                    task_tier="fast",
                 )
-                resp.raise_for_status()
-                return resp.json()["choices"][0]["message"]["content"]
+                if content:
+                    return content
             except Exception as err:
                 logger.warning("Groq API call failed: %s. Falling back to Ollama.", err)
 
         try:
+            from src.config.settings import get_settings
+
+            ollama_model = get_settings().ollama_model
             resp = requests.post(
-                "http://localhost:11434/api/chat",
+                f"{get_settings().ollama_base_url.rstrip('/')}/api/chat",
                 json={
-                    "model": "qwen2.5:3b" if self.model == "qwen-2.5-coder-32b" else self.model,
+                    "model": ollama_model,
                     "messages": [{"role": "user", "content": prompt}],
                     "stream": False,
                 },
@@ -370,7 +371,7 @@ Instructions:
         return updated_code
 
 
-def generate_docs(file_path: str, model: str = "qwen2.5:3b") -> AgentResponse:
+def generate_docs(file_path: str, model: str | None = None) -> AgentResponse:
     """
     Backward-compatible entry point for documentation agent.
     """

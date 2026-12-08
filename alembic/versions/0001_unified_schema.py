@@ -35,14 +35,17 @@ def upgrade() -> None:
         op.create_table(
             "users",
             sa.Column("id", sa.String(length=36), primary_key=True),
-            sa.Column("email", sa.String(length=255), nullable=False, unique=True),
+            sa.Column("email", sa.String(length=320), nullable=False, unique=True),
             sa.Column("username", sa.String(length=100), nullable=False, unique=True),
-            sa.Column("password_hash", sa.String(length=255), nullable=False),
-            sa.Column("display_name", sa.String(length=255), nullable=True),
-            sa.Column("role", sa.String(length=50), nullable=False, server_default="developer"),
+            sa.Column("display_name", sa.String(length=200), nullable=True),
+            sa.Column("hashed_password", sa.String(length=255), nullable=False),
+            sa.Column("avatar_url", sa.String(length=1024), nullable=True),
+            sa.Column("role", sa.String(length=20), nullable=False, server_default="user"),
             sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.true()),
-            sa.Column("created_at", sa.DateTime()),
-            sa.Column("last_login", sa.DateTime(), nullable=True),
+            sa.Column("is_verified", sa.Boolean(), nullable=False, server_default=sa.false()),
+            sa.Column("last_login_at", sa.DateTime(timezone=True), nullable=True),
+            sa.Column("created_at", sa.DateTime(timezone=True)),
+            sa.Column("updated_at", sa.DateTime(timezone=True)),
         )
 
     if "repositories" not in existing:
@@ -51,12 +54,16 @@ def upgrade() -> None:
             sa.Column("id", sa.String(length=36), primary_key=True),
             sa.Column("tenant_id", sa.String(length=128), nullable=False, server_default="default"),
             sa.Column("name", sa.String(length=255), nullable=False),
-            sa.Column("url", sa.String(length=512), nullable=True),
-            sa.Column("local_path", sa.String(length=512), nullable=True),
+            sa.Column("owner", sa.String(length=255), nullable=True),
+            sa.Column("url", sa.String(length=1024), nullable=True),
+            sa.Column("default_branch", sa.String(length=100), server_default="main"),
+            sa.Column("primary_language", sa.String(length=50), nullable=True),
             sa.Column("total_files", sa.Integer(), server_default="0"),
             sa.Column("total_chunks", sa.Integer(), server_default="0"),
-            sa.Column("last_indexed_at", sa.DateTime()),
-            sa.Column("created_at", sa.DateTime()),
+            sa.Column("last_indexed_at", sa.DateTime(timezone=True), nullable=True),
+            sa.Column("metadata_json", sa.JSON()),
+            sa.Column("created_at", sa.DateTime(timezone=True)),
+            sa.Column("updated_at", sa.DateTime(timezone=True)),
         )
 
     if "analysis_runs" not in existing:
@@ -64,19 +71,19 @@ def upgrade() -> None:
             "analysis_runs",
             sa.Column("id", sa.String(length=36), primary_key=True),
             sa.Column("tenant_id", sa.String(length=128), nullable=False, server_default="default"),
-            sa.Column("repo_id", sa.String(length=36), sa.ForeignKey("repositories.id"), nullable=True),
-            sa.Column("filepath", sa.String(length=512), nullable=False),
-            sa.Column("status", sa.String(length=50), nullable=False),
+            sa.Column("repo_id", sa.String(length=36), sa.ForeignKey("repositories.id", ondelete="SET NULL"), nullable=True),
+            sa.Column("filepath", sa.String(length=1024), nullable=False),
+            sa.Column("status", sa.String(length=50), server_default="completed"),
             sa.Column("attempts", sa.Integer(), server_default="1"),
             sa.Column("duration_ms", sa.Float(), server_default="0"),
             sa.Column("has_vulnerabilities", sa.Boolean(), server_default=sa.false()),
             sa.Column("has_bugs", sa.Boolean(), server_default=sa.false()),
-            sa.Column("agent_response_json", sa.JSON()),
-            sa.Column("review_json", sa.JSON()),
-            sa.Column("security_response_json", sa.JSON()),
+            sa.Column("agent_response", sa.JSON()),
+            sa.Column("review", sa.JSON()),
+            sa.Column("security_response", sa.JSON()),
             sa.Column("patch_diff", sa.Text(), nullable=True),
             sa.Column("summary", sa.Text(), nullable=True),
-            sa.Column("created_at", sa.DateTime()),
+            sa.Column("created_at", sa.DateTime(timezone=True)),
         )
 
     if "eval_experiments" not in existing:
@@ -84,8 +91,8 @@ def upgrade() -> None:
             "eval_experiments",
             sa.Column("id", sa.String(length=36), primary_key=True),
             sa.Column("tenant_id", sa.String(length=128), nullable=False, server_default="default"),
-            sa.Column("experiment_name", sa.String(length=255), nullable=False),
-            sa.Column("test_cases_file", sa.String(length=512), nullable=True),
+            sa.Column("experiment_name", sa.String(length=255), server_default="rag_triad_benchmark"),
+            sa.Column("test_cases_file", sa.String(length=1024), nullable=True),
             sa.Column("total_test_cases", sa.Integer(), server_default="0"),
             sa.Column("mean_context_recall", sa.Float(), server_default="0"),
             sa.Column("mean_context_precision", sa.Float(), server_default="0"),
@@ -95,8 +102,8 @@ def upgrade() -> None:
             sa.Column("hits_at_3_rate", sa.Float(), server_default="0"),
             sa.Column("hits_at_5_rate", sa.Float(), server_default="0"),
             sa.Column("hits_at_10_rate", sa.Float(), server_default="0"),
-            sa.Column("results_summary_json", sa.JSON()),
-            sa.Column("created_at", sa.DateTime()),
+            sa.Column("results_summary", sa.JSON()),
+            sa.Column("created_at", sa.DateTime(timezone=True)),
         )
 
     if "user_feedback" not in existing:
@@ -106,11 +113,11 @@ def upgrade() -> None:
             sa.Column("tenant_id", sa.String(length=128), nullable=False, server_default="default"),
             sa.Column("query", sa.Text(), nullable=False),
             sa.Column("chunk_id", sa.String(length=255), nullable=False),
-            sa.Column("file_path", sa.String(length=512), nullable=False),
-            sa.Column("code_snippet", sa.Text(), nullable=False),
+            sa.Column("file_path", sa.String(length=1024), nullable=False),
+            sa.Column("code_snippet", sa.Text(), nullable=True),
             sa.Column("feedback_type", sa.String(length=20), nullable=False),
             sa.Column("user_comment", sa.Text(), nullable=True),
-            sa.Column("created_at", sa.DateTime()),
+            sa.Column("created_at", sa.DateTime(timezone=True)),
         )
 
     if "audit_logs" not in existing:
@@ -119,24 +126,25 @@ def upgrade() -> None:
             sa.Column("id", sa.String(length=36), primary_key=True),
             sa.Column("tenant_id", sa.String(length=128), nullable=False, server_default="default"),
             sa.Column("action", sa.String(length=100), nullable=False),
-            sa.Column("target", sa.String(length=512), nullable=False),
             sa.Column("actor", sa.String(length=100), server_default="system"),
-            sa.Column("details_json", sa.JSON()),
-            sa.Column("created_at", sa.DateTime()),
+            sa.Column("entity_type", sa.String(length=50), nullable=True),
+            sa.Column("entity_id", sa.String(length=36), nullable=True),
+            sa.Column("details", sa.JSON()),
+            sa.Column("created_at", sa.DateTime(timezone=True)),
         )
 
     if "github_installations" not in existing:
         op.create_table(
             "github_installations",
             sa.Column("id", sa.String(length=36), primary_key=True),
-            sa.Column("user_id", sa.String(length=36), sa.ForeignKey("users.id"), nullable=False),
-            sa.Column("installation_id", sa.Integer(), nullable=False, unique=True),
-            sa.Column("account_login", sa.String(length=255), nullable=False),
-            sa.Column("account_avatar_url", sa.String(length=512), nullable=True),
+            sa.Column("user_id", sa.String(length=36), sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, unique=True),
+            sa.Column("installation_id", sa.Integer(), nullable=False),
+            sa.Column("account_login", sa.String(length=255), nullable=True),
+            sa.Column("account_avatar_url", sa.String(length=1024), nullable=True),
             sa.Column("account_type", sa.String(length=50), server_default="User"),
-            sa.Column("repository_selection", sa.String(length=50), server_default="all"),
-            sa.Column("created_at", sa.DateTime()),
-            sa.Column("updated_at", sa.DateTime()),
+            sa.Column("repository_selection", sa.String(length=50), server_default="selected"),
+            sa.Column("created_at", sa.DateTime(timezone=True)),
+            sa.Column("updated_at", sa.DateTime(timezone=True)),
         )
 
     if "analysis_jobs" not in existing:

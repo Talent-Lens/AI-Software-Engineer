@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { startAnalyzeJob, fetchJobStatus } from '../api';
+import { registerUser, startAnalyzeJob, fetchJobStatus } from '../api';
 
 describe('API authFetch & 401 single-flight refresh', () => {
   const originalFetch = globalThis.fetch;
@@ -65,5 +65,26 @@ describe('API authFetch & 401 single-flight refresh', () => {
     const sentBody = JSON.parse(String(startCall![1]?.body));
     expect(sentBody.repo_id).toBe('repo-42');
     expect(sentBody.model).toBe('openai/gpt-oss-120b');
+  });
+
+  it('formats array validation detail from HTTP 422 cleanly instead of [object Object]', async () => {
+    globalThis.fetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          detail: [
+            {
+              type: 'string_too_short',
+              loc: ['body', 'username'],
+              msg: 'String should have at least 3 characters',
+            },
+          ],
+        }),
+        { status: 422, headers: { 'Content-Type': 'application/json' } }
+      )
+    ) as any;
+
+    await expect(registerUser('a@b.com', 'p', 'Password123!')).rejects.toThrow(
+      'username: String should have at least 3 characters'
+    );
   });
 });

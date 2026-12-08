@@ -417,7 +417,11 @@ def get_user_by_email(db: Session, email: str) -> Optional[User]:
 
 
 def get_user_by_username(db: Session, username: str) -> Optional[User]:
-    return db.query(User).filter(User.username == username.strip()).first()
+    clean = username.strip()
+    exact = db.query(User).filter(User.username == clean).first()
+    if exact:
+        return exact
+    return db.query(User).filter(func.lower(User.username) == clean.lower()).first()
 
 
 def get_user_by_id(db: Session, user_id: str) -> Optional[User]:

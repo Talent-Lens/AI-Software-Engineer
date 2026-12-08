@@ -699,6 +699,27 @@ export async function authFetch(input: string, init: RequestInit = {}): Promise<
   });
 }
 
+function extractErrorMessage(errJson: any, fallback: string): string {
+  const detail = errJson?.detail;
+  if (!detail) return fallback;
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    const msgs = detail
+      .map((item: any) => {
+        if (typeof item === 'string') return item;
+        const field = Array.isArray(item?.loc) ? item.loc[item.loc.length - 1] : '';
+        const msg = item?.msg || JSON.stringify(item);
+        return field ? `${field}: ${msg}` : msg;
+      })
+      .filter(Boolean);
+    return msgs.length > 0 ? msgs.join('; ') : fallback;
+  }
+  if (typeof detail === 'object') {
+    return detail.message || detail.msg || JSON.stringify(detail);
+  }
+  return String(detail);
+}
+
 export async function registerUser(
   email: string,
   username: string,
@@ -718,7 +739,7 @@ export async function registerUser(
 
   if (!res.ok) {
     const errorJson = await res.json().catch(() => ({}));
-    throw new Error(errorJson.detail || 'Registration failed');
+    throw new Error(extractErrorMessage(errorJson, `Registration failed (HTTP ${res.status})`));
   }
 
   const data = await res.json();
@@ -739,7 +760,7 @@ export async function loginUser(
 
   if (!res.ok) {
     const errorJson = await res.json().catch(() => ({}));
-    throw new Error(errorJson.detail || 'Invalid login credentials');
+    throw new Error(extractErrorMessage(errorJson, `Invalid login credentials (HTTP ${res.status})`));
   }
 
   const data = await res.json();

@@ -2132,7 +2132,7 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
               <button
                 onClick={handleToggleChat}
                 className="absolute bottom-5 right-5 z-40 px-3.5 py-2.5 rounded-2xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-xl shadow-indigo-950/80 flex items-center space-x-2 border border-indigo-400/40 hover:scale-105 transition-all cursor-pointer animate-fadeIn"
-                title="Ask Questions About Code (Qwen-2.5 Coder 32B)"
+                title="Ask Questions About Code (AST-Grounded Q&A)"
               >
                 <MessageSquareCode className="w-4 h-4" />
                 <span>Ask Questions About Code</span>

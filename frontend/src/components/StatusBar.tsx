@@ -50,7 +50,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             title="Toggle Code Q&A Assistant"
           >
             <MessageSquareCode className="w-3 h-3 text-indigo-400" />
-            <span>Ask Qwen (32B)</span>
+            <span>Code Q&A</span>
           </button>
         )}
 

@@ -1806,8 +1806,30 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
                     <span className="text-[#94a3b8] font-medium">Original Code (Has Risks)</span>
                   </div>
                   <div className="flex items-center space-x-2">
-                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-500/80 ring-2 ring-emerald-500/20" />
-                    <span className="text-emerald-300 font-semibold">Verified Safe Fix</span>
+                    <span
+                      className={`w-2.5 h-2.5 rounded-full ring-2 ${
+                        currentFile.fixStatus === 'verified'
+                          ? 'bg-emerald-500/80 ring-emerald-500/20'
+                          : currentFile.patchStatus === 'applied' || currentFile.proposedFix !== currentFile.originalCode
+                          ? 'bg-amber-400/80 ring-amber-400/20'
+                          : 'bg-slate-500/80 ring-slate-500/20'
+                      }`}
+                    />
+                    <span
+                      className={`font-semibold ${
+                        currentFile.fixStatus === 'verified'
+                          ? 'text-emerald-300'
+                          : currentFile.patchStatus === 'applied' || currentFile.proposedFix !== currentFile.originalCode
+                          ? 'text-amber-300'
+                          : 'text-[#94a3b8]'
+                      }`}
+                    >
+                      {currentFile.fixStatus === 'verified'
+                        ? 'Verified Safe Fix'
+                        : currentFile.patchStatus === 'applied' || currentFile.proposedFix !== currentFile.originalCode
+                        ? 'Proposed Patch (Unverified)'
+                        : 'Current Code (No Patch)'}
+                    </span>
                   </div>
                 </div>
 

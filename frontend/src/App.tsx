@@ -467,6 +467,11 @@ export const App: React.FC = () => {
       };
       const updatedFile: CodeFile = {
         ...fileToAnalyze,
+        proposedFix: fileToAnalyze.originalCode,
+        patchStatus: 'failed',
+        fixStatus: 'unverified',
+        sandboxStatus: 'unavailable',
+        sandboxReason: errMsg,
         sandboxResults: errorSandbox,
         testAnalysis: errorAnalysis,
         pipelineStatus: 'failed',

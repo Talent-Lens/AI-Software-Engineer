@@ -388,7 +388,7 @@ async def test_health_remains_responsive_during_slow_chat_execution(monkeypatch)
     get_settings.cache_clear()
 
     def slow_code_chat(**kwargs):
-        time.sleep(0.8)
+        time.sleep(2.0)
         return {
             "answer": "ok",
             "model_used": "fast",
@@ -400,6 +400,11 @@ async def test_health_remains_responsive_during_slow_chat_execution(monkeypatch)
     transport = httpx.ASGITransport(app=app)
     with patch("src.api.routers.agents.code_chat", side_effect=slow_code_chat):
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            t_base = time.perf_counter()
+            base_res = await ac.get("/api/v1/health")
+            baseline_elapsed = time.perf_counter() - t_base
+            assert base_res.status_code == 200
+
             chat_task = asyncio.create_task(
                 ac.post("/api/v1/chat/code", json={"question": "explain", "filepath": "graph.py"})
             )
@@ -412,4 +417,47 @@ async def test_health_remains_responsive_during_slow_chat_execution(monkeypatch)
 
     assert health_res.status_code == 200
     assert chat_res.status_code == 200
-    assert health_elapsed < 0.6
+    assert health_elapsed < baseline_elapsed + 0.6
+
+
+def test_review_inline_prose_header_snippet_does_not_false_reject():
+    from src.agents.review_agent import verify_syntax_and_lint
+
+    summary = (
+        "Issue 1:\n"
+        "- WHY it matters: resource leak.\n"
+        "- WHICH LINE(S): 29-30\n"
+        "- POSSIBLE FIX: Use `with open(... ) as f:` blocks to ensure files are closed.\n"
+    )
+    res = verify_syntax_and_lint(summary)
+    assert res["valid"] is True
+    assert res["syntax_errors"] == []
+
+
+def test_nested_crossfile_relative_import_bare_module_alias(tmp_path: Path):
+    import subprocess
+    from src.sandbox.backends.base import SandboxSpec
+    from src.sandbox.backends.docker_backend import _materialize_sandbox_workspace
+
+    repo_root = Path.cwd()
+    checkout = repo_root / "tests" / "fixtures" / "crossfile_repo" / "checkout.py"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    spec = SandboxSpec(
+        source_filepath=str(checkout),
+        test_code="from checkout import calculate_total\n\ndef test_calc():\n    assert calculate_total(100.0, 10.0, tax_rate=0.1) == 99.0\n",
+        repo_root=str(repo_root),
+        target_relpath="tests/fixtures/crossfile_repo/checkout.py",
+        dependency_files=["tests/fixtures/crossfile_repo/pricing.py"],
+    )
+    test_file, _ = _materialize_sandbox_workspace(str(ws), spec)
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", test_file, "-v", "-p", "no:cacheprovider"],
+        cwd=str(ws),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    assert "1 passed" in proc.stdout

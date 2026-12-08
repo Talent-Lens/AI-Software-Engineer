@@ -19,6 +19,10 @@ from src.sandbox.backends.base import SandboxSpec
 
 
 def _ensure_test_user(email: str) -> User:
+    from src.db import session as db_session
+
+    if not db_session._PRIMARY_INITIALIZED:
+        db_session.init_db()
     db = SessionLocal()
     try:
         u = db.query(User).filter(User.email == email).first()
@@ -228,6 +232,7 @@ def test_2e_sandbox_unavailable_returns_unverified_and_completes(tmp_path: Path,
     get_settings.cache_clear()
     monkeypatch.setenv("SANDBOX_BACKEND", "auto")
     monkeypatch.setenv("SANDBOX_REMOTE_URL", "")
+    monkeypatch.setenv("E2B_API_KEY", "")
     src = tmp_path / "mod.py"
     src.write_text("def f(x):\n    return x + 1\n", encoding="utf-8")
 

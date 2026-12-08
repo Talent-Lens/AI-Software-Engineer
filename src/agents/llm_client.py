@@ -32,8 +32,8 @@ class GroqAuthError(RuntimeError):
 NON_CHAT_MODEL_PATTERNS = ("whisper", "orpheus", "prompt-guard", "safeguard")
 
 DEFAULT_GROQ_MODEL_LIMITS: Dict[str, Dict[str, int]] = {
-    "openai/gpt-oss-120b": {"tpm": 8000, "otpm": 8000, "max_output_tokens": 1500, "context_window": 131072},
-    "openai/gpt-oss-20b": {"tpm": 8000, "otpm": 8000, "max_output_tokens": 1500, "context_window": 131072},
+    "openai/gpt-oss-120b": {"tpm": 8000, "otpm": 8000, "max_output_tokens": 4096, "context_window": 131072},
+    "openai/gpt-oss-20b": {"tpm": 8000, "otpm": 8000, "max_output_tokens": 4096, "context_window": 131072},
     "qwen/qwen3.8-27b": {"tpm": 6000, "otpm": 1000, "max_output_tokens": 900, "context_window": 32768},
 }
 _FALLBACK_LIMIT = {"tpm": 8000, "otpm": 2000, "max_output_tokens": 1024, "context_window": 32768}

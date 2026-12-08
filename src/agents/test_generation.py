@@ -99,23 +99,23 @@ def _call_ollama_with_timeout(prompt: str, timeout: float = DEFAULT_LLM_TIMEOUT)
     return getattr(getattr(response, "message", None), "content", str(response))
 
 
-def _call_groq_for_tests(prompt: str, timeout: float = DEFAULT_LLM_TIMEOUT) -> str | None:
+def _call_groq_for_tests(prompt: str, timeout: float = DEFAULT_LLM_TIMEOUT, task_tier: str = "strong") -> str | None:
     from src.agents.llm_client import call_groq_chat
 
     res = call_groq_chat(
         messages=[{"role": "user", "content": prompt}],
-        requested_max_tokens=1200,
+        requested_max_tokens=3000,
         temperature=0.1,
         json_mode=False,
         timeout=timeout,
-        task_tier="strong",
+        task_tier=task_tier,
     )
     if res is None:
         raise RuntimeError("Groq API failed or rate-limited across all configured models")
     return res
 
 
-def _invoke_test_llm(prompt: str, timeout: float = DEFAULT_LLM_TIMEOUT) -> str:
+def _invoke_test_llm(prompt: str, timeout: float = DEFAULT_LLM_TIMEOUT, task_tier: str = "strong") -> str:
     """
     Calls Ollama (when reachable or mocked) with Groq fallback and strict timeouts.
     Raises RuntimeError if no LLM provider succeeds.
@@ -136,7 +136,7 @@ def _invoke_test_llm(prompt: str, timeout: float = DEFAULT_LLM_TIMEOUT) -> str:
     groq_key = (os.getenv("GROQ_API_KEY") or "").strip()
     if groq_key:
         try:
-            raw = _call_groq_for_tests(prompt, timeout=timeout)
+            raw = _call_groq_for_tests(prompt, timeout=timeout, task_tier=task_tier)
             if raw:
                 cleaned = _clean_code_output(raw)
                 if cleaned:
@@ -154,6 +154,7 @@ def generate_tests_for_function(
     func_name: str,
     context_notes: str = "",
     llm_call_tracker: dict[str, int] | None = None,
+    task_tier: str = "strong",
 ) -> str:
     """
     Tool: sends ONE original function's code (including its docstring/comments and name)
@@ -178,12 +179,15 @@ Function `{func_name}`:
 
 Important constraints:
 - Do NOT write placeholder imports like `from your_module import ...` or `import target`; `{func_name}` and sibling repository modules are available automatically in scope.
+- Keep tests concise without multi-line docstrings so output never truncates.
 - Return only valid Python test code using pytest conventions (test_ prefixed functions), no explanation text."""
 
     try:
         if llm_call_tracker is not None:
             llm_call_tracker["count"] = llm_call_tracker.get("count", 0) + 1
-        return _invoke_test_llm(prompt)
+        if task_tier == "strong":
+            return _invoke_test_llm(prompt)
+        return _invoke_test_llm(prompt, task_tier=task_tier)
     except Exception as e:
         if type(e).__name__ == "GroqAuthError":
             raise
@@ -498,6 +502,20 @@ def generate_test_suite_for_file(
             llm_call_tracker=llm_call_tracker,
         )
         is_valid, err_msg = validate_generated_test_code(generated)
+        if not is_valid and err_msg and "syntax error" in err_msg.lower() and not os.getenv("PYTEST_CURRENT_TEST"):
+            # Retry once via fast non-truncated tier if the primary reasoning output hit a syntax truncation
+            retry_generated = generate_tests_for_function(
+                func.code,
+                func.name,
+                context_notes=context_prefix,
+                llm_call_tracker=llm_call_tracker,
+                task_tier="fast",
+            )
+            retry_valid, _ = validate_generated_test_code(retry_generated)
+            if retry_valid:
+                generated = retry_generated
+                is_valid = True
+                err_msg = None
         per_function[func.name] = generated
         if not is_valid:
             generation_errors[func.name] = err_msg or "Invalid test code generated."

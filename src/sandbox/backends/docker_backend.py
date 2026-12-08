@@ -121,6 +121,14 @@ def _materialize_sandbox_workspace(tmpdir: str, spec: SandboxSpec) -> tuple[str,
         # Expose wrapped package siblings/target under bare names (e.g. `from checkout import ...`)
         for mod in pkg_modules:
             header += f"sys.modules.setdefault({mod!r}, importlib.import_module('_pkg.{mod}'))\n"
+    elif "." in module_dotted and base_mod.isidentifier():
+        # Expose nested module under its bare stem so relative imports (`from .pricing`) keep parent package
+        header += (
+            "try:\n"
+            f"    sys.modules.setdefault({base_mod!r}, importlib.import_module({module_dotted!r}))\n"
+            "except Exception:\n"
+            "    pass\n"
+        )
     if (
         base_mod.isidentifier()
         and f"import {base_mod}" not in spec.test_code

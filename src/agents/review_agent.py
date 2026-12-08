@@ -168,7 +168,15 @@ def verify_syntax_and_lint(text: str) -> dict:
     syntax_errors = []
 
     for block in blocks:
-        res = validate_code_syntax(block["code"], block["language"])
+        code_to_check = block["code"]
+        res = validate_code_syntax(code_to_check, block["language"])
+        if (
+            not res["valid"]
+            and block["source"] == "possible_fix_inline"
+            and code_to_check.strip().endswith(":")
+        ):
+            # Prose mentions like `with open(...) as f:` lack a body line; validate as header block
+            res = validate_code_syntax(code_to_check.rstrip() + "\n    pass", block["language"])
         if not res["valid"]:
             location_info = ""
             if res.get("line"):

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import logging
+import threading
 from pathlib import Path
 from typing import Generator
 from dotenv import load_dotenv
@@ -207,6 +208,7 @@ def _migrate_tenant_columns(target_engine) -> None:
 
 
 _PRIMARY_INITIALIZED = False
+_PRIMARY_INIT_LOCK = threading.Lock()
 
 
 def init_db(target_engine=None) -> None:
@@ -236,7 +238,9 @@ def get_store_session_factory(db_path: str | None = None):
     """
     if not db_path:
         if not _PRIMARY_INITIALIZED:
-            init_db(engine)
+            with _PRIMARY_INIT_LOCK:
+                if not _PRIMARY_INITIALIZED:
+                    init_db(engine)
         return SessionLocal, None
 
     parent = os.path.dirname(os.path.abspath(db_path))

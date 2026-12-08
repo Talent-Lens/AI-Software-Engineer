@@ -30,6 +30,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy project source code into container
 COPY . .
 
+# Pre-download embedding & cross-encoder models into MODEL_CACHE_DIR for offline runtime
+ENV MODEL_CACHE_DIR=/app/model_cache
+ARG PRELOAD_MODELS=true
+RUN if [ "$PRELOAD_MODELS" = "true" ]; then python scripts/download_models.py || true; fi
+
 # Expose backend API port
 EXPOSE 8000
 

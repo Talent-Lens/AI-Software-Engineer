@@ -14,6 +14,8 @@ from typing import Any, Dict, List, Optional
 from fastapi import HTTPException, status
 from jose import jwt, JWTError
 
+from src.api.services.auth_service import AUTH_ALGO, get_auth_secret
+
 logger = logging.getLogger("ai_engineer.api.github_app")
 
 # Environment & Config
@@ -23,9 +25,6 @@ GITHUB_CLIENT_ID = os.getenv("GITHUB_CLIENT_ID", "")
 GITHUB_CLIENT_SECRET = os.getenv("GITHUB_CLIENT_SECRET", "")
 GITHUB_PRIVATE_KEY_PATH = os.getenv("GITHUB_PRIVATE_KEY_PATH", "./codeguardian.private-key.pem")
 FRONTEND_BASE_URL = os.getenv("FRONTEND_BASE_URL", "http://localhost:5173")
-
-AUTH_SECRET = os.getenv("JWT_SECRET_KEY", "fallback-secret-key-3029482934-development-only")
-AUTH_ALGO = "HS256"
 
 # In-memory token cache: {installation_id: (token, expiry_timestamp)}
 _TOKEN_CACHE: Dict[int, tuple[str, float]] = {}
@@ -231,7 +230,7 @@ def create_github_connect_url(user_id: str) -> str:
         "exp": expires,
         "iat": datetime.now(timezone.utc),
     }
-    state = jwt.encode(claims, AUTH_SECRET, algorithm=AUTH_ALGO)
+    state = jwt.encode(claims, get_auth_secret(), algorithm=AUTH_ALGO)
     
     # If app_slug is set, use direct App installation URL
     if app_slug:
@@ -254,7 +253,7 @@ def verify_github_state(state: str) -> str:
         detail="Invalid or expired GitHub authorization state. Please try connecting again.",
     )
     try:
-        decoded = jwt.decode(state, AUTH_SECRET, algorithms=[AUTH_ALGO])
+        decoded = jwt.decode(state, get_auth_secret(), algorithms=[AUTH_ALGO])
         if decoded.get("type") != "github_state" or not decoded.get("sub"):
             raise unauthorized_exc
         return str(decoded["sub"])

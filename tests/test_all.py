@@ -7,6 +7,7 @@ import os
 import tempfile
 import unittest
 from unittest.mock import patch
+import pytest
 
 from src.schema import Chunk, RetrievalResult, AgentResponse
 from src.indexing.chunker import chunk_file
@@ -20,9 +21,19 @@ from src.agents.review_agent import (
     verify_syntax_and_lint,
 )
 from src.agents.test_generation import get_function_chunks, analyze_and_generate
-from src.sandbox.runner import execute_tests_in_sandbox
+from src.sandbox.runner import execute_tests_in_sandbox, check_docker_available
 from src.retrieval.rag import build_prompt, retrieve_context
 from graph import run_pipeline
+
+
+def _docker_daemon_available() -> bool:
+    if os.environ.get("ENABLE_SANDBOX", "true").strip().lower() in ("false", "0", "no"):
+        return False
+    try:
+        check_docker_available()
+        return True
+    except Exception:
+        return False
 
 
 class TestSchema(unittest.TestCase):
@@ -105,7 +116,8 @@ class TestBugDetection(unittest.TestCase):
 
 
 class TestReviewAgent(unittest.TestCase):
-    def test_review_approved(self):
+    @patch("src.agents.review_agent.LLMReviewVerifier.verify", return_value={"overall_verdict": "approve", "comments": "ok"})
+    def test_review_approved(self, _mock_verify):
         mock_response = {
             "summary": "Issue 1: foo[bare_except]\nWHY it matters: bad\nWHICH LINE(S): 4-5\nPOSSIBLE FIX: specify Exception",
             "details": {"raw_findings": "ISSUE 1:\n  type: bare_except\n  location: foo\n  lines: 4-5\n"},
@@ -237,6 +249,7 @@ class TestTestGeneration(unittest.TestCase):
         self.assertEqual(len(funcs), 1)
         self.assertEqual(funcs[0].name, "add")
 
+    @unittest.skipUnless(_docker_daemon_available(), "Docker daemon is unreachable; skipping live sandbox test.")
     def test_sandbox_passing_tests(self):
         source_code = "def add(a, b):\n    return a + b\n"
         with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
@@ -249,6 +262,7 @@ class TestTestGeneration(unittest.TestCase):
         self.assertEqual(res["exit_code"], 0)
         self.assertGreaterEqual(res["passed_count"], 1)
 
+    @unittest.skipUnless(_docker_daemon_available(), "Docker daemon is unreachable; skipping live sandbox test.")
     def test_sandbox_failing_tests(self):
         source_code = "def multiply(a, b):\n    return a * b\n"
         with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
@@ -261,6 +275,7 @@ class TestTestGeneration(unittest.TestCase):
         self.assertNotEqual(res["exit_code"], 0)
         self.assertIsNotNone(res["error_traceback"])
 
+    @unittest.skipUnless(_docker_daemon_available(), "Docker daemon is unreachable; skipping live sandbox test.")
     @patch("src.agents.test_generation.refine_failing_tests")
     @patch("src.agents.test_generation.generate_tests_for_function")
     def test_sandbox_self_correction_loop(self, mock_gen, mock_refine):

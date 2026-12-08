@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import logging
+import threading
 from pathlib import Path
 from typing import Generator
 from dotenv import load_dotenv
@@ -54,16 +55,42 @@ def get_benchmark_importer_db_url() -> str:
 DATABASE_URL = get_database_url()
 
 
-def create_active_engine(db_url: str):
-    """Create engine with SQLite fallback if remote DB is unreachable."""
+def _allow_sqlite_fallback() -> bool:
+    from src.config.settings import get_settings
+
+    raw = os.getenv("ALLOW_SQLITE_FALLBACK")
+    if raw is not None:
+        return raw.strip().lower() in ("1", "true", "yes")
+    return get_settings().effective_allow_sqlite_fallback
+
+
+def create_active_engine(db_url: str, allow_fallback: bool | None = None):
+    """
+    Create SQLAlchemy engine.
+    In production (or ALLOW_SQLITE_FALLBACK=false), a failing remote Postgres URL
+    raises immediately rather than silently splitting state onto local SQLite.
+    """
+    from sqlalchemy import event
+
     sqlite_opts = {"schema_translate_map": {"benchmark": None}}
     if db_url.startswith("sqlite"):
-        return create_engine(
+        eng = create_engine(
             db_url,
             connect_args={"check_same_thread": False},
             execution_options=sqlite_opts,
             echo=False,
         )
+
+        @event.listens_for(eng, "connect")
+        def _set_sqlite_wal(dbapi_conn, _conn_record):
+            try:
+                cur = dbapi_conn.cursor()
+                cur.execute("PRAGMA journal_mode=WAL")
+                cur.close()
+            except Exception:
+                pass
+
+        return eng
     try:
         remote_engine = create_engine(
             db_url,
@@ -80,8 +107,12 @@ def create_active_engine(db_url: str):
             pass
         return remote_engine
     except Exception as err:
+        can_fallback = _allow_sqlite_fallback() if allow_fallback is None else allow_fallback
+        if not can_fallback:
+            logger.error("Remote database connection failed (%s) and ALLOW_SQLITE_FALLBACK=false; failing fast.", err)
+            raise
         logger.warning(
-            "Remote database connection failed (%s). Falling back automatically to local SQLite.",
+            "Remote database connection failed (%s). Falling back to local SQLite (dev/test mode only).",
             err,
         )
         data_dir = Path("data")
@@ -155,18 +186,93 @@ def _migrate_benchmark_columns(target_engine) -> None:
         logger.debug("Benchmark column migration skipped or failed: %s", e)
 
 
+def _migrate_tenant_columns(target_engine) -> None:
+    """Safely add tenant_id column to core application tables if upgrading an existing DB."""
+    from sqlalchemy import inspect, text
+
+    tables = ("repositories", "analysis_runs", "eval_experiments", "user_feedback", "audit_logs")
+    try:
+        inspector = inspect(target_engine)
+        existing_tables = set(inspector.get_table_names())
+        with target_engine.begin() as conn:
+            for tbl in tables:
+                if tbl not in existing_tables:
+                    continue
+                cols = {c["name"] for c in inspector.get_columns(tbl)}
+                if "tenant_id" not in cols:
+                    conn.execute(
+                        text(f"ALTER TABLE {tbl} ADD COLUMN tenant_id VARCHAR(128) NOT NULL DEFAULT 'default'")
+                    )
+    except Exception as e:
+        logger.debug("Tenant column migration notice: %s", e)
+
+
+_PRIMARY_INITIALIZED = False
+_PRIMARY_INIT_LOCK = threading.Lock()
+
+
 def init_db(target_engine=None) -> None:
     """
     Initialize database schema (create all tables if they do not exist).
     """
+    global _PRIMARY_INITIALIZED
     from sqlalchemy import text
     active_engine = target_engine or engine
     logger.info("Initializing database tables on engine: %s", active_engine.url)
     if active_engine.dialect.name == "postgresql":
+        try:
+            with active_engine.connect() as conn:
+                row = conn.execute(
+                    text(
+                        "SELECT to_regclass('public.alembic_version'), "
+                        "to_regclass('public.users'), "
+                        "to_regclass('public.analysis_jobs'), "
+                        "to_regclass('public.managed_repositories'), "
+                        "to_regclass('benchmark.research_repos')"
+                    )
+                ).fetchone()
+                if row and all(r is not None for r in row):
+                    if active_engine is engine:
+                        _PRIMARY_INITIALIZED = True
+                    logger.info("PostgreSQL schema verified via Alembic; skipping redundant DDL checks.")
+                    return
+        except Exception:
+            pass
         with active_engine.begin() as conn:
             conn.execute(text("CREATE SCHEMA IF NOT EXISTS benchmark"))
     Base.metadata.create_all(bind=active_engine)
+    _migrate_tenant_columns(active_engine)
     _migrate_benchmark_columns(active_engine)
+    if active_engine is engine:
+        _PRIMARY_INITIALIZED = True
+
+
+def get_store_session_factory(db_path: str | None = None):
+    """
+    Return `(SessionFactory, local_engine_or_None)` for unified store classes.
+    When `db_path` is None, uses the primary `SessionLocal` (PostgreSQL in prod).
+    When `db_path` is explicitly provided (e.g. unit tests in tmp_path), creates an
+    isolated SQLite engine for that path with core tables initialized.
+    """
+    if not db_path:
+        if not _PRIMARY_INITIALIZED:
+            with _PRIMARY_INIT_LOCK:
+                if not _PRIMARY_INITIALIZED:
+                    init_db(engine)
+        return SessionLocal, None
+
+    parent = os.path.dirname(os.path.abspath(db_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    sqlite_url = f"sqlite:///{Path(db_path).resolve().as_posix()}"
+    local_engine = create_engine(
+        sqlite_url,
+        connect_args={"check_same_thread": False},
+        execution_options={"schema_translate_map": {"benchmark": None}},
+        echo=False,
+    )
+    Base.metadata.create_all(bind=local_engine)
+    return sessionmaker(autocommit=False, autoflush=False, bind=local_engine), local_engine
 
 
 def get_db() -> Generator[Session, None, None]:

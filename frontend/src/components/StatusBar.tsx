@@ -38,9 +38,27 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           <span>main</span>
         </div>
 
-        <div className="flex items-center space-x-1 text-emerald-400">
+        <div
+          className={`flex items-center space-x-1 ${
+            selectedFile.fixStatus === 'verified'
+              ? 'text-emerald-400'
+              : selectedFile.pipelineStatus === 'failed'
+              ? 'text-rose-400'
+              : 'text-amber-300'
+          }`}
+        >
           <Check className="w-3 h-3" />
-          <span>AST Verified (0 Errors)</span>
+          <span>
+            {isExecuting
+              ? 'Pipeline Running...'
+              : selectedFile.fixStatus === 'verified'
+              ? 'Sandbox Verified Fix'
+              : selectedFile.fixStatus === 'rejected'
+              ? 'Patch Rejected'
+              : selectedFile.pipelineStatus === 'failed'
+              ? 'Analysis Failed'
+              : 'Awaiting Verification'}
+          </span>
         </div>
 
         {onToggleChat && (
@@ -50,7 +68,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             title="Toggle Code Q&A Assistant"
           >
             <MessageSquareCode className="w-3 h-3 text-indigo-400" />
-            <span>Ask Qwen (32B)</span>
+            <span>Code Q&A</span>
           </button>
         )}
 
@@ -72,7 +90,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
 
         <div className="hidden md:flex items-center space-x-1 hover:text-white px-1 py-0.5 rounded cursor-pointer">
           <Database className="w-3 h-3 text-teal-400" />
-          <span>ChromaDB RRF</span>
+          <span>Hybrid GraphRAG</span>
         </div>
 
         <div className="flex items-center space-x-1 text-[#cbd5e1]">

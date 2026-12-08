@@ -7,6 +7,7 @@ source files using Tree-Sitter to extract semantically complete code chunks
 
 from __future__ import annotations
 import os
+import threading
 from typing import Optional
 
 from tree_sitter import Language, Parser, Node
@@ -16,7 +17,7 @@ from src.schema import Chunk
 # Tree-Sitter Language Parsers Setup
 # ---------------------------------------------------------------------------
 _LANGUAGES = {}
-_PARSERS = {}
+_THREAD_LOCAL = threading.local()
 
 try:
     import tree_sitter_python as tspython
@@ -53,10 +54,13 @@ except ImportError:
 def _get_parser_for_lang(lang_key: str) -> Optional[Parser]:
     if lang_key not in _LANGUAGES:
         return None
-    if lang_key not in _PARSERS:
-        parser = Parser(_LANGUAGES[lang_key])
-        _PARSERS[lang_key] = parser
-    return _PARSERS[lang_key]
+    parsers = getattr(_THREAD_LOCAL, "parsers", None)
+    if parsers is None:
+        parsers = {}
+        _THREAD_LOCAL.parsers = parsers
+    if lang_key not in parsers:
+        parsers[lang_key] = Parser(_LANGUAGES[lang_key])
+    return parsers[lang_key]
 
 
 # ---------------------------------------------------------------------------
@@ -340,4 +344,4 @@ def chunk_file(file_path: str) -> list[Chunk]:
     if not chunks:
         return _line_fallback_chunker(file_path, source, imports=file_imports)
 
-    return chunks
+    return chunks

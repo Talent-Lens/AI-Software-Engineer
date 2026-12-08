@@ -18,4 +18,3 @@ USER 1000:1000
 WORKDIR /sandbox
 
 CMD ["pytest", "-v"]
-

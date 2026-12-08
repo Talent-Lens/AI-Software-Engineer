@@ -100,8 +100,10 @@ export const Header: React.FC<HeaderProps> = ({
             onChange={(e) => setActiveModel(e.target.value)}
             className="bg-transparent text-white text-xs focus:outline-none cursor-pointer pr-1 font-medium"
           >
-            <option value="qwen-2.5-coder-32b" className="bg-[#181a26] text-white">Qwen-2.5 Coder (32B)</option>
-            <option value="deepseek-r1-7b" className="bg-[#181a26] text-white">DeepSeek-R1 (7B)</option>
+            <option value="auto" className="bg-[#181a26] text-white">Auto Tiered (Strong / Fast)</option>
+            <option value="openai/gpt-oss-120b" className="bg-[#181a26] text-white">GPT-OSS 120B (Strong Tier)</option>
+            <option value="openai/gpt-oss-20b" className="bg-[#181a26] text-white">GPT-OSS 20B (Fast Tier)</option>
+            <option value="qwen2.5:7b" className="bg-[#181a26] text-white">Qwen 2.5 (Local Ollama)</option>
             <option value="gemini-2.5-flash" className="bg-[#181a26] text-white">Gemini 2.5 Flash</option>
           </select>
         </div>

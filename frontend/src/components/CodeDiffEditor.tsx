@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import { CodeFile, PipelineExecutionState, GraphNode } from '../types';
 import { submitUserFeedback } from '../services/api';
+import { getSandboxDisplayInfo, formatContainerRunSummary } from '../utils/sandboxDisplay';
 
 interface CodeDiffEditorProps {
   selectedFile: CodeFile;
@@ -419,31 +420,55 @@ export const CodeDiffEditor: React.FC<CodeDiffEditorProps> = ({
               </div>
             </div>
 
-            {/* Section 3: Pytest Unit Sandbox Execution Card */}
-            <div className="p-4 border-b border-[#202030] space-y-2 bg-[#0d0d16]">
-              <div className="flex items-center justify-between text-xs font-mono font-bold">
-                <span className="flex items-center space-x-1.5 text-cyan-300">
-                  <TestTube2 className="w-3.5 h-3.5 text-cyan-400" />
-                  <span>Pytest Unit Sandbox</span>
-                </span>
-                <span className="text-[10px] bg-cyan-950/60 text-cyan-300 px-2 py-0.5 rounded-md border border-cyan-500/30 font-bold">
-                  3 / 3 Passed
-                </span>
-              </div>
-              <p className="text-[10px] text-[#787890] leading-relaxed">
-                Unit test suite compiled and executed live in isolated subprocess sandbox.
-              </p>
-              <div className="bg-[#07070e] p-2.5 rounded-xl border border-[#202030] space-y-1 font-mono text-[10px]">
-                <div className="flex items-center justify-between text-emerald-400">
-                  <span>test_execution</span>
-                  <span className="font-bold">PASSED [100%]</span>
+            {/* Section 3: Pytest Docker Sandbox Execution Card */}
+            {(() => {
+              const info = getSandboxDisplayInfo(selectedFile);
+              const sr = selectedFile.sandboxResults;
+              return (
+                <div className="p-4 border-b border-[#202030] space-y-2 bg-[#0d0d16]">
+                  <div className="flex items-center justify-between text-xs font-mono font-bold">
+                    <span className="flex items-center space-x-1.5 text-cyan-300">
+                      <TestTube2 className="w-3.5 h-3.5 text-cyan-400" />
+                      <span>Pytest Docker Sandbox</span>
+                    </span>
+                    <span
+                      className={`text-[10px] px-2 py-0.5 rounded-md border font-bold ${
+                        info.tone === 'emerald'
+                          ? 'bg-emerald-950/60 text-emerald-300 border-emerald-500/30'
+                          : info.tone === 'rose'
+                          ? 'bg-rose-950/60 text-rose-300 border-rose-500/30'
+                          : info.tone === 'amber'
+                          ? 'bg-amber-950/60 text-amber-300 border-amber-500/30'
+                          : 'bg-cyan-950/60 text-cyan-300 border-cyan-500/30'
+                      }`}
+                    >
+                      {info.badgeText}
+                    </span>
+                  </div>
+                  <p className="text-[10px] text-[#787890] leading-relaxed">{info.detailText}</p>
+                  <div className="bg-[#07070e] p-2.5 rounded-xl border border-[#202030] space-y-1 font-mono text-[10px]">
+                    <div className="flex items-center justify-between text-[#c2c2d6]">
+                      <span>Fix Status:</span>
+                      <span className="font-bold text-indigo-300">{info.fixStatusLabel}</span>
+                    </div>
+                    <div className="text-[#65657d] flex items-center justify-between">
+                      <span>Original:</span>
+                      <span className="text-teal-300 font-bold">
+                        {formatContainerRunSummary(selectedFile.sandboxResultsOriginal || sr)}
+                      </span>
+                    </div>
+                    <div className="text-[#65657d] flex items-center justify-between">
+                      <span>Patched:</span>
+                      <span className="text-teal-300 font-bold">
+                        {selectedFile.patchStatus === 'applied'
+                          ? formatContainerRunSummary(selectedFile.sandboxResultsPatched)
+                          : `Skipped (${selectedFile.patchStatus || 'no_fix_proposed'})`}
+                      </span>
+                    </div>
+                  </div>
                 </div>
-                <div className="text-[#65657d] flex items-center justify-between">
-                  <span>Subprocess Exit Code:</span>
-                  <span className="text-teal-300 font-bold">0 Clean</span>
-                </div>
-              </div>
-            </div>
+              );
+            })()}
 
             {/* Section 4: Docstring Accuracy */}
             <div className="p-4 bg-[#090910] mt-auto border-t border-[#202030] space-y-1">

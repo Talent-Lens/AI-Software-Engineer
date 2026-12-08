@@ -15,7 +15,7 @@ def test_eval_runner_unit_metrics():
     report = runner.run_eval()
     report_dict = report.to_dict()
 
-    assert report.total_test_cases == 5
+    assert report.total_test_cases == len(GOLDEN_BENCHMARK_DATASET)
     assert "metrics" in report_dict
     metrics = report_dict["metrics"]
 
@@ -30,7 +30,7 @@ def test_eval_runner_unit_metrics():
     assert 0.0 < metrics["meanContextRecall"] <= 1.0
     assert 0.0 < metrics["meanContextPrecision"] <= 1.0
     assert 0.0 < metrics["meanMrr"] <= 1.0
-    assert len(report_dict["results"]) == 5
+    assert len(report_dict["results"]) == len(GOLDEN_BENCHMARK_DATASET)
 
     # Check first result item properties
     r0 = report_dict["results"][0]
@@ -50,10 +50,10 @@ def test_eval_api_endpoint_post():
 
     assert data["status"] == "completed"
     assert "timestamp" in data
-    assert data["total_test_cases"] == 5
+    assert data["total_test_cases"] == len(GOLDEN_BENCHMARK_DATASET)
     assert "metrics" in data
     assert "results" in data
-    assert len(data["results"]) == 5
+    assert len(data["results"]) == len(GOLDEN_BENCHMARK_DATASET)
 
     # Verify results data types
     for res in data["results"]:

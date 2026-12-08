@@ -3,10 +3,11 @@ Sandbox Execution Module — isolated Docker container execution environment for
 """
 
 from src.sandbox.runner import (
-    execute_tests_in_sandbox,
+    SANDBOX_IMAGE,
+    SANDBOX_SECURITY_PROFILE,
     check_docker_available,
     ensure_sandbox_image,
-    SANDBOX_IMAGE,
+    execute_tests_in_sandbox,
 )
 
 __all__ = [
@@ -14,4 +15,5 @@ __all__ = [
     "check_docker_available",
     "ensure_sandbox_image",
     "SANDBOX_IMAGE",
+    "SANDBOX_SECURITY_PROFILE",
 ]

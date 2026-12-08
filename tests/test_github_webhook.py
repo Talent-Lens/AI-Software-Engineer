@@ -41,10 +41,21 @@ def test_verify_github_signature_invalid():
     assert verify_github_signature(payload, None, secret=secret) is False
 
 
-def test_verify_github_signature_no_secret_bypasses():
+def test_verify_github_signature_no_secret_fails_closed_by_default(monkeypatch):
+    from src.config.settings import get_settings
+
+    monkeypatch.delenv("GITHUB_WEBHOOK_SECRET", raising=False)
+    monkeypatch.delenv("ALLOW_UNSIGNED_WEBHOOKS", raising=False)
+    get_settings.cache_clear()
     payload = b'{"test": true}'
-    # When no secret is configured, returns True in dev
+    assert verify_github_signature(payload, None, secret="") is False
+
+    # Explicit dev override allows unsigned webhooks outside production
+    monkeypatch.setenv("ALLOW_UNSIGNED_WEBHOOKS", "true")
+    monkeypatch.setenv("APP_ENV", "development")
+    get_settings.cache_clear()
     assert verify_github_signature(payload, None, secret="") is True
+    get_settings.cache_clear()
 
 
 # ==========================================
@@ -99,19 +110,39 @@ def test_github_status_endpoint():
     assert "webhook_secret_configured" in data
 
 
-def test_github_webhook_ping_event():
+def test_github_webhook_ping_event(monkeypatch):
+    from src.config.settings import get_settings
+
+    monkeypatch.delenv("GITHUB_WEBHOOK_SECRET", raising=False)
+    monkeypatch.delenv("ALLOW_UNSIGNED_WEBHOOKS", raising=False)
+    get_settings.cache_clear()
     headers = {
         "X-GitHub-Event": "ping",
         "Content-Type": "application/json",
     }
     payload = {"zen": "Keep it logically awesome."}
-    response = client.post("/api/v1/github/webhook", json=payload, headers=headers)
+    unauth = client.post("/api/v1/github/webhook", json=payload, headers=headers)
+    assert unauth.status_code in (401, 503)
+
+    # Signed ping event succeeds when webhook secret is configured
+    secret = "ping_test_secret"
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", secret)
+    raw = json.dumps(payload).encode("utf-8")
+    sig = "sha256=" + hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+    response = client.post(
+        "/api/v1/github/webhook",
+        content=raw,
+        headers={**headers, "X-Hub-Signature-256": sig},
+    )
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "success"
     assert data["event"] == "ping"
+    get_settings.cache_clear()
 
 
+@pytest.mark.live_llm
+@pytest.mark.network
 def test_github_webhook_pr_opened_event():
     headers = {
         "X-GitHub-Event": "pull_request",
@@ -152,6 +183,8 @@ def test_github_webhook_invalid_signature():
         del os.environ["GITHUB_WEBHOOK_SECRET"]
 
 
+@pytest.mark.live_llm
+@pytest.mark.network
 def test_manual_pr_review_endpoint():
     payload = {
         "owner": "Talent-Lens",

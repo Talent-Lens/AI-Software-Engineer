@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from src.db.session import get_db
 from src.db.models import User
 from src.db import crud
-from src.api.services.auth_service import get_current_user
+from src.api.services.auth_service import get_current_user, get_tenant_id
 from src.api.services import github_app
 from src.api.services.github_service import (
     verify_github_signature,
@@ -66,7 +66,16 @@ async def github_webhook_listener(
     """
     body_bytes = await request.body()
 
-    # 1. Verify HMAC Signature
+    # 1. Verify HMAC Signature (fail closed when secret is unset unless dev bypass enabled)
+    from src.config.settings import get_settings
+
+    has_secret = bool(os.getenv("GITHUB_WEBHOOK_SECRET", "").strip())
+    if not has_secret and not get_settings().effective_allow_unsigned_webhooks:
+        logger.error("GitHub webhook rejected: GITHUB_WEBHOOK_SECRET is not configured.")
+        raise HTTPException(
+            status_code=503,
+            detail="Webhook signature verification unavailable: GITHUB_WEBHOOK_SECRET not configured.",
+        )
     if not verify_github_signature(body_bytes, x_hub_signature_256):
         logger.warning("Invalid GitHub webhook HMAC signature received.")
         raise HTTPException(status_code=401, detail="Invalid HMAC signature (X-Hub-Signature-256)")
@@ -98,10 +107,12 @@ async def github_webhook_listener(
 async def manual_pr_review(
     request: ManualPRReviewRequest,
     db: Session = Depends(get_db),
+    tenant_id: str = Depends(get_tenant_id),
 ) -> Dict[str, Any]:
     """
     Manually trigger AI Review on any GitHub Pull Request.
     """
+    _ = tenant_id
     try:
         mock_payload = {
             "action": "manual_review",
@@ -122,13 +133,15 @@ async def manual_pr_review(
 class AnalyzeRepoRequest(BaseModel):
     repo_url: str = Field(..., description="GitHub repository URL (e.g. https://github.com/owner/repository)")
     token: Optional[str] = Field(None, description="Optional GitHub Personal Access Token")
-    max_files: Optional[int] = Field(10, description="Max files to analyze")
+    max_files: Optional[int] = Field(None, description="Max files to analyze (defaults to MAX_REPO_FILES)")
+    async_mode: bool = Field(False, description="If true, queue background job and return job_id immediately")
 
 
 @router.post("/github/analyze-repo")
 async def analyze_github_repository_endpoint(
     request: AnalyzeRepoRequest,
     db: Session = Depends(get_db),
+    tenant_id: str = Depends(get_tenant_id),
 ) -> Dict[str, Any]:
     """
     Clones/fetches and analyzes a public or private GitHub repository,
@@ -143,8 +156,10 @@ async def analyze_github_repository_endpoint(
         result = await fetch_and_analyze_repository(
             repo_url=request.repo_url.strip(),
             token=request.token,
-            max_files=request.max_files or 10,
+            max_files=request.max_files,
             db=db,
+            async_mode=request.async_mode,
+            tenant_id=tenant_id,
         )
         return result
     except ValueError as err:

@@ -38,17 +38,24 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onAuthSuccess }) => {
 
     try {
       if (isRegisterMode) {
+        const cleanUser = username.trim();
+        if (cleanUser.length < 3 || cleanUser.length > 30) {
+          throw new Error('Username must be between 3 and 30 characters.');
+        }
+        if (password.length < 8) {
+          throw new Error('Password must be at least 8 characters long.');
+        }
         if (passScore < 50) {
           throw new Error('Please choose a stronger password (minimum 8 characters with numbers and mixed case).');
         }
-        const data = await registerUser(email, username, password, displayName || undefined);
+        const data = await registerUser(email.trim(), cleanUser, password, displayName.trim() || undefined);
         onAuthSuccess(data.user, data.access_token);
       } else {
-        const data = await loginUser(loginIdentifier, password);
+        const data = await loginUser(loginIdentifier.trim(), password);
         onAuthSuccess(data.user, data.access_token);
       }
     } catch (err: any) {
-      setErrorMessage(err.message || 'Authentication failed. Please verify credentials.');
+      setErrorMessage(err?.message || 'Authentication failed. Please verify credentials.');
     } finally {
       setLoading(false);
     }
@@ -153,12 +160,17 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onAuthSuccess }) => {
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-xs text-zinc-400">Username</label>
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs text-zinc-400">Username</label>
+                    <span className="text-[10px] text-zinc-500">Min 3 chars</span>
+                  </div>
                   <div className="relative">
                     <User className="w-4 h-4 text-zinc-500 absolute left-3 top-3" />
                     <input
                       type="text"
                       required
+                      minLength={3}
+                      maxLength={30}
                       value={username}
                       onChange={(e) => setUsername(e.target.value)}
                       placeholder="dev_alex"

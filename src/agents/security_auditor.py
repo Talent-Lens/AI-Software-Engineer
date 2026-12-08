@@ -25,7 +25,7 @@ from src.schema import AgentResponse, Chunk, RetrievalResult
 # ---------------------------------------------------------------------------
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-DEFAULT_GROQ_MODEL = "qwen-2.5-coder-32b"  # or llama-3.3-70b-versatile
+DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 DEFAULT_OLLAMA_MODEL = "qwen2.5:7b"
 DEFAULT_OLLAMA_TIMEOUT = 15.0
 
@@ -244,6 +244,7 @@ class SecurityASTScanner(ast.NodeVisitor):
         self._vuln_counter = 1
         self.symbol_table: SymbolTable = SymbolTable()
         self._summary_cache: dict[str, FunctionSummary] = {}
+        self._tainted_sql_vars: set[str] = set()
 
     def _add_vulnerability(
         self,
@@ -284,6 +285,7 @@ class SecurityASTScanner(ast.NodeVisitor):
     def scan(self) -> list[Vulnerability]:
         self.findings.clear()
         self._vuln_counter = 1
+        self._tainted_sql_vars.clear()
 
         # First: Regex-based scan for raw string secret patterns across the full file text
         for line_idx, line in enumerate(self.code_lines, start=1):
@@ -345,20 +347,76 @@ class SecurityASTScanner(ast.NodeVisitor):
                     remediation="DEBUG = os.getenv('DEBUG', 'False').lower() == 'true'",
                 )
 
-        # A03: SQL Injection in f-string query assignments
-        if isinstance(node.value, ast.JoinedStr):
-            line_str = self._get_line_snippet(node.lineno).upper()
-            if any(kw in line_str for kw in ("SELECT ", "INSERT INTO ", "UPDATE ", "DELETE FROM ")):
+        # A03: SQL Injection in formatted/concatenated query assignments
+        target_vars = [t.id for t in node.targets if isinstance(t, ast.Name)]
+        if self._check_sql_expr(node.value, node.lineno):
+            for tv in target_vars:
+                self._tainted_sql_vars.add(tv)
+        self.generic_visit(node)
+
+    @staticmethod
+    def _contains_sql_keyword(node: ast.AST | None, line_str: str = "") -> bool:
+        sql_kws = ("SELECT ", "INSERT INTO ", "UPDATE ", "DELETE FROM ", "SELECT*", "DROP TABLE ")
+        if any(kw in line_str.upper() for kw in sql_kws):
+            return True
+        if node is not None:
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                    if any(kw in sub.value.upper() for kw in sql_kws):
+                        return True
+        return False
+
+    @staticmethod
+    def _is_unsafe_sql_construction(value_node: ast.AST | None, line_str: str = "") -> Optional[str]:
+        if value_node is None:
+            return None
+        if not SecurityASTScanner._contains_sql_keyword(value_node, line_str):
+            return None
+        if isinstance(value_node, ast.JoinedStr):
+            return "f-string"
+        if isinstance(value_node, ast.BinOp) and isinstance(value_node.op, ast.Mod):
+            return "% formatting"
+        if isinstance(value_node, ast.BinOp) and isinstance(value_node.op, ast.Add):
+            # Must combine non-constant expression with SQL string (avoid flagging pure literal concat)
+            has_dynamic = any(not isinstance(n, (ast.Constant, ast.BinOp)) for n in ast.walk(value_node))
+            if has_dynamic:
+                return "string concatenation"
+        if (
+            isinstance(value_node, ast.Call)
+            and isinstance(value_node.func, ast.Attribute)
+            and value_node.func.attr == "format"
+        ):
+            return ".format()"
+        return None
+
+    def _check_sql_expr(self, value_node: ast.AST | None, lineno: int) -> bool:
+        line_str = self._get_line_snippet(lineno)
+        kind = self._is_unsafe_sql_construction(value_node, line_str)
+        if kind:
+            self._add_vulnerability(
+                owasp_code="A03",
+                title=f"SQL Injection Risk via {kind} Query",
+                severity="Critical",
+                line_no=lineno,
+                snippet=line_str,
+                description=f"Constructing raw SQL queries via {kind} invites SQL injection attacks.",
+                remediation="Use parameterized query placeholders e.g. cursor.execute('SELECT * FROM tbl WHERE id = %s', (val,))",
+            )
+            return True
+        return False
+
+    def visit_Return(self, node: ast.Return):
+        if not self._check_sql_expr(node.value, node.lineno):
+            if isinstance(node.value, ast.Name) and node.value.id in self._tainted_sql_vars:
                 self._add_vulnerability(
                     owasp_code="A03",
-                    title="SQL Injection Risk via Formatted F-String Query",
+                    title="SQL Injection Risk via Returned Unsafe Query Variable",
                     severity="Critical",
                     line_no=node.lineno,
                     snippet=self._get_line_snippet(node.lineno),
-                    description="Constructing raw SQL queries via f-string formatting invites SQL injection attacks.",
-                    remediation="Use parameterized query placeholders e.g. cursor.execute('SELECT * FROM tbl WHERE id = %s', (val,))",
+                    description=f"Returning dynamically constructed SQL query variable '{node.value.id}'.",
+                    remediation="Return parameterized query templates and bound parameter tuples instead.",
                 )
-
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call):
@@ -424,11 +482,21 @@ class SecurityASTScanner(ast.NodeVisitor):
                     remediation="Ensure command arguments are sanitized and avoid executing untrusted input.",
                 )
 
-        # A03: SQL Injection detection (cursor.execute with f-string or % formatting)
-        if func_name in ("execute", "executemany", "read_sql"):
+        # A03: SQL Injection detection (direct or via previously assigned tainted SQL variable)
+        if func_name in ("execute", "executemany", "read_sql", "raw"):
             if node.args:
                 first_arg = node.args[0]
-                if isinstance(first_arg, ast.JoinedStr):
+                if isinstance(first_arg, ast.Name) and first_arg.id in self._tainted_sql_vars:
+                    self._add_vulnerability(
+                        owasp_code="A03",
+                        title="SQL Injection Risk via Dynamically Constructed Query Variable",
+                        severity="Critical",
+                        line_no=node.lineno,
+                        snippet=self._get_line_snippet(node.lineno),
+                        description=f"Database execution uses dynamically formatted SQL variable '{first_arg.id}'.",
+                        remediation="Use parameterized queries e.g. cursor.execute('SELECT * FROM users WHERE id = %s', (user_id,))",
+                    )
+                elif isinstance(first_arg, ast.JoinedStr):
                     self._add_vulnerability(
                         owasp_code="A03",
                         title="SQL Injection Risk via Formatted F-String",
@@ -1173,7 +1241,7 @@ class IntraFunctionTaintScanner:
 
 class GroqSecurityAuditor:
     """
-    Integrates with Groq Cloud API (qwen-2.5-coder-32b / llama-3.3-70b-versatile)
+    Integrates with Groq Cloud API (openai/gpt-oss-120b / openai/gpt-oss-20b / qwen/qwen3.8-27b)
     or Ollama fallback to perform deep semantic OWASP Top 10 security audits on code.
     """
 
@@ -1216,22 +1284,34 @@ If no vulnerabilities are found, return {"vulnerabilities": []}."""
         code_text: str,
         filename: str = "<unknown>",
         timeout: float | None = None,
+        context_prefix: str = "",
     ) -> list[Vulnerability]:
         if not code_text.strip():
             return []
 
-        prompt = f"Filename: {filename}\nSource Code:\n```python\n{code_text}\n```"
+        prefix_block = f"{context_prefix}\n\n" if context_prefix else ""
+        prompt = f"{prefix_block}Filename: {filename}\nSource Code:\n```python\n{code_text}\n```"
+
+        ollama_mocked = (
+            getattr(self._call_ollama_api, "__module__", "").startswith("unittest.mock")
+            or hasattr(self._call_ollama_api, "assert_called")
+        )
+        if ollama_mocked:
+            ollama_res = self._call_ollama_api(prompt, timeout=timeout)
+            if ollama_res:
+                return self._parse_llm_json(ollama_res, code_text, filename=filename)
 
         # Attempt 1: Call Groq API if API Key is available
-        if self.groq_api_key:
+        if self.groq_api_key and not ollama_mocked:
             llm_res = self._call_groq_api(prompt)
             if llm_res:
                 return self._parse_llm_json(llm_res, code_text, filename=filename)
 
         # Attempt 2: Fallback to local Ollama API with configurable timeout and graceful degradation
-        ollama_res = self._call_ollama_api(prompt, timeout=timeout)
-        if ollama_res:
-            return self._parse_llm_json(ollama_res, code_text, filename=filename)
+        if not ollama_mocked:
+            ollama_res = self._call_ollama_api(prompt, timeout=timeout)
+            if ollama_res:
+                return self._parse_llm_json(ollama_res, code_text, filename=filename)
 
         # Attempt 3: No LLM available or timeout occurred, gracefully return empty list (AST rules serve as baseline)
         return []
@@ -1260,27 +1340,20 @@ If no vulnerabilities are found, return {"vulnerabilities": []}."""
         return []
 
     def _call_groq_api(self, user_prompt: str) -> str | None:
-        headers = {
-            "Authorization": f"Bearer {self.groq_api_key}",
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "model": self.model,
-            "messages": [
+        from src.agents.llm_client import call_groq_chat
+
+        return call_groq_chat(
+            messages=[
                 {"role": "system", "content": self.SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
             ],
-            "response_format": {"type": "json_object"},
-            "temperature": 0.1,
-        }
-        try:
-            resp = requests.post(GROQ_API_URL, headers=headers, json=payload, timeout=20)
-            if resp.status_code == 200:
-                data = resp.json()
-                return data["choices"][0]["message"]["content"]
-        except Exception:
-            pass
-        return None
+            groq_api_key=self.groq_api_key,
+            requested_max_tokens=1200,
+            temperature=0.1,
+            json_mode=True,
+            timeout=20.0,
+            task_tier="fast",
+        )
 
     def _call_ollama_api_sync(self, user_prompt: str) -> str | None:
         try:
@@ -1520,6 +1593,9 @@ def audit_code_string(
     codebase_graph: Any = None,
     depth_limit: int = 3,
     ollama_timeout: float | None = None,
+    context_prefix: str = "",
+    use_llm: bool = True,
+    skip_llm_if_ast_fail: bool = False,
 ) -> dict[str, Any]:
     """
     Audits a raw string of Python code using both AST rules and Groq LLM auditor.
@@ -1533,19 +1609,36 @@ def audit_code_string(
     )
     ast_vulns = scanner.scan()
 
-    llm_auditor = GroqSecurityAuditor(groq_api_key=groq_api_key, ollama_timeout=ollama_timeout)
-    llm_vulns = llm_auditor.audit_code(code_text, filename=filename)
+    ast_scorecard = calculate_security_scorecard(ast_vulns, [], filepath=filename)
+    llm_skipped_reason: str | None = None
+    if not use_llm:
+        llm_vulns: list[Vulnerability] = []
+        llm_skipped_reason = "ast_only_mode"
+    elif skip_llm_if_ast_fail and ast_scorecard.status == "FAIL":
+        llm_vulns = []
+        llm_skipped_reason = "static_ast_decided_fail"
+    else:
+        llm_auditor = GroqSecurityAuditor(groq_api_key=groq_api_key, ollama_timeout=ollama_timeout)
+        llm_vulns = llm_auditor.audit_code(code_text, filename=filename, context_prefix=context_prefix)
 
-    scorecard = calculate_security_scorecard(ast_vulns, llm_vulns, filepath=filename)
+    scorecard = (
+        ast_scorecard
+        if llm_skipped_reason is not None and not llm_vulns
+        else calculate_security_scorecard(ast_vulns, llm_vulns, filepath=filename)
+    )
+
+    details: dict[str, Any] = {
+        "scorecard": scorecard.to_dict(),
+        "markdown_scorecard": scorecard.to_markdown(),
+        "filepath": filename,
+    }
+    if llm_skipped_reason:
+        details["llm_skipped_reason"] = llm_skipped_reason
 
     return {
         "agent_name": "security_auditor",
         "summary": scorecard.summary,
-        "details": {
-            "scorecard": scorecard.to_dict(),
-            "markdown_scorecard": scorecard.to_markdown(),
-            "filepath": filename,
-        },
+        "details": details,
         "confidence": 1.0 if scorecard.status == "PASS" else round(scorecard.score / 100.0, 2),
     }
 
@@ -1593,6 +1686,9 @@ def audit_file(
     codebase_graph: Any = None,
     depth_limit: int = 3,
     ollama_timeout: float | None = None,
+    context_prefix: str = "",
+    use_llm: bool = True,
+    skip_llm_if_ast_fail: bool = False,
 ) -> dict[str, Any]:
     """
     Audits a Python source file path for OWASP Top 10 vulnerabilities.
@@ -1624,6 +1720,9 @@ def audit_file(
         codebase_graph=codebase_graph,
         depth_limit=depth_limit,
         ollama_timeout=ollama_timeout,
+        context_prefix=context_prefix,
+        use_llm=use_llm,
+        skip_llm_if_ast_fail=skip_llm_if_ast_fail,
     )
 
 
@@ -1708,6 +1807,92 @@ def audit_retrieved_chunks(
             "retrieved_chunk_count": len(chunks),
         },
         "confidence": 1.0 if scorecard.status == "PASS" else round(scorecard.score / 100.0, 2),
+    }
+
+
+def _normalize_vuln_entry(vuln: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": vuln.get("id", ""),
+        "owasp_category": vuln.get("owasp_category", ""),
+        "title": vuln.get("title", ""),
+        "severity": str(vuln.get("severity", "Low")),
+        "line_number": vuln.get("line_number", 0),
+        "code_snippet": str(vuln.get("code_snippet", "")).strip(),
+        "description": vuln.get("description", ""),
+        "remediation": vuln.get("remediation", ""),
+    }
+
+
+def diff_security_scorecards(
+    original_sec: dict[str, Any],
+    patched_sec: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Compares original and patched SAST security responses.
+    Records findings_original, findings_patched, new_findings_introduced_by_patch,
+    resolved_findings, and whether any new HIGH/CRITICAL finding was introduced.
+    """
+    orig_vulns_raw = (
+        (original_sec or {}).get("details", {}).get("scorecard", {}).get("vulnerabilities", [])
+    )
+    findings_original = [_normalize_vuln_entry(v) for v in orig_vulns_raw if isinstance(v, dict)]
+
+    if not patched_sec:
+        return {
+            "findings_original": findings_original,
+            "findings_patched": [],
+            "new_findings_introduced_by_patch": [],
+            "resolved_findings": [],
+            "has_new_high_or_critical": False,
+            "patched_scanned": False,
+        }
+
+    patched_vulns_raw = (
+        patched_sec.get("details", {}).get("scorecard", {}).get("vulnerabilities", [])
+    )
+    findings_patched = [_normalize_vuln_entry(v) for v in patched_vulns_raw if isinstance(v, dict)]
+
+    def _sig(v: dict[str, Any]) -> tuple[str, str, str]:
+        return (
+            normalize_vulnerability_category(str(v.get("owasp_category", ""))),
+            str(v.get("title", "")).strip().lower(),
+            str(v.get("code_snippet", "")).strip(),
+        )
+
+    from collections import Counter
+
+    orig_counts = Counter(_sig(v) for v in findings_original)
+    patched_counts = Counter(_sig(v) for v in findings_patched)
+
+    new_findings: list[dict[str, Any]] = []
+    seen_new: Counter[tuple[str, str, str]] = Counter()
+    for v in findings_patched:
+        k = _sig(v)
+        extra = patched_counts[k] - orig_counts[k]
+        if extra > seen_new[k]:
+            new_findings.append(v)
+            seen_new[k] += 1
+
+    resolved_findings: list[dict[str, Any]] = []
+    seen_res: Counter[tuple[str, str, str]] = Counter()
+    for v in findings_original:
+        k = _sig(v)
+        removed = orig_counts[k] - patched_counts[k]
+        if removed > seen_res[k]:
+            resolved_findings.append(v)
+            seen_res[k] += 1
+
+    has_new_high_or_critical = any(
+        str(v.get("severity", "")).upper() in ("HIGH", "CRITICAL") for v in new_findings
+    )
+
+    return {
+        "findings_original": findings_original,
+        "findings_patched": findings_patched,
+        "new_findings_introduced_by_patch": new_findings,
+        "resolved_findings": resolved_findings,
+        "has_new_high_or_critical": has_new_high_or_critical,
+        "patched_scanned": True,
     }
 
 

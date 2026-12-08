@@ -1,73 +1,84 @@
 # CodeGuardian — Autonomous AI Code Security & Verification Engine
 
-CodeGuardian is an autonomous multi-agent code analysis and repair platform. It combines Tree-Sitter AST parsing, hybrid dense-sparse code retrieval, SAST vulnerability scanning (OWASP Top 10), and an isolated subprocess sandbox to automatically detect software bugs, eliminate hallucinated line citations in AI explanations, verify proposed code fixes with automated unit tests, and post review comments to GitHub Pull Requests.
+CodeGuardian is a multi-agent code analysis, repair, and verification platform built with FastAPI, an 8-node LangGraph StateGraph, hybrid RAG + GraphRAG context grounding, tiered LLM routing, and dual isolated sandbox execution (hardened local/remote Docker containers and zero-card E2B Firecracker microVMs) with a React + Vite workbench.
 
 ---
 
-## Architecture & Pipeline
+## Architecture & 8-Node Pipeline
 
-CodeGuardian executes code analysis through a structured multi-stage verification pipeline:
+CodeGuardian executes analysis and repair verification through the 8-node LangGraph workflow defined in [`pipeline_spec.py`](pipeline_spec.py) and [`graph.py`](graph.py), exposed to the frontend via `GET /api/v1/pipeline/spec` and real-time job events:
 
 ```mermaid
 flowchart TD
-    A["Source Code / Repository"] --> B["Multi-Language AST Chunker<br/>(Tree-Sitter: Python, JS, TS, Go, Java)"]
-    B --> C["Hybrid Vector & Lexical Index<br/>(ChromaDB Dense + BM25 Sparse)"]
-    C --> D["Reciprocal Rank Fusion (k=60)<br/>+ Cross-Encoder Re-Ranker"]
-    D --> E["LangGraph StateGraph Pipeline"]
-    
-    subgraph E ["LangGraph 3-Node StateGraph"]
-        E1["1. Bug Detection Agent<br/>(AST pattern scan + LLM analysis)"] --> E2["2. Review & Grounding Agent<br/>(Verifies line citations against AST)"]
-        E2 -- "Rejected (attempts < 3)" --> E1
-        E2 -- "Approved" --> E3["3. SAST Security Auditor<br/>(OWASP AST rule scanner)"]
+    A["Source Code / GitHub Repository"] --> B["Multi-Language AST Chunker (Tree-Sitter: Python, JS, TS, Go, Java)"]
+    B --> C["Hybrid Index (PgVector or ChromaDB + Rank-BM25 + CodebaseGraph)"]
+    C --> D["RepositoryContextService (Imports + RRF + GraphRAG Expansion)"]
+
+    subgraph P ["8-Node LangGraph StateGraph"]
+        N1["1. context"] --> N2["2. detect (Strong Tier)"]
+        N2 --> N3["3. review (Fast Tier Gate)"]
+        N3 --> N4["4. security (AST Scanner + Fast Tier)"]
+        N4 --> N5["5. generate_tests (Strong Tier)"]
+        N5 --> N6["6. sandbox (Original vs Patched)"]
+        N6 --> N7["7. analyze_results"]
+        N7 -- "Needs Repair (max 2 loops)" --> N8["8. prepare_repair"]
+        N8 --> N2
     end
-    
-    E --> F["Isolated Pytest Sandbox<br/>(Temporary directory execution)"]
-    F --> G["Verified Patch & GitHub PR Webhook"]
+
+    D --> N1
+    N7 --> G["Verified Patch, Diagnostics & GitHub PR Automation"]
 ```
 
-### Pipeline Execution Stages
+### Key Subsystems
 
-1. **AST Chunking**: Parses source code using Tree-Sitter grammars (Python, JavaScript, TypeScript, Go, Java) into function/class-level AST blocks with parent-child hierarchical context.
-2. **Hybrid Retrieval**: Combines semantic embeddings (ChromaDB with `all-MiniLM-L6-v2`) and keyword scoring (Rank-BM25) using Reciprocal Rank Fusion ($k=60$), followed by Cross-Encoder re-ranking (`ms-marco-MiniLM-L-6-v2`).
-3. **LangGraph StateGraph Execution**:
-   - **`detect`**: Identifies AST defects (bare excepts, unhandled `None`, missing return types) and proposes patches.
-   - **`review`**: Verifies that line number citations in the LLM's explanation strictly match genuine AST line boundaries, rejecting hallucinated line references.
-   - **`security`**: Audits the file against SAST security rules (SQL injection, command injection, path traversal, unsafe deserialization/pickle, hardcoded secrets, SSRF).
-4. **Pytest Subprocess Sandbox**: Runs generated unit test suites in an isolated temporary directory with process timeout enforcement and exit-code validation.
-5. **Interactive UI / PR Automation**: Live React workbench with Monaco side-by-side diff viewer and automated GitHub PR webhook integration.
+1. **Multi-Language AST & Context Grounding** ([`src/context/repository_context.py`](src/context/repository_context.py), [`src/retrieval/graph_rag.py`](src/retrieval/graph_rag.py))
+   - Parses Python, JavaScript, TypeScript, Go, and Java with Tree-Sitter into hierarchical AST chunks.
+   - Resolves local imports, combines dense retrieval + BM25 via Reciprocal Rank Fusion ($k=60$) and 1-hop `CodebaseGraph` caller/callee expansion (`GraphRetriever`), and formats a deterministic `context_prefix` bounded by `CONTEXT_TOKEN_BUDGET` with verified file/line provenance.
+2. **Tiered Model Routing ("Weak for Easy, Strong for Hard")** ([`src/config/settings.py`](src/config/settings.py), [`src/agents/llm_client.py`](src/agents/llm_client.py), [`src/agents/model_router.py`](src/agents/model_router.py))
+   - **Strong Tier (`GROQ_STRONG_MODEL`, default `openai/gpt-oss-120b`)**: `detect` (bug detection & patch synthesis), `generate_tests` (pytest suite generation), and `DEEP_REASONING` code chat queries.
+   - **Fast Tier (`GROQ_FAST_MODEL`, default `openai/gpt-oss-20b`)**: `review` (fail-closed citation/patch verification), `security` (LLM pass over custom `SecurityASTScanner` findings), `documentation_agent`, and `FAST`/`BALANCED` chat queries.
+   - **Local Dev Fallback**: Supports optional local Ollama (`OLLAMA_BASE_URL`) when cloud API keys are omitted.
+3. **Zero-Card Cloud & Hardened Local Sandboxes** ([`src/sandbox/backends/`](src/sandbox/backends/__init__.py))
+   - **E2B Firecracker MicroVMs (`E2BBackend`, `SANDBOX_BACKEND=e2b`)**: Ephemeral microVMs powered by `E2B_API_KEY` ($0 / no credit card free tier), suitable for PaaS hosts without a Docker daemon (e.g., Render Free).
+   - **Hardened Local Docker (`DockerBackend`, `SANDBOX_BACKEND=docker`)**: Network-disabled containers (`--network none`, `--read-only`, `/sandbox:ro`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--tmpfs /tmp:rw,noexec,nosuid,size=64m`, `-p no:cacheprovider`).
+   - **Remote HTTP Sandbox Runner (`RemoteBackend` + [`src/sandbox/remote_server.py`](src/sandbox/remote_server.py) + [`Dockerfile.sandbox-runner`](Dockerfile.sandbox-runner))**: Self-hosted Docker execution behind fail-closed Bearer `SANDBOX_REMOTE_TOKEN`.
+   - Dual-sandbox verification runs generated tests against both `original` and `patched` code, and `run_integration_check` in [`src/orchestrator/repo_analyzer.py`](src/orchestrator/repo_analyzer.py) executes repo pytest suites inside `select_sandbox_backend()` rather than host subprocesses.
+4. **Lightweight Cloud Storage & Migrations**
+   - Uses PostgreSQL/Supabase (`PgVectorCollection` + Gemini API or HTTP embeddings via `EMBEDDING_PROVIDER` / `VECTOR_STORE_BACKEND`) with [`requirements-lite.txt`](requirements-lite.txt) to run within 512 MB RAM without `torch`, `sentence-transformers`, or `chromadb`.
+   - Manages unified tenant-scoped schema via Alembic ([`alembic.ini`](alembic.ini), [`alembic/versions/0001_unified_schema.py`](alembic/versions/0001_unified_schema.py)), recovers orphaned `running`/`queued` jobs on startup, and fails fast if `ALLOW_SQLITE_FALLBACK=false` when Postgres is unreachable.
+5. **Security, Auth & Spec-Driven React UI**
+   - Enforces JWT authentication (`register`, `login`, `refresh`, `me`), `tenant_id` scoping across routes & database tables, path traversal/sensitive-file checks (`resolve_safe_workspace_path`), and fail-closed `APP_ENV=production` startup (`JWT_SECRET_KEY` required, `ALLOW_ANON_DEV=false`, `GITHUB_WEBHOOK_SECRET` required unless `ALLOW_UNSIGNED_WEBHOOKS=true` in dev).
+   - React + Vite frontend drives [`LangGraphCanvas.tsx`](frontend/src/components/LangGraphCanvas.tsx) and [`PipelineProgressPanel.tsx`](frontend/src/components/PipelineProgressPanel.tsx) dynamically from `/api/v1/pipeline/spec` and `/api/v1/jobs/{job_id}` events, with single-flight `401` token refresh in [`api.ts`](frontend/src/services/api.ts).
 
 ---
 
 ## Installation & Setup
 
 ### Prerequisites
-- **Python**: `3.9` or `3.10` (tested on 3.9.13 and 3.10)
+- **Python**: `3.9` – `3.11` (tested locally on `3.9.13`; Render blueprint targets `3.11.0`)
 - **Node.js**: `18.x` or `20.x` with `npm`
 - **Git**
-- *(Optional)* **Ollama**: For 100% offline local LLM inference
-
----
+- *(Optional)* **Docker Desktop / Engine** for local container sandboxing, or an **E2B API key** for cloud microVM sandboxing
+- *(Optional)* **Ollama** for offline local LLM inference
 
 ### 1. Backend Setup
 
 ```bash
-# Clone repository
 git clone https://github.com/Talent-Lens/AI-Software-Engineer.git
 cd AI-Software-Engineer
 
-# Create and activate Python virtual environment
 python -m venv venv
-# On Windows:
+# Windows:
 venv\Scripts\activate
-# On Linux/macOS:
+# Linux/macOS:
 source venv/bin/activate
 
-# Install dependencies
 pip install --upgrade pip
+# Full local ML stack (includes local ChromaDB & SentenceTransformers):
 pip install -r requirements.txt
+# OR lightweight 512 MB cloud stack (uses Gemini/HTTP embeddings + PgVector + E2B):
+pip install -r requirements-lite.txt
 ```
-
----
 
 ### 2. Frontend Setup
 
@@ -77,246 +88,157 @@ npm install
 cd ..
 ```
 
----
+### 3. Environment Configuration
 
-### 3. Environment Variables Configuration
-
-Create a `.env` file in the project root based on [`.env.example`](.env.example):
+Copy [`.env.example`](.env.example) to `.env` at the repository root (keep backend secrets out of `frontend/.env`, which only accepts public `VITE_*` variables):
 
 ```env
-# Database Configuration (Supabase PostgreSQL or fallback to local SQLite)
-SUPABASE_DB_URL=postgresql://postgres:your_password@your_db_host:5432/postgres
+APP_ENV=development
+JWT_SECRET_KEY=replace-with-32-plus-char-random-secret
+ALLOW_ANON_DEV=true
+ALLOW_SQLITE_FALLBACK=true
+ALLOW_UNSIGNED_WEBHOOKS=false
 
-# Cloud LLM API Keys (Required for cloud deployments; optional if running Ollama locally)
-# Get free Groq key: https://console.groq.com/keys
-GROQ_API_KEY=gsk_...
-# Get free Gemini key: https://aistudio.google.com/app/apikey
-GEMINI_API_KEY=AIzaSy...
+# Database (PostgreSQL / Supabase; local SQLite fallback when ALLOW_SQLITE_FALLBACK=true)
+SUPABASE_DB_URL=
+DATABASE_URL=
 
-# Local Ollama Settings (Optional for offline local development)
+# Tiered LLM Routing
+GROQ_API_KEY=
+GROQ_STRONG_MODEL=openai/gpt-oss-120b
+GROQ_FAST_MODEL=openai/gpt-oss-20b
 OLLAMA_BASE_URL=http://localhost:11434
-DEFAULT_LLM_MODEL=qwen2.5-coder:7b
+OLLAMA_MODEL=qwen2.5:7b
 
-# GitHub Integration (Optional for PR review bot)
-GITHUB_TOKEN=ghp_...
-GITHUB_WEBHOOK_SECRET=your_secret_key
+# Zero-Card Cloud Embeddings & PgVector
+GEMINI_API_KEY=
+GEMINI_EMBEDDING_MODEL=text-embedding-004
+EMBEDDING_PROVIDER=auto
+VECTOR_STORE_BACKEND=auto
+
+# Production & Local Sandbox Backends
+ENABLE_SANDBOX=true
+SANDBOX_BACKEND=auto
+E2B_API_KEY=
+SANDBOX_REMOTE_URL=
+SANDBOX_REMOTE_TOKEN=
+
+# GitHub Webhooks & App Integration
+GITHUB_WEBHOOK_SECRET=
+GITHUB_CLIENT_ID=
+GITHUB_CLIENT_SECRET=
+FRONTEND_BASE_URL=http://localhost:5173
 ```
 
-> **LLM Provider Note**:
-> - **Local Development**: If you have Ollama running locally (`ollama run qwen2.5:3b`), the system operates completely offline without external API keys.
-> - **Cloud Deployment (Render / Docker)**: Free cloud containers do not run Ollama. Set a `GROQ_API_KEY` (recommended for fast inference) or `GEMINI_API_KEY` in your hosting environment variables.
+### 4. Database Migrations & Running Locally
 
----
-
-### 4. Running the Platform
-
-#### Start Backend API Server
 ```bash
-# From project root:
-python -m uvicorn src.api.server:app --host 0.0.0.0 --port 8000 --reload
-```
-Swagger UI will be accessible at `http://localhost:8000/docs`.
+# Apply unified database migrations
+alembic upgrade head
 
-#### Start Frontend UI
-```bash
-# In a separate terminal:
+# Start FastAPI backend (Swagger UI at http://127.0.0.1:8000/docs)
+python -m uvicorn src.api.server:app --host 127.0.0.1 --port 8000 --reload
+
+# In another terminal, start React + Vite frontend (http://127.0.0.1:5173, proxies /api to :8000)
 cd frontend
 npm run dev
 ```
-Open `http://localhost:5173` in your browser.
 
 ---
 
-## 🔌 Model Context Protocol (MCP) Server
+## Model Context Protocol (MCP) Server
 
-CodeGuardian includes a production **Model Context Protocol (MCP)** server (`mcp>=1.0.0`) that exposes its multi-language AST chunker, persistent ChromaDB vector store, BM25 hybrid search, and neural Cross-Encoder re-ranking directly to AI developer tools such as **Claude Desktop**, **Claude Code**, **Cursor**, and **Windsurf**.
-
-### 🛠️ Exposed MCP Tools
+CodeGuardian includes an MCP server (`mcp>=1.0.0`) exposing repository indexing, hybrid/graph retrieval, and AST function context to **Claude Desktop**, **Claude Code**, **Cursor**, and **Windsurf**:
 
 | Tool Name | Parameters | Description |
 | :--- | :--- | :--- |
-| `index_repository` | `path: str`, `reset: bool = False`, `incremental: bool = True`, `collection_name: str = "repo_index"`, `persist_path: str = "./chroma_db"` | Indexes a codebase into ChromaDB + BM25 with multi-language AST parsing (Python, TS, JS, Java, Go) and fast Git-diff incremental updates. |
-| `search_codebase` | `query: str`, `top_k: int = 5`, `rerank: bool = True`, `collection_name: str = "repo_index"`, `persist_path: str = "./chroma_db"`, `use_graph: bool = False` | Executes hybrid search (Dense Vector + BM25 + RRF + Cross-Encoder re-ranking) and returns code chunks with full file and line metadata. |
-| `get_function_context` | `path: str`, `function_name: str`, `collection_name: str = "repo_index"`, `persist_path: str = "./chroma_db"` | Retrieves complete AST context for a function/class including imports, parent class/struct hierarchy, start/end lines, and compilable context. |
-
-### 🚀 Running the MCP Server
+| `index_repository` | `path: str`, `reset: bool = False`, `incremental: bool = True`, `collection_name: str = "repo_index"`, `persist_path: str = "./chroma_db"` | Indexes a codebase with Tree-Sitter AST chunking and Git-diff incremental updates. |
+| `search_codebase` | `query: str`, `top_k: int = 5`, `rerank: bool = True`, `collection_name: str = "repo_index"`, `persist_path: str = "./chroma_db"`, `use_graph: bool = False` | Hybrid vector + BM25 search with RRF and optional graph expansion / re-ranking. |
+| `get_function_context` | `path: str`, `function_name: str`, `collection_name: str = "repo_index"`, `persist_path: str = "./chroma_db"` | Retrieves AST context for a function or class including imports and boundaries. |
 
 ```bash
-# Direct module execution (stdio transport for MCP clients)
 python -m src.mcp.server --transport stdio
-
-# Or using the script runner
-python scripts/run_mcp_server.py --transport stdio
 ```
-
-### ⚙️ Client Configurations
-
-#### 1. Claude Desktop (`claude_desktop_config.json`)
-Location:
-- **macOS:** `~/Library/Application Support/Claude/claude_desktop_config.json`
-- **Windows:** `%APPDATA%\Claude\claude_desktop_config.json`
-
-```json
-{
-  "mcpServers": {
-    "codeguardian": {
-      "command": "python",
-      "args": [
-        "-m",
-        "src.mcp.server",
-        "--transport",
-        "stdio"
-      ],
-      "cwd": "C:\\path\\to\\CodeGuardian"
-    }
-  }
-}
-```
-
-#### 2. Claude Code CLI (`~/.claude.json` or project settings)
-```json
-{
-  "mcpServers": {
-    "codeguardian": {
-      "command": "python",
-      "args": [
-        "-m",
-        "src.mcp.server"
-      ],
-      "cwd": "C:\\path\\to\\CodeGuardian"
-    }
-  }
-}
-```
-
-#### 3. Cursor / Windsurf IDE
-Add a new MCP server in IDE Settings:
-- **Type:** `command` (stdio)
-- **Command:** `python -m src.mcp.server --transport stdio`
-- **Working Directory:** `/path/to/CodeGuardian`
 
 ---
 
 ## Usage Examples
 
-### 1. Programmatic Pipeline Execution (Python)
+### Programmatic Pipeline Execution
 
 ```python
 from graph import run_pipeline
 
-result = run_pipeline("src/agents/bug_detection.py")
-
-print("Review Status:", result["review"]["approved"])
+result = run_pipeline("tests/fixtures/crossfile_repo/checkout.py")
+print("Review Status:", result["review_status"])
 print("Security Score:", result["security_response"]["details"]["scorecard"]["score"])
-print("Summary:", result["agent_response"]["summary"])
+print("Sandbox Status:", result["sandbox_status"], "Fix Status:", result["fix_status"])
 ```
 
----
+### REST API Calls
 
-### 2. Live REST API Calls
+*(When `APP_ENV=production` or `ALLOW_ANON_DEV=false`, register/login via `/api/v1/auth/register` or `/api/v1/auth/login` and pass `-H "Authorization: Bearer <access_token>"`.)*
 
-#### Run Code Analysis & Verification
 ```bash
-curl -X POST http://localhost:8000/api/v1/analyze \
+# Inspect live 8-node pipeline specification
+curl http://127.0.0.1:8000/api/v1/pipeline/spec
+
+# Start background single-file analysis job (with optional repo_id & model)
+curl -X POST http://127.0.0.1:8000/api/v1/analyze/jobs \
   -H "Content-Type: application/json" \
   -d '{"filepath": "src/api/server.py"}'
-```
 
-#### Run RAG Triad Live Benchmark Suite
-```bash
-curl -X POST http://localhost:8000/api/v1/eval/run \
+# Poll job events & final report
+curl http://127.0.0.1:8000/api/v1/jobs/<job_id>
+
+# Synchronous analysis + SAST + dual-sandbox verification
+curl -X POST http://127.0.0.1:8000/api/v1/analyze \
   -H "Content-Type: application/json" \
-  -d '{}'
-```
+  -d '{"filepath": "src/api/server.py"}'
 
-#### Context-Aware Code Q&A
-```bash
-curl -X POST http://localhost:8000/api/v1/chat/code \
+# Context-aware Code Q&A (uses tiered routing when model is omitted)
+curl -X POST http://127.0.0.1:8000/api/v1/chat/code \
   -H "Content-Type: application/json" \
-  -d '{
-    "question": "Where are Bare Except handlers detected?",
-    "filepath": "src/agents/bug_detection.py",
-    "model": "qwen-2.5-coder-32b"
-  }'
-```
-
-#### SAST Security Audit
-```bash
-curl -X POST http://localhost:8000/api/v1/security/audit \
-  -H "Content-Type: application/json" \
-  -d '{"filepath": "src/agents/security_auditor.py"}'
+  -d '{"question": "Where are Bare Except handlers detected?", "filepath": "src/agents/bug_detection.py"}'
 ```
 
 ---
 
-### 3. CLI Benchmark Runner
+## Testing & Verification
+
+Run the offline/mocked non-benchmark backend suite, frontend tests, and production build:
 
 ```bash
-python src/eval/eval_runner.py
-```
-Exports `eval_report.json` and `eval_report.csv`.
+# Backend non-benchmark unit & integration suite
+python -m pytest tests --ignore-glob="tests/test_benchmark_*.py" -m "not live_llm and not live_docker" -q --tb=short
 
----
-
-## Evaluation & Benchmarks
-
-The retrieval and grounding pipeline is evaluated against a **25-case golden benchmark dataset** (`GOLDEN_BENCHMARK_DATASET` in `src/eval/eval_runner.py`), consisting of curated technical queries mapped to ground-truth AST target chunks, file paths, semantic keywords, and expected answers across the codebase.
-
-### Current Performance Metrics ($n = 25$ Golden Test Cases)
-
-| Metric | Measured Score | Evaluation Methodology |
-| :--- | :---: | :--- |
-| **Context Recall** | **`96.0%`** | 60% chunk ID / AST symbol presence + 40% ground-truth keyword coverage. |
-| **Context Precision (MAP)** | **`78.0%`** | Mean Average Precision of relevant AST chunks in ranked retrieval results. |
-| **Harmonic F1 Score** | **`83.3%`** | Harmonic mean of Precision ($0.78$) and Recall ($0.96$). |
-| **Faithfulness (Grounding)** | **`96.0%`** | Claim-level token grounding verifying technical statements against retrieved context. |
-| **Mean Reciprocal Rank (MRR)** | **`0.780`** | Reciprocal rank of first relevant chunk across test queries. |
-| **Hits@1 Rate** | **`64.0%`** | Target chunk retrieved as top-1 result (16 of 25 cases). |
-| **Hits@3 Rate** | **`96.0%`** | Target chunk present in top-3 results (24 of 25 cases). |
-| **Hits@5 Rate** | **`100.0%`** | Target chunk present in top-5 results (25 of 25 cases). |
-| **Hits@10 Rate** | **`100.0%`** | Target chunk present in top-10 results (25 of 25 cases). |
-| **Benchmark Execution Latency** | **`~415ms – 1200ms`** | Complete in-memory evaluation of all 25 cases. |
-
----
-
-## Testing
-
-The test suite includes 22 test modules covering schema validation, AST chunking, LangGraph execution, SAST security rules, hybrid retrieval, database persistence, and API endpoints.
-
-```bash
-# Run unit & integration tests
-pytest tests/test_all.py -v
-
-# Run full test suite
-pytest tests/
+# Frontend Vitest suite + TypeScript & Vite production build
+cd frontend
+npm test
+npm run build
 ```
 
-### Verified Test Categories
-- `tests/test_all.py`: Core LangGraph pipeline, AST chunker, bug detection, review agent, test generation, and sandbox execution (31 passing unit tests).
-- `tests/test_eval_runner.py` & `tests/test_eval_suite.py`: Evaluation runner metrics calculation and `/api/v1/eval/run` endpoint contracts.
-- `tests/test_security_auditor.py`: OWASP AST security rule matching and vulnerability remediations.
-- `tests/test_hybrid_retriever.py` & `tests/test_reranker.py`: Dense + BM25 RRF fusion and Cross-Encoder re-ranking.
-- `tests/test_db_persistence.py`: SQLAlchemy session lifecycle and Supabase audit persistence.
-- `tests/test_github_webhook.py`: GitHub PR webhook HMAC signature verification and review automation.
+Latest verified results are documented in [`docs/PRODUCTION_VERIFICATION.md`](docs/PRODUCTION_VERIFICATION.md):
+- **Backend offline suite**: `316 passed, 4 skipped, 3 deselected` (`tests/test_production_readiness.py`, `tests/test_pipeline_spec_and_events.py`, `tests/test_sandbox_backends.py`, `tests/test_repository_context.py`, `tests/test_repo_orchestrator.py`, `tests/test_pipeline_integration.py`, `tests/test_fastapi_server.py`, `tests/test_github_webhook.py`, `tests/test_telemetry.py`, `tests/test_model_router.py`, `tests/test_verification_audit.py`, and supporting modules).
+- **Frontend suite & build**: `3` Vitest files (`5` tests) passed (`api.auth.test.ts`, `LangGraphCanvas.test.tsx`, `PipelineProgressPanel.test.tsx`) and `tsc && vite build` exited `0`.
+- **Alembic migration**: `alembic upgrade head` verified cleanly on SQLite (`0001_unified_schema`).
+- **Live local smoke**: Verified Uvicorn (`:8000`) + Vite proxy (`:5173`), `/api/v1/health`, `/api/v1/pipeline/spec`, `/api/v1/auth/register|me|refresh`, `/api/v1/repos/register`, and `/api/v1/analyze/jobs` on `tests/fixtures/crossfile_repo/checkout.py`.
 
 ---
 
-## Known Limitations
+## Production Deployment (Zero-Card Render Free Blueprint)
 
-1. **Benchmark Sample Size ($n=25$)**: The current benchmark suite contains 25 curated golden test cases. While representative of the repository's core components, it is a focused evaluation suite rather than an exhaustive multi-thousand repository benchmark.
-2. **Context Precision vs. Recall Trade-Off**: Context Precision ($78.0\%$) reflects the intentional inclusion of parent/sibling AST scope context during retrieval (to give the LLM surrounding function context), which slightly lowers strict Mean Average Precision while keeping Recall high ($96.0\%$).
-3. **Cloud Container LLM Dependencies**: The backend requires an external cloud LLM API key (`GROQ_API_KEY` or `GEMINI_API_KEY`) when deployed to cloud environments like Render, as local Ollama instances are not available inside serverless/containerized free tiers.
-4. **Sandbox Isolation Level**: The current test execution sandbox uses temporary directory isolation and subprocess execution with process timeouts. For untrusted third-party code in multi-tenant environments, containerized execution (e.g., Docker or gVisor sandbox) should be enabled.
+[`render.yaml`](render.yaml) configures two Render services:
 
----
+1. **Backend Web Service (`ai-software-engineer-backend`)**
+   - Build: `pip install --upgrade pip && pip install -r requirements-lite.txt`
+   - Start: `alembic upgrade head && uvicorn src.api.server:app --host 0.0.0.0 --port $PORT`
+   - Default production flags: `APP_ENV=production`, `ALLOW_ANON_DEV=false`, `ALLOW_SQLITE_FALLBACK=false`, `ALLOW_UNSIGNED_WEBHOOKS=false`, `SANDBOX_BACKEND=e2b`, `EMBEDDING_PROVIDER=gemini`, `VECTOR_STORE_BACKEND=pgvector`.
+   - Required Render Dashboard secrets (`sync: false`): `SUPABASE_DB_URL`, `JWT_SECRET_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `E2B_API_KEY`, `GITHUB_WEBHOOK_SECRET`.
+2. **Frontend Static Site (`ai-software-engineer-frontend`)**
+   - Builds `frontend/dist` and wires `VITE_API_BASE_URL` from the backend service.
 
-## Production Deployment (Render)
-
-The project includes a multi-service blueprint configuration in [`render.yaml`](render.yaml):
-
-1. **Backend Web Service (`ai-software-engineer-backend`)**: Python 3.10 service running `uvicorn src.api.server:app --host 0.0.0.0 --port $PORT`.
-2. **Frontend Static Site (`ai-software-engineer-frontend`)**: Static React build (`npm run build`) served over global CDN.
-3. Configure `GROQ_API_KEY` and `SUPABASE_DB_URL` under Environment Variables in the Render dashboard.
+For self-hosted Docker environments, [`docker-compose.yml`](docker-compose.yml) mounts `./data`, `./chroma_db`, and `/var/run/docker.sock`, or you can deploy [`Dockerfile.sandbox-runner`](Dockerfile.sandbox-runner) separately and set `SANDBOX_BACKEND=remote`, `SANDBOX_REMOTE_URL`, and `SANDBOX_REMOTE_TOKEN`.
 
 ---
 

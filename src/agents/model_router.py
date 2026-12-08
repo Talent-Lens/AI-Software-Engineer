@@ -191,17 +191,25 @@ class ModelProviderChain:
                 chain.append(("ollama", "llama3.1:8b"))
             elif "qwen" in pref or "coder" in pref:
                 if groq_key:
-                    chain.append(("groq", "qwen/qwen3.6-27b"))
+                    chain.append(("groq", "qwen/qwen3.8-27b"))
                 chain.append(("ollama", "qwen2.5:3b"))
 
-        # 2. Add available cloud providers
+        # 2. Add available cloud providers (weak/fast for FAST, strong for DEEP_REASONING)
         if groq_key:
+            from src.config.settings import get_settings
+
+            _s = get_settings()
+            strong_m = _s.effective_strong_model
+            fast_m = _s.effective_fast_model
             if complexity.tier == ComplexityTier.DEEP_REASONING:
-                chain.append(("groq", "openai/gpt-oss-120b"))
-                chain.append(("groq", "qwen/qwen3.6-27b"))
+                chain.append(("groq", strong_m))
+                chain.append(("groq", fast_m))
+            elif complexity.tier == ComplexityTier.BALANCED:
+                chain.append(("groq", fast_m))
+                chain.append(("groq", strong_m))
             else:
-                chain.append(("groq", "qwen/qwen3.6-27b"))
-                chain.append(("groq", "openai/gpt-oss-120b"))
+                chain.append(("groq", fast_m))
+                chain.append(("groq", "qwen/qwen3.8-27b"))
 
         if gemini_key:
             chain.append(("gemini", "gemini-3.7-flash"))
@@ -293,7 +301,7 @@ class ModelProviderChain:
         messages.append({"role": "user", "content": prompt})
 
         candidate_models = [model]
-        for fallback_m in ["qwen/qwen3.6-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]:
+        for fallback_m in ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]:
             if fallback_m not in candidate_models:
                 candidate_models.append(fallback_m)
 

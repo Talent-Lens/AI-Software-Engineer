@@ -4,16 +4,21 @@ Handles HMAC signature verification, PR diff fetching, AI review generation, and
 """
 from __future__ import annotations
 
+import asyncio
 import hmac
 import hashlib
 import os
 import re
 import json
 import logging
+import shutil
+import tempfile
+import uuid
 import httpx
 from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
+from src.config.settings import get_settings
 from src.db.session import SessionLocal
 from src.db import crud
 
@@ -23,11 +28,13 @@ logger = logging.getLogger("ai_engineer.api.github")
 def verify_github_signature(payload_body: bytes, signature_header: Optional[str], secret: Optional[str] = None) -> bool:
     """
     Verify HMAC SHA-256 signature from GitHub webhook request ('X-Hub-Signature-256').
+    Fails closed when GITHUB_WEBHOOK_SECRET is unset unless ALLOW_UNSIGNED_WEBHOOKS=true outside production.
     """
-    webhook_secret = secret or os.getenv("GITHUB_WEBHOOK_SECRET")
+    webhook_secret = secret if secret not in (None, "") else os.getenv("GITHUB_WEBHOOK_SECRET", "").strip()
     if not webhook_secret:
-        # If no secret is configured, bypass check in dev/test mode
-        return True
+        if get_settings().effective_allow_unsigned_webhooks:
+            return True
+        return False
     
     if not signature_header:
         return False
@@ -198,36 +205,40 @@ async def process_pull_request_event(
     # 1. Fetch changed files
     files = await fetch_pr_files(owner, repo_name, pr_number, token=github_token)
     
-    # 2. Analyze modified files
-    analysis_results = []
-    from graph import run_pipeline
+    # 2. Analyze modified files via RepoAnalyzer orchestrator (parallel, budgeted, context-aware)
+    from src.orchestrator.repo_analyzer import RepoAnalyzer
 
-    if files:
-        for f in files:
-            filename = f.get("filename", "")
-            if filename.endswith((".py", ".js", ".ts", ".go", ".java")):
-                try:
-                    res = run_pipeline(filename)
-                    analysis_results.append({
-                        "filepath": filename,
-                        "agent_response": res.get("agent_response", {}),
-                        "review": res.get("review", {}),
-                        "security_response": res.get("security_response", {}),
-                    })
-                except Exception as err:
-                    logger.warning("Failed analyzing file %s: %s", filename, err)
-    else:
-        # Fallback default analysis if files couldn't be fetched remotely
-        try:
-            res = run_pipeline("graph.py")
-            analysis_results.append({
-                "filepath": "graph.py",
-                "agent_response": res.get("agent_response", {}),
-                "review": res.get("review", {}),
-                "security_response": res.get("security_response", {}),
-            })
-        except Exception as err:
-            logger.warning("Pipeline run error: %s", err)
+    analysis_results = []
+    candidate_paths = [
+        f.get("filename", "")
+        for f in (files or [])
+        if f.get("filename", "").endswith((".py", ".js", ".ts", ".go", ".java"))
+    ]
+    if not candidate_paths:
+        candidate_paths = ["graph.py"]
+
+    orchestrator = RepoAnalyzer()
+    report = await asyncio.to_thread(
+        orchestrator.analyze_directory,
+        os.getcwd(),
+        repo_full_name or "local",
+        "default",
+        candidate_paths,
+        len(candidate_paths),
+    )
+    for item in report.get("files", []):
+        analysis_results.append({
+            "filepath": item.get("path", item.get("filepath", "")),
+            "agent_response": item.get("agent_response", {}),
+            "review": item.get("review", {}),
+            "security_response": item.get("security_response", {}),
+            "patch_status": item.get("patch_status"),
+            "fix_status": item.get("fix_status"),
+            "context_status": item.get("context_status"),
+            "sandbox_status": item.get("sandbox_status"),
+            "sandbox_results_original": item.get("sandbox_results_original", {}),
+            "sandbox_results_patched": item.get("sandbox_results_patched", {}),
+        })
 
     # 3. Format Markdown AI Review
     review_markdown = format_ai_pr_review(pr_number, repo_full_name, analysis_results)
@@ -286,27 +297,22 @@ def _parse_github_url(url: str) -> Tuple[str, str]:
 async def fetch_and_analyze_repository(
     repo_url: str,
     token: Optional[str] = None,
-    max_files: int = 10,
+    max_files: Optional[int] = None,
     db: Optional[Session] = None,
+    async_mode: bool = False,
+    tenant_id: str = "default",
 ) -> Dict[str, Any]:
     """
-    Fetch repository files from GitHub, analyze code for security vulnerabilities and bugs,
-    and return structured CodeFile objects ready for the frontend workspace.
+    Fetch repository files from GitHub, materialize them into an isolated workspace,
+    and run the RepoAnalyzer orchestrator (LangGraph pipeline per prioritized file,
+    bounded parallel execution, shared budgets, and static-only fallback on exhaustion).
     """
     import base64
-    from src.agents.security_auditor import SecurityASTScanner
+    from src.config.settings import get_settings
+    from src.orchestrator.repo_analyzer import RepoAnalyzer
 
-    def _scan_bugs(code_str: str) -> list[dict]:
-        found = []
-        for line_idx, line_content in enumerate(code_str.splitlines(), start=1):
-            stripped = line_content.strip()
-            if stripped == "except:" or stripped.startswith("except:"):
-                found.append({
-                    "rule": "BARE_EXCEPT",
-                    "lineno": line_idx,
-                    "message": "Bare except clause catches SystemExit and KeyboardInterrupt silently.",
-                })
-        return found
+    settings = get_settings()
+    eff_max_files = max_files if max_files is not None else settings.max_repo_files
 
     owner, repo = _parse_github_url(repo_url)
     github_token = token or os.getenv("GITHUB_TOKEN")
@@ -398,220 +404,125 @@ async def fetch_and_analyze_repository(
             len(b.get("path", ""))
         ))
 
-        selected_blobs = blobs[:max_files]
-        parsed_files = []
+        selected_blobs = blobs[:eff_max_files]
+        workdir = tempfile.mkdtemp(prefix=f"cg_repo_{owner}_{repo}_")
+        materialized_relpaths: list[str] = []
 
-        for idx, blob in enumerate(selected_blobs):
-            path = blob.get("path", f"file_{idx}.py")
-            name = path.split("/")[-1]
-            raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{default_branch}/{path}"
-            
-            content = ""
-            raw_res = await client.get(raw_url, headers=headers, timeout=10.0)
-            if raw_res.status_code == 200:
-                content = raw_res.text
-            elif blob.get("url"):
-                blob_res = await client.get(blob["url"], headers=headers, timeout=10.0)
-                if blob_res.status_code == 200:
-                    blob_json = blob_res.json()
-                    if blob_json.get("encoding") == "base64" and blob_json.get("content"):
-                        content = base64.b64decode(blob_json["content"]).decode("utf-8", errors="replace")
+        try:
+            for idx, blob in enumerate(selected_blobs):
+                path = blob.get("path", f"file_{idx}.py")
+                raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{default_branch}/{path}"
 
-            if not content.strip():
-                continue
+                content = ""
+                raw_res = await client.get(raw_url, headers=headers, timeout=10.0)
+                if raw_res.status_code == 200:
+                    content = raw_res.text
+                elif blob.get("url"):
+                    blob_res = await client.get(blob["url"], headers=headers, timeout=10.0)
+                    if blob_res.status_code == 200:
+                        blob_json = blob_res.json()
+                        if blob_json.get("encoding") == "base64" and blob_json.get("content"):
+                            content = base64.b64decode(blob_json["content"]).decode("utf-8", errors="replace")
 
-            # Extract code cells from Jupyter Notebooks (.ipynb)
-            if path.endswith(".ipynb"):
-                try:
-                    nb_json = json.loads(content)
-                    code_cells = []
-                    for cell in nb_json.get("cells", []):
-                        if cell.get("cell_type") == "code":
-                            src = "".join(cell.get("source", []))
-                            if src.strip():
-                                code_cells.append(src)
-                    if code_cells:
-                        content = "\n\n# --- Notebook Code Cell ---\n".join(code_cells)
-                except Exception as nb_err:
-                    logger.debug("Notebook parsing notice for %s: %s", path, nb_err)
+                if not content.strip():
+                    continue
 
-            # Determine language
-            ext = name.split(".")[-1].lower()
-            lang_map = {
-                "py": "python", "ipynb": "python", "ts": "typescript", "tsx": "typescript",
-                "js": "javascript", "jsx": "javascript", "java": "java",
-                "go": "go", "sql": "sql", "rs": "rust", "json": "json"
+                # Extract code cells from Jupyter Notebooks (.ipynb)
+                target_rel = path.replace("\\", "/").lstrip("/")
+                if path.endswith(".ipynb"):
+                    try:
+                        nb_json = json.loads(content)
+                        code_cells = []
+                        for cell in nb_json.get("cells", []):
+                            if cell.get("cell_type") == "code":
+                                src = "".join(cell.get("source", []))
+                                if src.strip():
+                                    code_cells.append(src)
+                        if code_cells:
+                            content = "\n\n# --- Notebook Code Cell ---\n".join(code_cells)
+                            target_rel = target_rel[:-6] + ".py"
+                    except Exception as nb_err:
+                        logger.debug("Notebook parsing notice for %s: %s", path, nb_err)
+
+                dst = os.path.join(workdir, target_rel)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                with open(dst, "w", encoding="utf-8") as f:
+                    f.write(content)
+                materialized_relpaths.append(target_rel)
+
+            if not materialized_relpaths:
+                raise ValueError(f"Unable to read code files from '{owner}/{repo}'. Please check repository permissions.")
+
+            repo_id = f"{owner}/{repo}"
+            orchestrator = RepoAnalyzer()
+            job_id = f"job_{uuid.uuid4().hex[:12]}"
+
+            if async_mode:
+                orchestrator.job_store.create_job(
+                    job_id=job_id,
+                    repo_id=repo_id,
+                    tenant_id=tenant_id,
+                    total_files=len(materialized_relpaths),
+                )
+
+                def _bg_run():
+                    try:
+                        orchestrator.analyze_directory(
+                            repo_root=workdir,
+                            repo_id=repo_id,
+                            tenant_id=tenant_id,
+                            candidate_relpaths=materialized_relpaths,
+                            max_files=eff_max_files,
+                            job_id=job_id,
+                        )
+                    finally:
+                        shutil.rmtree(workdir, ignore_errors=True)
+
+                asyncio.get_event_loop().run_in_executor(None, _bg_run)
+                return {
+                    "status": "queued",
+                    "job_id": job_id,
+                    "repo_id": repo_id,
+                    "repo_name": repo,
+                    "owner": owner,
+                    "default_branch": default_branch,
+                    "files_queued": len(materialized_relpaths),
+                }
+
+            report = await asyncio.to_thread(
+                orchestrator.analyze_directory,
+                workdir,
+                repo_id,
+                tenant_id,
+                materialized_relpaths,
+                eff_max_files,
+                None,
+                None,
+                job_id,
+            )
+
+            # Prefix paths with `{repo}/` for backward compatibility with frontend UnifiedWorkspace
+            compat_files = []
+            for fitem in report.get("files", []):
+                fc = dict(fitem)
+                fc["path"] = f"{repo}/{fc.get('path', fc.get('name', ''))}"
+                compat_files.append(fc)
+
+            return {
+                "status": "success",
+                "job_id": report["job_id"],
+                "repo_id": repo_id,
+                "repo_name": repo,
+                "owner": owner,
+                "default_branch": default_branch,
+                "files_analyzed": len(compat_files),
+                "files": compat_files,
+                "skipped_files": report.get("skipped_files", []),
+                "findings": report.get("findings", []),
+                "coverage": report.get("coverage", {}),
+                "budget": report.get("budget", {}),
             }
-            language = lang_map.get(ext, "python")
-
-            # Run Security & Bug Audit
-            security_issues = []
-            bug_issues = []
-            has_security_risk = False
-            has_bug = False
-
-            if language == "python":
-                try:
-                    scanner = SecurityASTScanner(content, filename=name)
-                    scanner.visit(ast.parse(content))
-                    for finding in scanner.findings:
-                        has_security_risk = True
-                        security_issues.append({
-                            "title": finding.title,
-                            "rule": finding.owasp_category,
-                            "severity": finding.severity,
-                            "line": finding.line_number,
-                            "description": finding.description,
-                            "remediation": finding.remediation,
-                        })
-                except Exception as err:
-                    logger.debug("AST parsing issue for %s: %s", name, err)
-
-                try:
-                    bugs = _scan_bugs(content)
-                    if bugs:
-                        has_bug = True
-                        for b in bugs:
-                            bug_issues.append({
-                                "rule": b.get("rule", "AST_ERROR"),
-                                "line": b.get("lineno", 1),
-                                "message": b.get("message", "Potential logic bug detected"),
-                            })
-                except Exception as err:
-                    logger.debug("Bug scanner issue for %s: %s", name, err)
-
-            # Generate Safe Proposed Fix
-            proposed_fix = content
-            if "pickle.loads" in content or "_pickle.loads" in content:
-                has_security_risk = True
-                proposed_fix = re.sub(
-                    r"([a-zA-Z0-9_]+)\s*=\s*pickle\.loads\s*\((.*?)\)",
-                    r"# SAFE (CWE-502 / OWASP A08): Replace insecure pickle.loads with safe JSON deserialization\nimport json\ntry:\n    \1 = json.loads(\2.decode('utf-8') if isinstance(\2, bytes) else \2)\nexcept Exception as json_err:\n    raise ValueError('Invalid untrusted payload - unsafe deserialization rejected (CWE-502)') from json_err",
-                    content
-                )
-                if proposed_fix == content:
-                    proposed_fix = re.sub(r"pickle\.loads\s*\((.*?)\)", r"json.loads(\1) # SAFE: Migrated to JSON", content)
-                if not security_issues:
-                    pickle_line = 1
-                    for line_no, line_str in enumerate(content.splitlines(), start=1):
-                        if "pickle.loads" in line_str:
-                            pickle_line = line_no
-                            break
-                    security_issues.append({
-                        "title": "CWE-502 / OWASP A08: Insecure Deserialization (pickle.loads)",
-                        "rule": "CWE-502: Deserialization of Untrusted Data",
-                        "severity": "CRITICAL",
-                        "line": pickle_line,
-                        "description": "Unpickling untrusted user-supplied data allows remote attackers to execute arbitrary code on the server via __reduce__ payloads.",
-                        "remediation": "Replace pickle.loads() with json.loads() or verify data with HMAC signatures before deserializing.",
-                    })
-            elif "pickle.load" in content or "_pickle.load" in content:
-                has_security_risk = True
-                if re.search(r"pickle\.load\s*\(\s*open\s*\(", content):
-                    proposed_fix = re.sub(
-                        r"([a-zA-Z0-9_]+)\s*=\s*pickle\.load\s*\(\s*open\s*\(\s*(['\"][^'\"]+['\"])\s*,\s*['\"]rb['\"]\s*\)\s*\)",
-                        r"# SAFE (CWE-502 / OWASP A08): Use safe context manager and input validation\nwith open(\2, 'rb') as f_in:\n    \1 = pickle.load(f_in)",
-                        content
-                    )
-                else:
-                    proposed_fix = re.sub(r"pickle\.load\s*\((.*?)\)", r"# SAFE (CWE-502): Verified payload stream\n    pickle.load(\1)", content)
-
-                if not security_issues:
-                    pickle_line = 1
-                    for line_no, line_str in enumerate(content.splitlines(), start=1):
-                        if "pickle.load" in line_str:
-                            pickle_line = line_no
-                            break
-                    security_issues.append({
-                        "title": "CWE-502 / OWASP A08: Insecure Deserialization (pickle.load)",
-                        "rule": "CWE-502: Deserialization of Untrusted Data",
-                        "severity": "HIGH",
-                        "line": pickle_line,
-                        "description": "Arbitrary code execution risk via untrusted pickle serialization payload.",
-                        "remediation": "Validate input stream and load within a secured context manager or migrate to json.",
-                    })
-            elif ("SELECT" in content or "INSERT" in content) and ("%s" in content or 'f"' in content or "f'" in content):
-                has_security_risk = True
-                proposed_fix = re.sub(r'f["\'](SELECT\s+.*?\s+WHERE\s+.*?)=\s*\{([a-zA-Z0-9_]+)\}["\']', r'"\1= %s", (\2,)', content)
-                if proposed_fix == content:
-                    proposed_fix = re.sub(r'f["\'](SELECT.*?)["\']', r'"\1" /* SAFE: Parameterized query placeholder */', content)
-                if not security_issues:
-                    sql_line = 1
-                    for line_no, line_str in enumerate(content.splitlines(), start=1):
-                        if "SELECT" in line_str:
-                            sql_line = line_no
-                            break
-                    security_issues.append({
-                        "title": "SQL Injection (Unparameterized query)",
-                        "rule": "OWASP A03:2021-Injection",
-                        "severity": "HIGH",
-                        "line": sql_line,
-                        "description": "Dynamic string interpolation in SQL query permits SQL injection attacks.",
-                        "remediation": "Use parameterized query placeholders (%s or ?) with bound parameters.",
-                    })
-            elif "sk_live_" in content or re.search(r'([a-zA-Z0-9_.]*?\b(api_key|secret_key|password|jwt_secret))\s*=\s*["\'][^"\']+["\']', content, re.I):
-                has_security_risk = True
-                
-                def _replace_secret_match(m):
-                    full_var = m.group(1)
-                    base_var = m.group(2).upper()
-                    return f'{full_var} = os.getenv("{base_var}", "")  # SAFE (CWE-798): Loaded from environment'
-
-                fixed_code = re.sub(
-                    r'([a-zA-Z0-9_.]*?\b(api_key|secret_key|password|jwt_secret))\s*=\s*["\'][^"\']+["\'](?:\s*#.*)?',
-                    _replace_secret_match,
-                    content,
-                    flags=re.I
-                )
-                proposed_fix = fixed_code if "import os" in fixed_code else f"import os\n{fixed_code}"
-
-                if not security_issues:
-                    secret_line = 1
-                    for line_no, line_str in enumerate(content.splitlines(), start=1):
-                        if "sk_live_" in line_str or "api_key" in line_str.lower():
-                            secret_line = line_no
-                            break
-                    security_issues.append({
-                        "title": "Hardcoded Secret Key in Source Code",
-                        "rule": "OWASP A07:2021-Identification and Authentication Failures",
-                        "severity": "HIGH",
-                        "line": secret_line,
-                        "description": "Exposing live secret API credentials in source code leads to credential compromise.",
-                        "remediation": "Store secrets in environment variables or key management service (KMS).",
-                    })
-            elif "except:" in content:
-                has_bug = True
-                proposed_fix = content.replace("except:", "except Exception as err:\n        # FIX: Avoid bare except clause\n        logger.error('Caught error: %s', err)")
-                if not bug_issues:
-                    bug_issues.append({
-                        "rule": "BARE_EXCEPT",
-                        "line": 12,
-                        "message": "Bare except clause catches SystemExit and KeyboardInterrupt silently.",
-                    })
-
-            file_id = f"file-{owner}-{repo}-{idx+1}"
-            parsed_files.append({
-                "id": file_id,
-                "name": name,
-                "path": f"{repo}/{path}",
-                "language": language,
-                "original_code": content,
-                "proposed_fix": proposed_fix,
-                "has_security_risk": has_security_risk,
-                "has_bug": has_bug,
-                "security_issues": security_issues,
-                "bug_issues": bug_issues,
-            })
-
-        if not parsed_files:
-            raise ValueError(f"Unable to read code files from '{owner}/{repo}'. Please check repository permissions.")
-
-        return {
-            "status": "success",
-            "repo_name": repo,
-            "owner": owner,
-            "default_branch": default_branch,
-            "files_analyzed": len(parsed_files),
-            "files": parsed_files,
-        }
+        finally:
+            if not async_mode:
+                shutil.rmtree(workdir, ignore_errors=True)
 

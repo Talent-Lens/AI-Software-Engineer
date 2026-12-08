@@ -12,24 +12,50 @@ services:
     runtime: python
     region: oregon
     plan: free
-    buildCommand: "pip install --upgrade pip && pip install -r requirements.txt"
-    startCommand: "uvicorn src.api.server:app --host 0.0.0.0 --port $PORT"
+    buildCommand: "pip install --upgrade pip && pip install -r requirements-lite.txt"
+    startCommand: "alembic upgrade head && uvicorn src.api.server:app --host 0.0.0.0 --port $PORT"
     healthCheckPath: /api/v1/health
     envVars:
       - key: PYTHON_VERSION
-        value: 3.10.0
+        value: 3.11.0
       - key: PORT
         value: 10000
+      - key: APP_ENV
+        value: production
+      - key: ALLOW_ANON_DEV
+        value: "false"
+      - key: ALLOW_SQLITE_FALLBACK
+        value: "false"
+      - key: ALLOW_UNSIGNED_WEBHOOKS
+        value: "false"
       - key: SUPABASE_DB_URL
         sync: false
       - key: DATABASE_URL
         sync: false
       - key: GITHUB_TOKEN
         sync: false
+      - key: GITHUB_WEBHOOK_SECRET
+        sync: false
       - key: GROQ_API_KEY
         sync: false
+      - key: GROQ_STRONG_MODEL
+        value: openai/gpt-oss-120b
+      - key: GROQ_FAST_MODEL
+        value: openai/gpt-oss-20b
       - key: GEMINI_API_KEY
         sync: false
+      - key: EMBEDDING_PROVIDER
+        value: gemini
+      - key: VECTOR_STORE_BACKEND
+        value: pgvector
+      - key: ENABLE_SANDBOX
+        value: "true"
+      - key: SANDBOX_BACKEND
+        value: e2b
+      - key: E2B_API_KEY
+        sync: false
+      - key: E2B_TEMPLATE
+        value: code-interpreter-v1
       - key: GITHUB_APP_ID
         sync: false
       - key: GITHUB_APP_SLUG
@@ -42,16 +68,10 @@ services:
         sync: false
       - key: FRONTEND_BASE_URL
         sync: false
-      - key: GROQ_API_KEY
-        sync: false
-      - key: GEMINI_API_KEY
-        sync: false
       - key: JWT_SECRET_KEY
         sync: false
       - key: BENCHMARK_MODE
         value: readonly
-      - key: OLLAMA_BASE_URL
-        value: http://localhost:11434
 
   # -----------------------------------------------------------
   # 2. React + Vite Frontend Static Site (Global CDN)

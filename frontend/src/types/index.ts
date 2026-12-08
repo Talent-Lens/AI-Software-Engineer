@@ -1,6 +1,99 @@
 export type ActiveTab = 'explorer' | 'langgraph' | 'diff' | 'eval' | 'settings';
 export type UIMode = 'simple' | 'advanced';
 
+export interface SandboxExecutionResult {
+  status: 'PASSED' | 'FAILED' | 'ERROR' | 'TIMEOUT' | 'SKIPPED';
+  exit_code: number;
+  passed_count: number;
+  failed_count: number;
+  duration: number;
+  stdout: string;
+  stderr: string;
+  error_traceback?: string | null;
+  executed_in_container?: boolean;
+  cleanup_verified?: boolean;
+  per_function?: Record<string, any>;
+  security_profile?: Record<string, any>;
+}
+
+export interface TestGenerationResult {
+  status?: string;
+  filepath?: string;
+  language?: string;
+  function_count?: number;
+  per_function?: Record<string, string>;
+  generation_errors?: Record<string, string>;
+  summary?: string;
+}
+
+export interface ProposedFixEntry {
+  function: string;
+  line_start: number;
+  line_end: number;
+  original_snippet: string;
+  replacement_snippet: string;
+  rationale: string;
+}
+
+export interface SecurityDiffResult {
+  findings_original?: any[];
+  findings_patched?: any[];
+  new_findings_introduced_by_patch?: any[];
+  resolved_findings?: any[];
+  has_new_high_or_critical?: boolean;
+  patched_scanned?: boolean;
+}
+
+export interface TestAnalysisResult {
+  verdict?: string;
+  classification?: string;
+  failure_classification?: string;
+  fix_status?: string;
+  loop_target?: string | null;
+  repair_feedback?: string | null;
+  per_function?: Record<string, any>;
+  refinable_functions?: string[];
+  dependency_unavailable_functions?: string[];
+  missing_modules?: string[];
+  possible_bug_functions?: string[];
+  ambiguous_functions?: string[];
+  passed_functions?: number;
+  total_functions?: number;
+  requires_manual_review?: boolean;
+  summary?: string;
+}
+
+export interface BackendAnalysisResult {
+  filepath: string;
+  status: string;
+  pipeline_status?: string;
+  review_approved?: boolean;
+  agent_response: Record<string, any>;
+  review: Record<string, any>;
+  security_response: Record<string, any>;
+  security_diff?: SecurityDiffResult;
+  attempts: number;
+  proposed_fix?: ProposedFixEntry[];
+  patched_code?: string | null;
+  patch_status?: string;
+  patch_error?: string | null;
+  fix_status?: string;
+  test_generation?: TestGenerationResult;
+  sandbox_results?: SandboxExecutionResult;
+  sandbox_results_original?: SandboxExecutionResult;
+  sandbox_results_patched?: SandboxExecutionResult;
+  test_analysis?: TestAnalysisResult;
+  test_attempts?: number;
+  repair_attempts?: number;
+  exit_reason?: string;
+  errors?: string[];
+  context_status?: string;
+  context_reason?: string;
+  sandbox_status?: string;
+  sandbox_reason?: string;
+  repo_id?: string;
+}
+
 export interface CodeFile {
   id: string;
   name: string;
@@ -13,6 +106,28 @@ export interface CodeFile {
   docstringStatus: 'missing' | 'generated' | 'verified';
   lineCitations: { line: number; text: string; status: 'verified' | 'hallucinated' }[];
   securityIssues: { severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW'; title: string; line: number; rule: string; cwe?: string; description?: string; remediation?: string }[];
+  testGeneration?: TestGenerationResult;
+  sandboxResults?: SandboxExecutionResult;
+  sandboxResultsOriginal?: SandboxExecutionResult;
+  sandboxResultsPatched?: SandboxExecutionResult;
+  testAnalysis?: TestAnalysisResult;
+  securityDiff?: SecurityDiffResult;
+  proposedFixEntries?: ProposedFixEntry[];
+  patchStatus?: string;
+  patchError?: string | null;
+  fixStatus?: string;
+  repairAttempts?: number;
+  exitReason?: string;
+  reviewApproved?: boolean;
+  pipelineStatus?: string;
+  backendErrors?: string[];
+  contextStatus?: string;
+  contextReason?: string;
+  sandboxStatus?: string;
+  sandboxReason?: string;
+  analysisMode?: string;
+  staticOnlyReason?: string;
+  repoId?: string;
 }
 
 export type GraphNodeStatus = 'idle' | 'running' | 'success' | 'error';
@@ -29,6 +144,65 @@ export interface GraphNode {
   logs?: string[];
 }
 
+export type LiveNodeStatus = 'pending' | 'running' | 'done' | 'skipped' | 'failed' | 'retrying';
+
+export interface PipelineNodeSpec {
+  id: string;
+  label: string;
+  description: string;
+  order: number;
+  conditional: boolean;
+  max_attempts?: number;
+}
+
+export interface PipelineSpec {
+  version: string;
+  node_count: number;
+  max_review_attempts?: number;
+  max_test_attempts?: number;
+  max_repair_attempts?: number;
+  nodes: PipelineNodeSpec[];
+}
+
+export interface PipelineEvent {
+  seq?: number;
+  event_type: string;
+  run_id: string;
+  job_id?: string | null;
+  tenant_id?: string;
+  file: string;
+  node?: string | null;
+  timestamp: string;
+  duration_ms?: number;
+  summary?: string;
+  reason?: string;
+  attempt?: number;
+  max_attempts?: number;
+  metadata?: Record<string, any>;
+}
+
+export interface FileNodeProgress {
+  status: LiveNodeStatus;
+  durationMs?: number;
+  summary?: string;
+  reason?: string;
+  attempt?: number;
+  maxAttempts?: number;
+  metadata?: Record<string, any>;
+}
+
+export interface FileProgressState {
+  file: string;
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'static-only' | 'cached';
+  activeNodeId?: string | null;
+  repairAttempt: number;
+  maxRepairAttempts: number;
+  staticOnlyReason?: string;
+  throttleMessage?: string;
+  nodes: Record<string, FileNodeProgress>;
+  events: PipelineEvent[];
+}
+
 export interface PipelineExecutionState {
   isExecuting: boolean;
   activeNodeId: string | null;
@@ -37,6 +211,14 @@ export interface PipelineExecutionState {
   traceId?: string;
   startTime?: string;
   endTime?: string;
+  spec?: PipelineSpec | null;
+  specError?: string | null;
+  events?: PipelineEvent[];
+  fileProgressMap?: Record<string, FileProgressState>;
+  activeFile?: string;
+  jobId?: string | null;
+  jobStatus?: 'idle' | 'running' | 'completed' | 'failed' | 'cancelled';
+  errorMessage?: string | null;
 }
 
 export interface RAGTriadMetrics {

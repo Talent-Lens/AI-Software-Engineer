@@ -13,21 +13,51 @@ class HealthResponse(BaseModel):
     database: str = "connected"
     vector_store: str = "ready"
     timestamp: str
-    llm_providers: Optional[dict[str, bool]] = None
+    llm_providers: Optional[dict[str, Any]] = None
+    chroma: Optional[dict[str, Any]] = None
+    sandbox: Optional[dict[str, Any]] = None
+    job_store: Optional[dict[str, Any]] = None
+    reranker: Optional[dict[str, Any]] = None
 
 
 class AnalyzeRequest(BaseModel):
     filepath: str = Field(..., description="Path to the file to analyze relative to repo or absolute")
     query: Optional[str] = Field(None, description="Optional custom query or instructions for analysis")
+    code: Optional[str] = Field(None, description="Optional inline source code for uploaded/pasted/remote files")
+    language: Optional[str] = Field(None, description="Optional language hint for inline source code")
+    repo_id: Optional[str] = Field(None, description="Optional registered repository ID for RAG context retrieval")
+    model: Optional[str] = Field(None, description="Optional preferred LLM model identifier")
 
 
 class AnalyzeResponse(BaseModel):
     filepath: str
     status: str
+    pipeline_status: str = "completed"
+    review_approved: bool = False
+    review_status: Optional[str] = None
     agent_response: dict[str, Any]
     review: dict[str, Any]
     security_response: dict[str, Any]
+    security_diff: dict[str, Any] = Field(default_factory=dict)
     attempts: int
+    proposed_fix: list[dict[str, Any]] = Field(default_factory=list)
+    patched_code: Optional[str] = None
+    patch_status: str = "no_fix_proposed"
+    patch_error: Optional[str] = None
+    fix_status: str = "no_fix_proposed"
+    test_generation: dict[str, Any] = Field(default_factory=dict)
+    sandbox_results: dict[str, Any] = Field(default_factory=dict)
+    sandbox_results_original: dict[str, Any] = Field(default_factory=dict)
+    sandbox_results_patched: dict[str, Any] = Field(default_factory=dict)
+    test_analysis: dict[str, Any] = Field(default_factory=dict)
+    test_attempts: int = 0
+    repair_attempts: int = 0
+    exit_reason: str = "completed"
+    errors: list[str] = Field(default_factory=list)
+    context_status: Optional[str] = None
+    context_reason: Optional[str] = None
+    sandbox_status: Optional[str] = None
+    sandbox_reason: Optional[str] = None
 
 
 class ChunkSchema(BaseModel):
@@ -159,6 +189,7 @@ class CodeChatRequest(BaseModel):
 
 
 class CodeChatResponse(BaseModel):
+    model_config = {"protected_namespaces": ()}
     answer: str = Field(..., description="LLM generated answer")
     model_used: str = Field(..., description="Model used to generate response")
     provider_used: str = Field(..., description="Provider used (groq, gemini, ollama, rule-engine)")

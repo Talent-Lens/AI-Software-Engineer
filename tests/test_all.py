@@ -3,9 +3,11 @@ Unit Test Suite for AI Software Engineer Platform
 Verifies schema, AST chunker, bug detection, review agent, test generation, RAG prompt building, and LangGraph pipeline.
 """
 
+import os
 import tempfile
 import unittest
 from unittest.mock import patch
+import pytest
 
 from src.schema import Chunk, RetrievalResult, AgentResponse
 from src.indexing.chunker import chunk_file
@@ -19,9 +21,19 @@ from src.agents.review_agent import (
     verify_syntax_and_lint,
 )
 from src.agents.test_generation import get_function_chunks, analyze_and_generate
-from src.sandbox.runner import execute_tests_in_sandbox
+from src.sandbox.runner import execute_tests_in_sandbox, check_docker_available
 from src.retrieval.rag import build_prompt, retrieve_context
 from graph import run_pipeline
+
+
+def _docker_daemon_available() -> bool:
+    if os.environ.get("ENABLE_SANDBOX", "true").strip().lower() in ("false", "0", "no"):
+        return False
+    try:
+        check_docker_available()
+        return True
+    except Exception:
+        return False
 
 
 class TestSchema(unittest.TestCase):
@@ -104,7 +116,8 @@ class TestBugDetection(unittest.TestCase):
 
 
 class TestReviewAgent(unittest.TestCase):
-    def test_review_approved(self):
+    @patch("src.agents.review_agent.LLMReviewVerifier.verify", return_value={"overall_verdict": "approve", "comments": "ok"})
+    def test_review_approved(self, _mock_verify):
         mock_response = {
             "summary": "Issue 1: foo[bare_except]\nWHY it matters: bad\nWHICH LINE(S): 4-5\nPOSSIBLE FIX: specify Exception",
             "details": {"raw_findings": "ISSUE 1:\n  type: bare_except\n  location: foo\n  lines: 4-5\n"},
@@ -236,6 +249,7 @@ class TestTestGeneration(unittest.TestCase):
         self.assertEqual(len(funcs), 1)
         self.assertEqual(funcs[0].name, "add")
 
+    @unittest.skipUnless(_docker_daemon_available(), "Docker daemon is unreachable; skipping live sandbox test.")
     def test_sandbox_passing_tests(self):
         source_code = "def add(a, b):\n    return a + b\n"
         with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
@@ -248,6 +262,7 @@ class TestTestGeneration(unittest.TestCase):
         self.assertEqual(res["exit_code"], 0)
         self.assertGreaterEqual(res["passed_count"], 1)
 
+    @unittest.skipUnless(_docker_daemon_available(), "Docker daemon is unreachable; skipping live sandbox test.")
     def test_sandbox_failing_tests(self):
         source_code = "def multiply(a, b):\n    return a * b\n"
         with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
@@ -260,6 +275,7 @@ class TestTestGeneration(unittest.TestCase):
         self.assertNotEqual(res["exit_code"], 0)
         self.assertIsNotNone(res["error_traceback"])
 
+    @unittest.skipUnless(_docker_daemon_available(), "Docker daemon is unreachable; skipping live sandbox test.")
     @patch("src.agents.test_generation.refine_failing_tests")
     @patch("src.agents.test_generation.generate_tests_for_function")
     def test_sandbox_self_correction_loop(self, mock_gen, mock_refine):
@@ -277,6 +293,65 @@ class TestTestGeneration(unittest.TestCase):
         self.assertEqual(res["confidence"], 1.0)
         self.assertIn("Verified pytest suite", res["summary"])
         mock_refine.assert_called_once()
+
+    def test_sandbox_no_host_env_leak(self):
+        source_code = "def get_val():\n    return 42\n"
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
+            f.write(source_code)
+            f.flush()
+
+            os.environ["CRITICAL_HOST_SECRET"] = "super-secret-production-token-999"
+            try:
+                test_code = (
+                    "import os\n"
+                    "def test_secret_not_leaked():\n"
+                    "    assert 'CRITICAL_HOST_SECRET' not in os.environ\n"
+                )
+                res = execute_tests_in_sandbox(f.name, test_code)
+            finally:
+                os.environ.pop("CRITICAL_HOST_SECRET", None)
+
+        self.assertEqual(res["status"], "PASSED")
+        self.assertEqual(res["exit_code"], 0)
+
+    def test_sandbox_network_isolated(self):
+        source_code = "def ping():\n    return True\n"
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
+            f.write(source_code)
+            f.flush()
+
+            test_code = (
+                "import urllib.request\n"
+                "import pytest\n"
+                "def test_outbound_network_blocked():\n"
+                "    with pytest.raises(Exception):\n"
+                "        urllib.request.urlopen('http://1.1.1.1', timeout=2)\n"
+            )
+            res = execute_tests_in_sandbox(f.name, test_code)
+
+        self.assertEqual(res["status"], "PASSED")
+        self.assertEqual(res["exit_code"], 0)
+
+    def test_sandbox_disabled_flag(self):
+        source_code = "def add(a, b):\n    return a + b\n"
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
+            f.write(source_code)
+            f.flush()
+
+            old_val = os.environ.get("ENABLE_SANDBOX")
+            os.environ["ENABLE_SANDBOX"] = "false"
+            try:
+                test_code = "def test_add():\n    assert add(1, 1) == 2\n"
+                res = execute_tests_in_sandbox(f.name, test_code)
+            finally:
+                if old_val is not None:
+                    os.environ["ENABLE_SANDBOX"] = old_val
+                else:
+                    os.environ.pop("ENABLE_SANDBOX", None)
+
+        self.assertEqual(res["status"], "ERROR")
+        self.assertEqual(res["exit_code"], -1)
+        self.assertIn("Sandbox execution is disabled", res["stderr"])
 
 
 class TestRAG(unittest.TestCase):

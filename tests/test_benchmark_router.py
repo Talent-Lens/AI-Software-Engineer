@@ -344,6 +344,7 @@ def test_unified_scope_filtered_copy_and_fail_loud(tmp_path):
     assert (dst3 / "examples" / "demo.py").is_file()
 
 
+@pytest.mark.external_cli
 def test_security_only_rule_policy(tmp_path):
     from src.benchmarks_research.runners.bandit_runner import BanditRunner
     from src.benchmarks_research.runners.sonarqube_runner import SonarQubeRunner
@@ -575,6 +576,7 @@ def test_unified_scope_filtered_copy_and_fail_loud(tmp_path):
     assert (dst3 / "examples" / "demo.py").is_file()
 
 
+@pytest.mark.external_cli
 def test_security_only_rule_policy(tmp_path):
     from src.benchmarks_research.runners.bandit_runner import BanditRunner
     from src.benchmarks_research.runners.sonarqube_runner import SonarQubeRunner
@@ -808,6 +810,7 @@ def test_unified_scope_filtered_copy_and_fail_loud(tmp_path):
     assert (dst3 / "examples" / "demo.py").is_file()
 
 
+@pytest.mark.external_cli
 def test_security_only_rule_policy(tmp_path):
     from src.benchmarks_research.runners.bandit_runner import BanditRunner
     from src.benchmarks_research.runners.sonarqube_runner import SonarQubeRunner
@@ -1029,6 +1032,7 @@ def test_unified_scope_filtered_copy_and_fail_loud(tmp_path):
     assert (dst3 / "examples" / "demo.py").is_file()
 
 
+@pytest.mark.external_cli
 def test_security_only_rule_policy(tmp_path):
     from src.benchmarks_research.runners.bandit_runner import BanditRunner
     from src.benchmarks_research.runners.sonarqube_runner import SonarQubeRunner

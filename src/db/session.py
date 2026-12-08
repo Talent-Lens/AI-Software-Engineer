@@ -220,6 +220,24 @@ def init_db(target_engine=None) -> None:
     active_engine = target_engine or engine
     logger.info("Initializing database tables on engine: %s", active_engine.url)
     if active_engine.dialect.name == "postgresql":
+        try:
+            with active_engine.connect() as conn:
+                row = conn.execute(
+                    text(
+                        "SELECT to_regclass('public.alembic_version'), "
+                        "to_regclass('public.users'), "
+                        "to_regclass('public.analysis_jobs'), "
+                        "to_regclass('public.managed_repositories'), "
+                        "to_regclass('benchmark.research_repos')"
+                    )
+                ).fetchone()
+                if row and all(r is not None for r in row):
+                    if active_engine is engine:
+                        _PRIMARY_INITIALIZED = True
+                    logger.info("PostgreSQL schema verified via Alembic; skipping redundant DDL checks.")
+                    return
+        except Exception:
+            pass
         with active_engine.begin() as conn:
             conn.execute(text("CREATE SCHEMA IF NOT EXISTS benchmark"))
     Base.metadata.create_all(bind=active_engine)

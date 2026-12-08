@@ -387,8 +387,11 @@ async def test_health_remains_responsive_during_slow_chat_execution(monkeypatch)
     monkeypatch.setenv("ENABLE_SANDBOX", "false")
     get_settings.cache_clear()
 
+    import threading
+    release_chat = threading.Event()
+
     def slow_code_chat(**kwargs):
-        time.sleep(2.0)
+        release_chat.wait(timeout=5.0)
         return {
             "answer": "ok",
             "model_used": "fast",
@@ -413,6 +416,7 @@ async def test_health_remains_responsive_during_slow_chat_execution(monkeypatch)
             health_res = await ac.get("/api/v1/health")
             health_elapsed = time.perf_counter() - t0
             assert not chat_task.done()
+            release_chat.set()
             chat_res = await chat_task
 
     assert health_res.status_code == 200

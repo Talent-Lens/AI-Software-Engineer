@@ -54,6 +54,8 @@ services:
         value: e2b
       - key: E2B_API_KEY
         sync: false
+      - key: E2B_TEMPLATE
+        value: code-interpreter-v1
       - key: GITHUB_APP_ID
         sync: false
       - key: GITHUB_APP_SLUG

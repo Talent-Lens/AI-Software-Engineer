@@ -33,10 +33,14 @@ def test_backend_selection_modes(monkeypatch):
     get_settings.cache_clear()
     monkeypatch.setenv("SANDBOX_BACKEND", "auto")
     monkeypatch.setenv("SANDBOX_REMOTE_URL", "http://sandbox.local:9000")
+    monkeypatch.setenv("E2B_API_KEY", "")
     with patch.object(RemoteBackend, "health_check", return_value={"available": True, "backend": "remote", "reason": "ok"}):
         assert isinstance(select_sandbox_backend(), RemoteBackend)
 
-    with patch.object(RemoteBackend, "health_check", return_value={"available": False, "backend": "remote", "reason": "down"}):
+    with (
+        patch.object(RemoteBackend, "health_check", return_value={"available": False, "backend": "remote", "reason": "down"}),
+        patch.object(DockerBackend, "health_check", return_value={"available": True, "backend": "docker", "reason": "ok"}),
+    ):
         assert isinstance(select_sandbox_backend(), DockerBackend)
     get_settings.cache_clear()
 

@@ -292,7 +292,7 @@ def test_production_fail_closed_jwt_and_no_sqlite_fallback(monkeypatch):
     from src.db.session import create_active_engine
 
     monkeypatch.setenv("APP_ENV", "production")
-    monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
+    monkeypatch.setenv("JWT_SECRET_KEY", "")
     get_settings.cache_clear()
     with pytest.raises(RuntimeError, match="JWT_SECRET_KEY"):
         validate_security_settings()

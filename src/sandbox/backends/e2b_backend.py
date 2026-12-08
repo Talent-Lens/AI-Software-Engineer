@@ -108,12 +108,11 @@ class E2BBackend(SandboxBackend):
                 test_filename, _ = _materialize_sandbox_workspace(tmpdir, spec)
 
                 create_kwargs: Dict[str, Any] = {
+                    "template": (settings.e2b_template or "code-interpreter-v1").strip(),
                     "timeout": max(int(spec.timeout_seconds) + 30, int(settings.e2b_timeout_seconds)),
                     "allow_internet_access": False,
                     "api_key": api_key,
                 }
-                if settings.e2b_template:
-                    create_kwargs["template"] = settings.e2b_template
 
                 try:
                     sbx = Sandbox.create(**create_kwargs)

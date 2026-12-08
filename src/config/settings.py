@@ -116,7 +116,7 @@ class Settings(BaseSettings):
         default=45.0, alias="SANDBOX_REMOTE_TIMEOUT_SECONDS"
     )
     e2b_api_key: str = Field(default="", alias="E2B_API_KEY")
-    e2b_template: str = Field(default="base", alias="E2B_TEMPLATE")
+    e2b_template: str = Field(default="code-interpreter-v1", alias="E2B_TEMPLATE")
     e2b_timeout_seconds: float = Field(default=45.0, alias="E2B_TIMEOUT_SECONDS")
     sandbox_infra_max_retries: int = Field(default=2, alias="SANDBOX_INFRA_MAX_RETRIES")
 

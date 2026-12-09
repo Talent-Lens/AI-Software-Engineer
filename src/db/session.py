@@ -36,12 +36,22 @@ def _can_import_psycopg3() -> bool:
         return False
 
 
+def _can_import_psycopg2() -> bool:
+    try:
+        import psycopg2  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
 def _normalize_db_url(raw_url: str) -> str:
     url = raw_url.strip().strip("'\"")
     if "://" in url:
         raw_scheme, rest = url.split("://", 1)
         scheme_lower = raw_scheme.lower()
-        if scheme_lower in (
+        if scheme_lower == "postgres+psycopg2":
+            url = f"postgresql+psycopg2://{rest}"
+        elif scheme_lower in (
             "postgres",
             "postgresql+psycopg",
             "postgres+psycopg",
@@ -74,6 +84,21 @@ def _normalize_db_url(raw_url: str) -> str:
         # Leave unparseable URLs untouched; engine creation handles errors safely.
         pass
 
+    return url
+
+
+def _resolve_sqlalchemy_db_url(raw_url: str) -> str:
+    """
+    Resolve a SQLAlchemy-safe PostgreSQL URL.
+
+    SQLAlchemy 2.1+ defaults bare ``postgresql://`` URLs to ``psycopg`` (v3)
+    instead of ``psycopg2``. When only ``psycopg2`` is installed, bind
+    explicitly to ``postgresql+psycopg2://`` so engine creation works on both
+    SQLAlchemy 2.0 and 2.1+.
+    """
+    url = _normalize_db_url(raw_url)
+    if url.startswith("postgresql://") and not _can_import_psycopg3() and _can_import_psycopg2():
+        return "postgresql+psycopg2://" + url[len("postgresql://"):]
     return url
 
 
@@ -201,8 +226,9 @@ def create_active_engine(
         return _sqlite_fallback_engine(sqlite_opts)
 
     try:
+        engine_url = _resolve_sqlalchemy_db_url(db_url)
         remote_engine = create_engine(
-            db_url,
+            engine_url,
             pool_size=5,
             max_overflow=5,
             pool_timeout=10,

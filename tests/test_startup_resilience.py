@@ -14,7 +14,12 @@ import time
 import urllib.request
 from fastapi.testclient import TestClient
 
-from src.db.session import _normalize_db_url, _redact_secrets, validate_database_url
+from src.db.session import (
+    _normalize_db_url,
+    _redact_secrets,
+    _resolve_sqlalchemy_db_url,
+    validate_database_url,
+)
 
 
 def test_supabase_session_pooler_url_adds_sslmode_require():
@@ -28,23 +33,31 @@ def test_supabase_session_pooler_url_adds_sslmode_require():
 def test_supabase_psycopg3_scheme_normalizes_when_psycopg_absent(monkeypatch):
     import sys
     import types
+    import sqlalchemy.dialects.postgresql as sa_pg
     from src.db.session import create_active_engine
 
     # Simulate broken/missing psycopg (even if partially present as namespace package without import)
+    # AND simulate SQLAlchemy 2.1+ where bare postgresql:// defaults to psycopg (v3).
     broken_psycopg = types.ModuleType("psycopg")
     monkeypatch.setitem(sys.modules, "psycopg", None)
+    monkeypatch.setattr(sa_pg, "dialect", sa_pg.psycopg.dialect)
     try:
         raw_variants = [
+            "postgresql://postgres.abc123:supersecret@aws-0-ap-south-1.pooler.supabase.com:5432/postgres",
             "postgresql+psycopg://postgres.abc123:supersecret@aws-0-ap-south-1.pooler.supabase.com:5432/postgres",
             "PostgreSQL+psycopg://postgres.abc123:supersecret@aws-0-ap-south-1.pooler.supabase.com:5432/postgres",
             '"postgresql+psycopg://postgres.abc123:supersecret@aws-0-ap-south-1.pooler.supabase.com:5432/postgres"',
             "postgres+psycopg://postgres.abc123:supersecret@aws-0-ap-south-1.pooler.supabase.com:5432/postgres",
+            "postgresql+psycopg_async://postgres.abc123:supersecret@aws-0-ap-south-1.pooler.supabase.com:5432/postgres",
         ]
         for raw in raw_variants:
             normalized = _normalize_db_url(raw)
             assert normalized.startswith("postgresql://")
             assert "+psycopg" not in normalized
             assert "sslmode=require" in normalized
+            resolved = _resolve_sqlalchemy_db_url(raw)
+            assert resolved.startswith("postgresql+psycopg2://")
+            assert "sslmode=require" in resolved
 
         monkeypatch.setenv("ALLOW_SQLITE_FALLBACK", "false")
         eng = create_active_engine(raw_variants[0], allow_fallback=False)

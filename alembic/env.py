@@ -8,7 +8,12 @@ from alembic import context
 from sqlalchemy import create_engine, pool
 
 import src.db.models  # noqa: F401 — register unified ORM models
-from src.db.session import Base, engine as active_engine, get_database_url
+from src.db.session import (
+    Base,
+    _resolve_sqlalchemy_db_url,
+    engine as active_engine,
+    get_database_url,
+)
 
 config = context.config
 
@@ -28,10 +33,10 @@ def _include_object(obj, name, type_, reflected, compare_to):
 def _get_url() -> str:
     override = os.getenv("ALEMBIC_DATABASE_URL", "").strip()
     if override:
-        return override
+        return _resolve_sqlalchemy_db_url(override)
     if active_engine is not None:
         return str(active_engine.url)
-    return get_database_url()
+    return _resolve_sqlalchemy_db_url(get_database_url())
 
 
 def run_migrations_offline() -> None:
@@ -51,8 +56,9 @@ def run_migrations_offline() -> None:
 def run_migrations_online() -> None:
     override = os.getenv("ALEMBIC_DATABASE_URL", "").strip()
     if override:
-        connect_args = {"check_same_thread": False} if override.startswith("sqlite") else {}
-        connectable = create_engine(override, poolclass=pool.NullPool, connect_args=connect_args)
+        resolved_override = _resolve_sqlalchemy_db_url(override)
+        connect_args = {"check_same_thread": False} if resolved_override.startswith("sqlite") else {}
+        connectable = create_engine(resolved_override, poolclass=pool.NullPool, connect_args=connect_args)
     else:
         connectable = active_engine
 

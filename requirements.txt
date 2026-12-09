@@ -17,7 +17,7 @@ orjson==3.11.5
 python-dotenv==1.2.1
 
 # Database (Supabase Postgres + pgvector + Alembic) & Auth
-sqlalchemy>=2.0.0
+sqlalchemy>=2.0.0,<2.1.0
 alembic>=1.13.0
 psycopg2-binary>=2.9.9
 pgvector>=0.3.0

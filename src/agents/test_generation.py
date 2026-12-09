@@ -28,7 +28,7 @@ logger = logging.getLogger("ai_engineer.test_generation")
 MODEL_NAME = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
-DEFAULT_LLM_TIMEOUT = float(os.getenv("TEST_GEN_LLM_TIMEOUT", "15"))
+DEFAULT_LLM_TIMEOUT = float(os.getenv("TEST_GEN_LLM_TIMEOUT", "25"))
 
 
 def get_function_chunks(filepath: str) -> list[Chunk]:

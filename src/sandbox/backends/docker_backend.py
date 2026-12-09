@@ -129,12 +129,16 @@ def _materialize_sandbox_workspace(tmpdir: str, spec: SandboxSpec) -> tuple[str,
             "except Exception:\n"
             "    pass\n"
         )
-    if (
-        base_mod.isidentifier()
-        and f"import {base_mod}" not in spec.test_code
-        and f"from {base_mod}" not in spec.test_code
-        and f"from {module_dotted}" not in spec.test_code
-    ):
+    already_imports_mod = (
+        f"import {base_mod}" in spec.test_code
+        or f"from {base_mod}" in spec.test_code
+        or f"from {module_dotted}" in spec.test_code
+        or f"import_module({base_mod!r}" in spec.test_code
+        or f'import_module("{base_mod}"' in spec.test_code
+        or f"import_module({module_dotted!r}" in spec.test_code
+        or f'import_module("{module_dotted}"' in spec.test_code
+    )
+    if base_mod.isidentifier() and not already_imports_mod:
         header += f"from {module_dotted} import *\n"
 
     footer = (

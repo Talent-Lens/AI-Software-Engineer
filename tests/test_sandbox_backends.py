@@ -230,3 +230,36 @@ def test_cross_file_layout_resolves_local_imports_without_import_error(tmp_path:
     )
     assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
     assert "1 passed" in proc.stdout
+
+
+def test_materialize_workspace_skips_star_import_for_importlib_module(tmp_path: Path):
+    script = tmp_path / "compress.py"
+    # Side effect on import fails if not mocked before importing!
+    script.write_text("with open('nonexistent_model.pkl', 'rb') as f:\n    data = f.read()\n", encoding="utf-8")
+
+    spec = SandboxSpec(
+        source_filepath=str(script),
+        test_code=(
+            "import importlib, io\n"
+            "from unittest import mock\n\n"
+            "def test_compress_with_mock():\n"
+            "    with mock.patch('builtins.open', return_value=io.BytesIO(b'ok')):\n"
+            "        mod = importlib.import_module('compress')\n"
+            "        assert mod.data == b'ok'\n"
+        ),
+    )
+    ws = tmp_path / "ws_script"
+    ws.mkdir()
+    test_filename, _ = _materialize_sandbox_workspace(str(ws), spec)
+    content = (ws / test_filename).read_text(encoding="utf-8")
+    assert "from compress import *" not in content
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", test_filename, "-v"],
+        cwd=str(ws),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    assert "1 passed" in proc.stdout

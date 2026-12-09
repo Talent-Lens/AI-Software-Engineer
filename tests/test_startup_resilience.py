@@ -203,3 +203,46 @@ def test_unroutable_supabase_db_url_starts_and_serves_health_under_3s():
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+
+
+def test_repo_manager_and_get_collection_use_pgvector_when_chromadb_absent(tmp_path, monkeypatch):
+    import importlib.util
+    from src.config.settings import get_settings
+    from src.indexing.repo_manager import RepositoryManager
+    import src.indexing.vector_store as vs
+
+    repo_dir = tmp_path / "sample_repo"
+    repo_dir.mkdir()
+    (repo_dir / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+
+    monkeypatch.setenv("VECTOR_STORE_BACKEND", "auto")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-for-mock")
+    get_settings.cache_clear()
+    vs._EF_CACHE.clear()
+
+    orig_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *args, **kwargs: None if name == "chromadb" else orig_find_spec(name, *args, **kwargs),
+    )
+    monkeypatch.setattr("src.llm.embeddings.embed_texts_gemini", lambda texts, **kw: [[0.1] * 8 for _ in texts])
+
+    try:
+        col = vs.get_collection(name="test_pgvec_col", persist_path="./chroma_db", reset=True)
+        assert isinstance(col, vs.PgVectorCollection)
+        col.upsert(ids=["c1"], documents=["def hello(): pass"], metadatas=[{"file_path": "a.py", "name": "hello"}])
+        col.upsert(ids=["c1"], documents=["def hello(): return 1"], metadatas=[{"file_path": "a.py", "name": "hello"}])
+        got = col.get(where={"name": "hello"})
+        assert got["ids"] == ["c1"]
+        assert got["documents"] == ["def hello(): return 1"]
+
+        mgr = RepositoryManager(db_path=str(tmp_path / "mgr.db"))
+        assert mgr.persist_path is None
+        rec = mgr.ensure_indexed("tenant_pg", "repo_pg", local_path=str(repo_dir), background=False)
+        assert rec["index_status"] == "ready", f"Expected ready index, got: {rec}"
+        assert rec.get("index_error") is None
+    finally:
+        get_settings.cache_clear()
+        vs._EF_CACHE.clear()

@@ -379,6 +379,8 @@ def init_db(target_engine=None) -> None:
                         "to_regclass('public.users'), "
                         "to_regclass('public.analysis_jobs'), "
                         "to_regclass('public.managed_repositories'), "
+                        "to_regclass('public.vector_collections'), "
+                        "to_regclass('public.code_chunk_vectors'), "
                         "to_regclass('benchmark.research_repos')"
                     )
                 ).fetchone()

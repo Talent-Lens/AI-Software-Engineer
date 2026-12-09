@@ -51,9 +51,8 @@ class RepositoryManager:
     """Tenant-scoped repository registry and automatic background indexer backed by primary DB."""
 
     def __init__(self, db_path: str | None = None, persist_path: str | None = None) -> None:
-        settings = get_settings()
         self.db_path = db_path or "primary_db"
-        self.persist_path = persist_path or settings.chroma_persist_path
+        self.persist_path = persist_path
         self._lock = threading.Lock()
         self._session_factory, self._local_engine = get_store_session_factory(db_path)
         self._events: Dict[tuple[str, str], threading.Event] = {}

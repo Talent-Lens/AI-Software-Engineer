@@ -564,6 +564,14 @@ class PgVectorCollection:
             if where and "file_path" in where:
                 q = q.filter(CodeChunkVector.file_path == str(where["file_path"]))
             rows = q.all()
+            if where:
+                extra_filters = {k: v for k, v in where.items() if k != "file_path"}
+                if extra_filters:
+                    rows = [
+                        r
+                        for r in rows
+                        if all((r.metadata_json or {}).get(k) == v for k, v in extra_filters.items())
+                    ]
             return {
                 "ids": [r.chunk_id for r in rows],
                 "documents": [r.document for r in rows],
@@ -571,6 +579,15 @@ class PgVectorCollection:
             }
         finally:
             db.close()
+
+    def upsert(
+        self,
+        ids: List[str],
+        documents: List[str],
+        metadatas: Optional[List[dict[str, Any]]] = None,
+        embeddings: Optional[List[List[float]]] = None,
+    ) -> None:
+        self.add(ids=ids, documents=documents, metadatas=metadatas, embeddings=embeddings)
 
     def add(
         self,
@@ -589,34 +606,41 @@ class PgVectorCollection:
         now = time.time()
         db = SessionLocal()
         try:
-            for cid, doc, meta, vec in zip(ids, documents, metas, vecs):
-                fp = str((meta or {}).get("file_path", ""))
-                vec_list = [float(v) for v in vec]
-                existing = (
+            existing_map: dict[str, CodeChunkVector] = {}
+            chunk_ids = list(dict.fromkeys(ids))
+            for start in range(0, len(chunk_ids), 200):
+                batch_ids = chunk_ids[start : start + 200]
+                for row in (
                     db.query(CodeChunkVector)
                     .filter(
                         CodeChunkVector.collection_name == self.name,
-                        CodeChunkVector.chunk_id == cid,
+                        CodeChunkVector.chunk_id.in_(batch_ids),
                     )
-                    .first()
-                )
+                    .all()
+                ):
+                    existing_map[row.chunk_id] = row
+
+            for cid, doc, meta, vec in zip(ids, documents, metas, vecs):
+                fp = str((meta or {}).get("file_path", ""))
+                vec_list = [float(v) for v in vec]
+                existing = existing_map.get(cid)
                 if existing:
                     existing.file_path = fp
                     existing.document = doc
                     existing.metadata_json = dict(meta or {})
                     existing.embedding_json = vec_list
                 else:
-                    db.add(
-                        CodeChunkVector(
-                            collection_name=self.name,
-                            chunk_id=cid,
-                            file_path=fp,
-                            document=doc,
-                            metadata_json=dict(meta or {}),
-                            embedding_json=vec_list,
-                            created_at=now,
-                        )
+                    row = CodeChunkVector(
+                        collection_name=self.name,
+                        chunk_id=cid,
+                        file_path=fp,
+                        document=doc,
+                        metadata_json=dict(meta or {}),
+                        embedding_json=vec_list,
+                        created_at=now,
                     )
+                    db.add(row)
+                    existing_map[cid] = row
             db.commit()
         finally:
             db.close()
@@ -726,7 +750,23 @@ def get_collection(
         allow_fallback=allow_fallback,
     )
 
-    if _should_use_pgvector() and persist_path is None:
+    settings = get_settings()
+    backend = (settings.vector_store_backend or "auto").strip().lower()
+    chroma_available = importlib.util.find_spec("chromadb") is not None
+    use_pgvector = (
+        backend == "pgvector"
+        or (
+            backend != "chroma"
+            and (
+                not chroma_available
+                or (
+                    _should_use_pgvector()
+                    and (persist_path is None or persist_path == settings.chroma_persist_path)
+                )
+            )
+        )
+    )
+    if use_pgvector:
         col = PgVectorCollection(
             name=collection_name,
             embedding_function=ef,

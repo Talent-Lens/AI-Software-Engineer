@@ -803,7 +803,7 @@ def test_free_tier_llm_call_reduction_and_refinement_traceback(tmp_path: Path, m
     import graph as g_mod
     from src.agents.security_auditor import GroqSecurityAuditor
 
-    # 1. Static SQLi on db_queries.py -> security skips LLM & generate_tests skips LLM
+    # 1. Static SQLi on db_queries.py -> security skips LLM, while generate_tests STILL runs on original code
     db_q = str(Path("tests/fixtures/crossfile_repo/db_queries.py").resolve())
     sec_llm_mock = MagicMock(return_value=[])
     with patch.object(GroqSecurityAuditor, "audit_code", sec_llm_mock):
@@ -812,8 +812,17 @@ def test_free_tier_llm_call_reduction_and_refinement_traceback(tmp_path: Path, m
     assert sec_out["security_response"]["details"]["scorecard"]["status"] == "FAIL"
     assert sec_out["security_response"]["details"]["llm_skipped_reason"] == "static_ast_decided_fail"
 
-    tg_llm_mock = MagicMock()
-    with patch("src.agents.test_generation.generate_test_suite_for_file", tg_llm_mock):
+    tg_suite_mock = MagicMock(return_value={
+        "status": "GENERATED",
+        "filepath": db_q,
+        "language": "python",
+        "function_count": 1,
+        "per_function": {"get_user": "def test_get_user():\n    assert True\n"},
+        "function_code": {"get_user": "def get_user(): pass"},
+        "generation_errors": {},
+        "summary": "Generated 1 test suite.",
+    })
+    with patch("src.agents.test_generation.generate_test_suite_for_file", tg_suite_mock):
         tg_out = g_mod.generate_tests_node({
             "filepath": db_q,
             "patch_status": "no_fix_proposed",
@@ -821,8 +830,8 @@ def test_free_tier_llm_call_reduction_and_refinement_traceback(tmp_path: Path, m
             "test_attempts": 0,
             "llm_calls_used": 1,
         })
-    assert tg_llm_mock.call_count == 0
-    assert tg_out["test_generation"]["status"] == "SKIPPED"
+    assert tg_suite_mock.call_count == 1
+    assert tg_out["test_generation"]["status"] == "GENERATED"
 
     # 2. Review node reuses cached review on identical patched_code (0 extra LLM calls)
     target = tmp_path / "mod.py"

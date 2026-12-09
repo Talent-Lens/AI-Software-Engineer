@@ -434,6 +434,24 @@ def classify_sandbox_failure(
                 ),
             }
 
+    # Missing external dataset/model asset files (skipped during isolated sandbox copy)
+    missing_asset_match = re.search(
+        r"FileNotFoundError:.*?['\"]([^'\"]+\.(?:pkl|pickle|joblib|csv|tsv|parquet|feather|h5|hdf5|pt|pth|onnx|safetensors|npy|npz|db|sqlite|sqlite3))['\"]",
+        combined,
+        re.IGNORECASE,
+    )
+    if missing_asset_match:
+        missing_asset = os.path.basename(missing_asset_match.group(1))
+        return {
+            "classification": "dependency_unavailable",
+            "refinable": False,
+            "missing_module": missing_asset,
+            "reason": (
+                f"External data file not available in isolated sandbox: '{missing_asset}'. "
+                "Binary datasets are excluded from sandbox execution."
+            ),
+        }
+
     # Pytest collection / usage / syntax / import / missing-tests errors -> test code problem
     test_infra_markers = (
         "SyntaxError",

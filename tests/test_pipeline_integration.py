@@ -309,6 +309,14 @@ class TestClassificationTableAndRepairLoops(unittest.TestCase):
         self.assertEqual(dep["missing_modules"], ["pandas"])
         self.assertIsNone(dep["loop_target"])
 
+        dep_asset = self._dual(
+            {"status": "ERROR", "exit_code": 1, "passed_count": 0, "failed_count": 1, "error_traceback": "FileNotFoundError: [Errno 2] No such file or directory: 'movie_list.pkl'", "executed_in_container": True},
+            _sandbox_pass(),
+        )
+        self.assertEqual(dep_asset["classification"], "dependency_unavailable")
+        self.assertEqual(dep_asset["missing_modules"], ["movie_list.pkl"])
+        self.assertIsNone(dep_asset["loop_target"])
+
         # 3. original FAIL, patched PASS -> fix_verified
         verified = self._dual(_sandbox_fail(), _sandbox_pass())
         self.assertEqual(verified["classification"], "fix_verified")
@@ -517,6 +525,47 @@ class TestClassificationTableAndRepairLoops(unittest.TestCase):
         mock_sandbox.assert_called_once()
         self.assertEqual(res["sandbox_results_patched"]["status"], "SKIPPED")
         self.assertEqual(res["fix_status"], "no_fix_proposed")
+
+    @patch("src.agents.test_generation.execute_tests_in_sandbox")
+    @patch("src.agents.test_generation.generate_tests_for_function")
+    def test_static_security_fail_with_no_fix_proposed_still_runs_generate_tests_and_sandbox(
+        self, mock_gen, mock_sandbox
+    ):
+        mock_gen.return_value = "def test_unsafe_eval():\n    assert unsafe_eval('1 + 1') == 2\n"
+        mock_sandbox.return_value = _sandbox_pass()
+        events = []
+
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
+            f.write("def unsafe_eval(expr):\n    return eval(expr)\n")
+            src_path = f.name
+        try:
+            with patch("graph.analyze_and_explain", return_value={
+                "agent_name": "bug_detection",
+                "summary": "No functional bugs proposed.",
+                "details": {
+                    "raw_findings": "",
+                    "proposed_fixes": [],
+                    "patched_code": None,
+                    "patch_status": "no_fix_proposed",
+                    "patch_error": None,
+                },
+                "confidence": 1.0,
+            }), patch("src.agents.review_agent.LLMReviewVerifier.verify", return_value=None):
+                res = run_pipeline(src_path, event_callback=events.append)
+        finally:
+            os.unlink(src_path)
+
+        sec_status = ((res.get("security_response") or {}).get("details") or {}).get("scorecard", {}).get("status")
+        self.assertEqual(sec_status, "FAIL")
+        mock_gen.assert_called_once()
+        mock_sandbox.assert_called_once()
+        self.assertEqual(res["test_generation"]["status"], "GENERATED")
+        self.assertEqual(res["sandbox_results_original"]["status"], "PASSED")
+        self.assertEqual(res["sandbox_results_patched"]["status"], "SKIPPED")
+        self.assertEqual(res["sandbox_status"], "verified")
+        skipped_nodes = [e["node"] for e in events if e.get("event_type") == "node_skipped"]
+        self.assertNotIn("generate_tests", skipped_nodes)
+        self.assertNotIn("sandbox", skipped_nodes)
 
     @patch("src.agents.test_generation.execute_tests_in_sandbox")
     @patch("src.agents.test_generation.refine_failing_tests")

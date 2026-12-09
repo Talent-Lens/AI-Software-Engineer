@@ -406,30 +406,6 @@ def generate_tests_node(state: PipelineState) -> dict:
     new_attempt = test_attempt + 1
     tracker = {"count": 0}
 
-    sec_status = (
-        ((state.get("security_response") or {}).get("details") or {})
-        .get("scorecard", {})
-        .get("status", "PASS")
-    )
-    patch_status = state.get("patch_status", "no_fix_proposed")
-    if new_attempt == 1 and sec_status == "FAIL" and patch_status != "applied":
-        print(f"[generate_tests_node] skipping LLM test generation for {filepath}: static security FAIL with no patch")
-        return {
-            "test_generation": {
-                "status": "SKIPPED",
-                "filepath": filepath,
-                "language": "python",
-                "function_count": 0,
-                "per_function": {},
-                "function_code": {},
-                "generation_errors": {},
-                "summary": "Skipped test generation: static security audit already failed with no patch to verify.",
-            },
-            "test_attempts": new_attempt,
-            "llm_calls_used": int(state.get("llm_calls_used", 0)),
-            "errors": errors,
-        }
-
     with trace_span("agent_node:test_generation", attributes={"filepath": filepath, "test_attempt": new_attempt}) as span:
         if new_attempt == 1:
             print(f"[generate_tests_node] attempt {new_attempt}: generating pytest suites from ORIGINAL {filepath}")

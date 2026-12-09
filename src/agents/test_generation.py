@@ -187,6 +187,7 @@ Function `{func_name}`:
 
 Important constraints:
 - Do NOT write placeholder imports like `from your_module import ...` or `import target`; `{func_name}` and sibling repository modules are available automatically in scope.
+- The isolated sandbox has no internet access and external dataset files (e.g., `.pkl`, `.csv`) may not exist; use `unittest.mock.patch` / `MagicMock` when testing functions that perform HTTP calls or open external data files, unless testing missing-file/network error handling itself.
 - Keep tests concise without multi-line docstrings so output never truncates.
 - Return only valid Python test code using pytest conventions (test_ prefixed functions), no explanation text."""
 

@@ -326,3 +326,98 @@ def test_repo_analyzer_preserves_test_generation_and_sandbox_fields(tmp_path: Pa
     assert f["security_diff"]["patched_scanned"] is True
     assert f["review_approved"] is True
     assert f["test_attempts"] == 1
+
+
+def test_repo_analyzer_builds_bm25_fallback_context_when_index_not_ready(tmp_path: Path):
+    import graph as g_mod
+
+    repo = tmp_path / "ml_repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("def render_movie():\n    return recommend('Avatar')\n", encoding="utf-8")
+    (repo / "movie.py").write_text("def recommend(title):\n    return [title]\n", encoding="utf-8")
+    store = JobStore(db_path=str(tmp_path / "jobs.db"))
+
+    captured_ctx_status = []
+
+    def fake_run_pipeline(filepath, _progress=None, repo_id=None, tenant_id=None, context_service=None, **_kw):
+        bundle = context_service.build_context(filepath)
+        captured_ctx_status.append(bundle.status)
+        return {
+            "filepath": filepath,
+            "context_status": bundle.status,
+            "context_reason": bundle.reason,
+            "sandbox_status": "skipped",
+            "fix_status": "no_fix_proposed",
+            "patch_status": "no_fix_proposed",
+            "agent_response": {"summary": "ok", "details": {"bug_detected": False}},
+            "security_response": {"details": {"scorecard": {"vulnerabilities": []}}},
+            "llm_calls_used": 0,
+        }
+
+    with (
+        patch("src.indexing.repo_manager.RepositoryManager.ensure_indexed", return_value={"index_status": "indexing"}),
+        patch("src.indexing.repo_manager.RepositoryManager.wait_for_index", return_value=False) as mock_wait,
+        patch("src.indexing.repo_manager.RepositoryManager.get_repo", return_value={"index_status": "indexing"}),
+        patch.object(g_mod, "run_pipeline", side_effect=fake_run_pipeline),
+    ):
+        orch = RepoAnalyzer(job_store=store)
+        report = orch.analyze_directory(repo, repo_id="ml_repo", use_cache=False)
+
+    assert mock_wait.called
+    assert len(captured_ctx_status) == 2
+    assert all(st == "ok" for st in captured_ctx_status)
+    assert all(f["context_status"] == "ok" for f in report["files"])
+
+
+def test_analyze_test_results_marks_dependency_unavailable_as_sandbox_unavailable(tmp_path: Path):
+    import graph as g_mod
+
+    src = tmp_path / "app.py"
+    src.write_text("def f():\n    return 1\n", encoding="utf-8")
+    state = {
+        "filepath": str(src),
+        "test_generation": {
+            "status": "GENERATED",
+            "per_function": {"f": "import streamlit\ndef test_f(): assert f() == 1"},
+            "generation_errors": {},
+        },
+        "sandbox_results_original": {
+            "status": "ERROR",
+            "exit_code": 2,
+            "executed_in_container": True,
+            "error_traceback": "ModuleNotFoundError: No module named 'streamlit'",
+            "per_function": {
+                "f": {
+                    "status": "ERROR",
+                    "exit_code": 2,
+                    "executed_in_container": True,
+                    "error_traceback": "ModuleNotFoundError: No module named 'streamlit'",
+                }
+            },
+        },
+        "sandbox_results_patched": {
+            "status": "ERROR",
+            "exit_code": 2,
+            "executed_in_container": True,
+            "error_traceback": "ModuleNotFoundError: No module named 'streamlit'",
+            "per_function": {
+                "f": {
+                    "status": "ERROR",
+                    "exit_code": 2,
+                    "executed_in_container": True,
+                    "error_traceback": "ModuleNotFoundError: No module named 'streamlit'",
+                }
+            },
+        },
+        "patch_status": "applied",
+        "review": {"approved": True},
+        "security_diff": {"has_new_high_or_critical": False},
+        "attempts": 1,
+        "test_attempts": 1,
+        "repair_attempts": 0,
+        "pipeline_start_time": 0.0,
+        "throttle_wait_base": 0.0,
+    }
+    out = g_mod.analyze_test_results_node(state)
+    assert out["sandbox_status"] == "unavailable"
+    assert "streamlit" in out["sandbox_reason"]

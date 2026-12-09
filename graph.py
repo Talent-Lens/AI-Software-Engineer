@@ -682,6 +682,9 @@ def analyze_test_results_node(state: PipelineState) -> dict:
         elif is_infra_unavail or (not orig_sandbox.get("executed_in_container") and orig_sandbox.get("status") == "ERROR"):
             sandbox_status = "unavailable"
             sandbox_reason = orig_sandbox.get("stderr") or patch_sandbox.get("stderr") or "Sandbox backend unavailable."
+        elif classification == "dependency_unavailable":
+            sandbox_status = "unavailable"
+            sandbox_reason = analysis.get("summary") or "Required external module or dataset is unavailable in the isolated sandbox."
         elif fix_status == "verified" and both_executed and review_approved:
             sandbox_status = "verified"
             sandbox_reason = "Both original and patched executed in sandbox; patch verified."

@@ -268,15 +268,32 @@ const NodeList: React.FC<{
                 {step.description}
               </p>
 
-              {(isSkipped || isFailed || isRetrying) && prog.reason && (
-                <p
-                  className={`text-[11px] mt-1 ${
-                    isFailed ? 'text-rose-300' : isRetrying ? 'text-amber-300' : 'text-slate-400'
-                  }`}
-                >
-                  {prog.reason}
-                </p>
-              )}
+              {(() => {
+                const detailReason =
+                  prog.reason ||
+                  (step.id === 'sandbox' && prog.metadata?.sandbox_status && prog.metadata.sandbox_status !== 'verified'
+                    ? String(prog.metadata.sandbox_reason || '')
+                    : '') ||
+                  (step.id === 'context' && prog.metadata?.context_status === 'unavailable'
+                    ? String(prog.metadata.context_reason || '')
+                    : '');
+                if (!detailReason || (!isSkipped && !isFailed && !isRetrying && !(step.id === 'sandbox' && prog.metadata?.sandbox_status && prog.metadata.sandbox_status !== 'verified') && !(step.id === 'context' && prog.metadata?.context_status === 'unavailable'))) {
+                  return null;
+                }
+                return (
+                  <p
+                    className={`text-[11px] mt-1 ${
+                      isFailed || prog.metadata?.sandbox_status === 'failed'
+                        ? 'text-rose-300'
+                        : isRetrying || prog.metadata?.sandbox_status === 'unavailable'
+                          ? 'text-amber-300'
+                          : 'text-slate-400'
+                    }`}
+                  >
+                    {detailReason}
+                  </p>
+                );
+              })()}
             </div>
           </div>
         );

@@ -776,8 +776,12 @@ class RepoAnalyzer:
                     local_path=str(repo_root),
                     background=not wait_for_index,
                 )
-                if wait_for_index:
-                    mgr.wait_for_index(tenant_id, repo_id, timeout=self.settings.index_wait_timeout_seconds)
+                wait_limit = (
+                    self.settings.index_wait_timeout_seconds
+                    if wait_for_index
+                    else min(float(self.settings.index_wait_timeout_seconds), 10.0)
+                )
+                mgr.wait_for_index(tenant_id, repo_id, timeout=wait_limit)
                 rec = mgr.get_repo(tenant_id, repo_id)
                 if rec and rec.get("index_status") == "ready":
                     col_name = make_repo_collection_name(tenant_id, repo_id)
@@ -789,9 +793,33 @@ class RepoAnalyzer:
             except Exception as idx_err:
                 logger.debug("Repo pre-index skipped for repo=%s: %s", repo_id, idx_err)
 
+        fallback_retriever = None
+        if eff_collection is None and self._pipeline_runner is None and selected:
+            try:
+                from src.indexing.chunker import chunk_file
+                from src.retrieval.retriever import HybridRetriever
+
+                fallback_chunks = []
+                for entry in selected[:25]:
+                    ep = entry.get("abspath")
+                    if not ep or not os.path.isfile(ep):
+                        continue
+                    cs = chunk_file(ep)
+                    relp = entry.get("relpath") or ep
+                    for c in cs:
+                        c.file_path = relp
+                    fallback_chunks.extend(cs)
+                    if len(fallback_chunks) >= 400:
+                        break
+                if fallback_chunks:
+                    fallback_retriever = HybridRetriever(chunks=fallback_chunks, repo_id=repo_id)
+            except Exception as ret_err:
+                logger.debug("Fallback BM25 retriever skipped for repo=%s: %s", repo_id, ret_err)
+
         ctx_svc = RepositoryContextService(
             repo_id=repo_id,
             repo_root=repo_root,
+            retriever=fallback_retriever,
             collection=eff_collection,
             commit_sha=commit_sha,
             tenant_id=tenant_id,

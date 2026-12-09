@@ -1,0 +1,20 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# Install Docker CLI so this runner can spawn hardened sibling sandbox containers
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    docker.io \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir fastapi uvicorn httpx pydantic pydantic-settings
+
+COPY src/__init__.py /app/src/__init__.py
+COPY src/config /app/src/config
+COPY src/sandbox /app/src/sandbox
+
+ENV PYTHONPATH=/app
+EXPOSE 9000
+
+CMD ["uvicorn", "src.sandbox.remote_server:app", "--host", "0.0.0.0", "--port", "9000"]

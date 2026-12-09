@@ -1,0 +1,200 @@
+{
+  ".py": {
+    "code": "import os\n\nclass Calc:\n    def add(self, a, b):\n        return a + b\n\ndef top():\n    return 1\n",
+    "chunks": [
+      {
+        "start_line": 3,
+        "end_line": 5,
+        "type": "class",
+        "name": "Calc",
+        "code": "class Calc:\n    def add(self, a, b):\n        return a + b",
+        "parent_name": null,
+        "imports": [
+          "import os"
+        ]
+      },
+      {
+        "start_line": 4,
+        "end_line": 5,
+        "type": "method",
+        "name": "add",
+        "code": "def add(self, a, b):\n        return a + b",
+        "parent_name": "Calc",
+        "imports": [
+          "import os"
+        ]
+      },
+      {
+        "start_line": 7,
+        "end_line": 8,
+        "type": "function",
+        "name": "top",
+        "code": "def top():\n    return 1",
+        "parent_name": null,
+        "imports": [
+          "import os"
+        ]
+      }
+    ]
+  },
+  ".js": {
+    "code": "import { x } from \"./m\";\nclass Svc {\n  run() { return 1; }\n}\nfunction helper() { return 2; }\n",
+    "chunks": [
+      {
+        "start_line": 2,
+        "end_line": 4,
+        "type": "class",
+        "name": "Svc",
+        "code": "class Svc {\n  run() { return 1; }\n}",
+        "parent_name": null,
+        "imports": [
+          "import { x } from \"./m\";"
+        ]
+      },
+      {
+        "start_line": 2,
+        "end_line": 2,
+        "type": "class",
+        "name": "anonymous",
+        "code": "class",
+        "parent_name": "Svc",
+        "imports": [
+          "import { x } from \"./m\";"
+        ]
+      },
+      {
+        "start_line": 3,
+        "end_line": 3,
+        "type": "method",
+        "name": "run",
+        "code": "run() { return 1; }",
+        "parent_name": "Svc",
+        "imports": [
+          "import { x } from \"./m\";"
+        ]
+      },
+      {
+        "start_line": 5,
+        "end_line": 5,
+        "type": "function",
+        "name": "helper",
+        "code": "function helper() { return 2; }",
+        "parent_name": null,
+        "imports": [
+          "import { x } from \"./m\";"
+        ]
+      }
+    ]
+  },
+  ".ts": {
+    "code": "import { Y } from \"./y\";\ninterface User { id: number; }\nfunction greet(u: User): string { return String(u.id); }\n",
+    "chunks": [
+      {
+        "start_line": 2,
+        "end_line": 2,
+        "type": "class",
+        "name": "User",
+        "code": "interface User { id: number; }",
+        "parent_name": null,
+        "imports": [
+          "import { Y } from \"./y\";"
+        ]
+      },
+      {
+        "start_line": 3,
+        "end_line": 3,
+        "type": "function",
+        "name": "greet",
+        "code": "function greet(u: User): string { return String(u.id); }",
+        "parent_name": null,
+        "imports": [
+          "import { Y } from \"./y\";"
+        ]
+      }
+    ]
+  },
+  ".go": {
+    "code": "package main\nimport \"fmt\"\ntype Server struct{}\nfunc (s *Server) Start() { fmt.Println(\"go\") }\nfunc main() {}\n",
+    "chunks": [
+      {
+        "start_line": 3,
+        "end_line": 3,
+        "type": "class",
+        "name": "anonymous",
+        "code": "type Server struct{}",
+        "parent_name": null,
+        "imports": [
+          "package main",
+          "import \"fmt\"",
+          "\"fmt\""
+        ]
+      },
+      {
+        "start_line": 3,
+        "end_line": 3,
+        "type": "class",
+        "name": "Server",
+        "code": "Server struct{}",
+        "parent_name": null,
+        "imports": [
+          "package main",
+          "import \"fmt\"",
+          "\"fmt\""
+        ]
+      },
+      {
+        "start_line": 4,
+        "end_line": 4,
+        "type": "method",
+        "name": "Start",
+        "code": "func (s *Server) Start() { fmt.Println(\"go\") }",
+        "parent_name": "Server",
+        "imports": [
+          "package main",
+          "import \"fmt\"",
+          "\"fmt\""
+        ]
+      },
+      {
+        "start_line": 5,
+        "end_line": 5,
+        "type": "function",
+        "name": "main",
+        "code": "func main() {}",
+        "parent_name": null,
+        "imports": [
+          "package main",
+          "import \"fmt\"",
+          "\"fmt\""
+        ]
+      }
+    ]
+  },
+  ".java": {
+    "code": "import java.util.List;\npublic class Order {\n  public void process() {}\n}\n",
+    "chunks": [
+      {
+        "start_line": 2,
+        "end_line": 4,
+        "type": "class",
+        "name": "Order",
+        "code": "public class Order {\n  public void process() {}\n}",
+        "parent_name": null,
+        "imports": [
+          "import java.util.List;"
+        ]
+      },
+      {
+        "start_line": 3,
+        "end_line": 3,
+        "type": "method",
+        "name": "process",
+        "code": "public void process() {}",
+        "parent_name": "Order",
+        "imports": [
+          "import java.util.List;"
+        ]
+      }
+    ]
+  }
+}

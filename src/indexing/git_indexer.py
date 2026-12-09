@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Sequence, cast
 
 from src.indexing.chunker import chunk_file
-from src.indexing.vector_store import get_collection
+from src.indexing.vector_store import get_collection, make_repo_collection_name
 from src.schema import Chunk
 
 logger = logging.getLogger("ai_engineer.indexing.git_indexer")
@@ -39,7 +39,9 @@ class GitIncrementalIndexer:
         self,
         repo_path: str | Path,
         collection: Any | None = None,
-        collection_name: str = "repo_index",
+        collection_name: str | None = None,
+        tenant_id: str = "default",
+        repo_id: str | None = None,
     ) -> None:
         self.repo_path = Path(repo_path).resolve()
         if not (self.repo_path / ".git").exists():
@@ -48,8 +50,9 @@ class GitIncrementalIndexer:
         import git
 
         self.repo = git.Repo(self.repo_path)
-        self.collection_name = collection_name
-        self.collection = collection or get_collection(name=collection_name)
+        eff_repo_id = repo_id or self.repo_path.name or "default"
+        self.collection_name = collection_name or make_repo_collection_name(tenant_id, eff_repo_id)
+        self.collection = collection or get_collection(name=self.collection_name)
 
     def _normalize_path(self, raw_path: str) -> str:
         """Standardizes file paths to relative path string using forward slashes."""

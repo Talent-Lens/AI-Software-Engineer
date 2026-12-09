@@ -51,6 +51,7 @@ chroma_db/
 # Environment variables & secrets
 .env
 .env.*
+!.env.example
 *.pem
 *.key
 codeguardian*.private-key.pem
@@ -85,3 +86,8 @@ hard_negatives_store.json
 
 #for showing the inner working:
 scripts/demo_core_ml.py
+
+# Verification temp & model cache dirs
+chroma_db_*/
+docs/live_results/
+data/model_cache/

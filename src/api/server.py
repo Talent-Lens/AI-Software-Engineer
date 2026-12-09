@@ -12,7 +12,7 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from src.api.routers import health, analyze, retrieval, eval as eval_router, agents, feedback, analytics, github, telemetry, chat, benchmark, auth
+from src.api.routers import health, analyze, retrieval, eval as eval_router, agents, feedback, analytics, github, telemetry, chat, benchmark, auth, jobs, repos, pipeline
 from src.api.websockets import manager, stream_pipeline_execution
 import src.db.session as db_session
 from src.llm.gateway import LLMUnavailableError
@@ -27,11 +27,27 @@ def _run_startup_maintenance() -> None:
     auto-seeding in a background worker thread after Uvicorn binds $PORT.
     """
     try:
+        from src.api.services.auth_service import validate_security_settings
+
+        validate_security_settings()
+    except Exception as err:
+        logger.error("Security configuration warning: %s", err)
+
+    try:
         db_session.init_db()
         logger.info("Database schema verified and initialized.")
     except Exception as err:
         logger.warning("Database initialization warning (continuing in degraded mode): %s", err)
         return
+
+    try:
+        from src.orchestrator.job_store import JobStore
+
+        recovered_jobs = JobStore().recover_orphaned_jobs()
+        if recovered_jobs:
+            logger.warning("Recovered %d orphaned analysis job(s) on startup.", recovered_jobs)
+    except Exception as err:
+        logger.warning("Orphaned analysis job recovery warning: %s", err)
 
     try:
         from src.db.session import SessionLocal
@@ -80,6 +96,16 @@ def _run_startup_maintenance() -> None:
                     db.close()
         except Exception as err:
             logger.warning("Startup benchmark snapshot auto-seed warning: %s", err)
+
+    try:
+        from src.config.settings import get_settings
+
+        if get_settings().reranker_enabled:
+            from src.retrieval.reranker import start_reranker_background_load
+
+            start_reranker_background_load()
+    except Exception as err:
+        logger.warning("Reranker background startup warning: %s", err)
 
     gc.collect()
 
@@ -148,6 +174,12 @@ app.add_middleware(TelemetryMiddleware)
 
 
 REQUEST_TIMEOUT_SECONDS = float(os.getenv("REQUEST_TIMEOUT_SECONDS", "30"))
+PER_ROUTE_TIMEOUT_EXEMPT_PREFIXES = (
+    "/api/v1/analyze",
+    "/api/v1/tests/generate",
+    "/api/v1/eval/run",
+    "/api/v1/indexing/index",
+)
 
 
 @app.exception_handler(LLMUnavailableError)
@@ -178,7 +210,10 @@ async def global_exception_handler(request: Request, exc: Exception):
 @app.middleware("http")
 async def request_timeout_and_readonly_404_middleware(request: Request, call_next):
     try:
-        response = await asyncio.wait_for(call_next(request), timeout=REQUEST_TIMEOUT_SECONDS)
+        if any(request.url.path.startswith(p) for p in PER_ROUTE_TIMEOUT_EXEMPT_PREFIXES):
+            response = await call_next(request)
+        else:
+            response = await asyncio.wait_for(call_next(request), timeout=REQUEST_TIMEOUT_SECONDS)
     except asyncio.TimeoutError:
         logger.error("Request timed out after %.1fs: %s %s", REQUEST_TIMEOUT_SECONDS, request.method, request.url.path)
         return JSONResponse({"detail": "Request timed out"}, status_code=504)
@@ -208,6 +243,9 @@ app.include_router(telemetry.router, prefix="/api/v1")
 app.include_router(chat.router, prefix="/api/v1")
 app.include_router(benchmark.router, prefix="/api/v1")
 app.include_router(auth.router, prefix="/api/v1")
+app.include_router(jobs.router, prefix="/api/v1")
+app.include_router(repos.router, prefix="/api/v1")
+app.include_router(pipeline.router, prefix="/api/v1")
 
 # Direct alias routes for GitHub callbacks to prevent 404 regardless of URL prefix configured in GitHub App
 app.add_api_route("/github/callback", github.github_app_callback, methods=["GET"], include_in_schema=False)

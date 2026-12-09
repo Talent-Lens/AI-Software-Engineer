@@ -5,6 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ai-software-engineer"
 version = "0.1.0"
+requires-python = ">=3.9"
 dependencies = [
     "mcp>=1.0.0",
 ]
@@ -21,6 +22,13 @@ executionEnvironments = [
 ]
 
 [tool.pytest.ini_options]
+timeout = 60
 markers = [
     "integration: marks tests as slow integration tests",
+    "live_llm: marks tests requiring a live LLM service (Ollama/Groq)",
+    "live_docker: marks tests requiring a live Docker daemon",
+    "live_chroma: marks tests requiring a live ChromaDB server or model download",
+    "network: marks tests requiring external network access",
+    "semgrep: marks tests requiring external semgrep CLI binary",
+    "external_cli: marks tests requiring external CLI binaries (bandit/semgrep)",
 ]

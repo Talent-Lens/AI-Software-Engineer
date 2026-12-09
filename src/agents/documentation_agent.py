@@ -186,42 +186,76 @@ class DocstringAgent:
 
     def __init__(
         self,
-        model: str = "qwen-2.5-coder-32b",
+        model: str | None = None,
         provider: str = "auto",
         llm_client: Any | None = None,
         timeout: int = 60,
     ) -> None:
-        self.model = model
+        from src.config.settings import get_settings
+
+        settings = get_settings()
+        self.model = model or settings.effective_fast_model
         self.provider = provider
         self.llm_client = llm_client
         self.timeout = timeout
         self.groq_api_key = os.environ.get("GROQ_API_KEY", "")
 
     def _call_llm(self, prompt: str) -> str:
-        """Invokes configured LLM backend via centralized LLMGateway or mock client."""
+        """Invokes configured LLM backend (Groq fast tier, Ollama, or Mock) via LLMGateway."""
         if self.llm_client is not None:
             if hasattr(self.llm_client, "generate"):
                 return self.llm_client.generate(prompt)
             elif callable(self.llm_client):
                 return self.llm_client(prompt)
 
-        from src.llm.gateway import get_llm_gateway
+        from src.llm.gateway import LLMErrorCategory, LLMUnavailableError, get_llm_gateway
 
-        providers = None
-        if self.provider == "groq":
-            providers = ["groq"]
-        elif self.provider == "ollama":
-            providers = ["ollama"]
-        else:
-            providers = ["groq", "ollama"]
+        gateway = get_llm_gateway()
+        if not gateway.enabled:
+            raise LLMUnavailableError("LLM disabled via LLM_ENABLED=false", LLMErrorCategory.DISABLED, "none")
 
-        res = get_llm_gateway().generate(
-            prompt=prompt,
-            preferred_model=self.model,
-            timeout=float(self.timeout),
-            providers=providers,
-        )
-        return res.text
+        if (self.provider in ("groq", "auto")) and self.groq_api_key and gateway._can_attempt("groq"):
+            try:
+                from src.agents.llm_client import call_groq_chat
+
+                content = call_groq_chat(
+                    messages=[{"role": "user", "content": prompt}],
+                    groq_api_key=self.groq_api_key,
+                    requested_max_tokens=700,
+                    temperature=0.2,
+                    timeout=min(float(self.timeout), gateway.timeout_seconds),
+                    task_tier="fast",
+                )
+                if content:
+                    gateway._record_success("groq")
+                    return content
+            except Exception as err:
+                gateway._record_failure("groq", LLMErrorCategory.PROVIDER_OUTAGE, type(err).__name__)
+                logger.warning("Groq API call failed: %s. Falling back to Ollama.", err)
+
+        if self.provider == "groq" or not gateway._can_attempt("ollama"):
+            raise LLMUnavailableError("Configured LLM provider unavailable", LLMErrorCategory.PROVIDER_OUTAGE, "groq")
+
+        try:
+            from src.config.settings import get_settings
+
+            ollama_model = get_settings().ollama_model
+            resp = requests.post(
+                f"{get_settings().ollama_base_url.rstrip('/')}/api/chat",
+                json={
+                    "model": ollama_model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "stream": False,
+                },
+                timeout=min(float(self.timeout), gateway.timeout_seconds),
+            )
+            resp.raise_for_status()
+            gateway._record_success("ollama")
+            return resp.json()["message"]["content"]
+        except Exception as err:
+            gateway._record_failure("ollama", LLMErrorCategory.PROVIDER_OUTAGE, type(err).__name__)
+            logger.error("Ollama API call failed: %s", err)
+            raise RuntimeError(f"Failed to query LLM provider: {err}")
 
     def generate_docstring_for_chunk(self, chunk: Chunk, style: str | None = None) -> str:
         """
@@ -363,7 +397,7 @@ Instructions:
         return updated_code
 
 
-def generate_docs(file_path: str, model: str = "qwen2.5:3b") -> AgentResponse:
+def generate_docs(file_path: str, model: str | None = None) -> AgentResponse:
     """
     Backward-compatible entry point for documentation agent.
     """

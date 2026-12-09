@@ -22,16 +22,42 @@ services:
         value: 10000
       - key: MALLOC_ARENA_MAX
         value: "2"
+      - key: APP_ENV
+        value: production
+      - key: ALLOW_ANON_DEV
+        value: "false"
+      - key: ALLOW_SQLITE_FALLBACK
+        value: "false"
+      - key: ALLOW_UNSIGNED_WEBHOOKS
+        value: "false"
       - key: SUPABASE_DB_URL
         sync: false
       - key: DATABASE_URL
         sync: false
       - key: GITHUB_TOKEN
         sync: false
+      - key: GITHUB_WEBHOOK_SECRET
+        sync: false
       - key: GROQ_API_KEY
         sync: false
+      - key: GROQ_STRONG_MODEL
+        value: openai/gpt-oss-120b
+      - key: GROQ_FAST_MODEL
+        value: openai/gpt-oss-20b
       - key: GEMINI_API_KEY
         sync: false
+      - key: EMBEDDING_PROVIDER
+        value: gemini
+      - key: VECTOR_STORE_BACKEND
+        value: pgvector
+      - key: ENABLE_SANDBOX
+        value: "true"
+      - key: SANDBOX_BACKEND
+        value: e2b
+      - key: E2B_API_KEY
+        sync: false
+      - key: E2B_TEMPLATE
+        value: code-interpreter-v1
       - key: GITHUB_APP_ID
         sync: false
       - key: GITHUB_APP_SLUG
@@ -50,6 +76,8 @@ services:
         value: readonly
       - key: BENCHMARK_AUTO_SEED
         value: "false"
+      - key: RERANKER_ENABLED
+        value: "false"
       - key: LLM_ENABLED
         value: "true"
       - key: LLM_TIMEOUT_SECONDS
@@ -58,8 +86,6 @@ services:
         value: "3"
       - key: LLM_COOLDOWN_SECONDS
         value: "60.0"
-      - key: VECTOR_STORE_BACKEND
-        value: pgvector
       - key: INDEX_MAX_FILES
         value: "500"
       - key: INDEX_MAX_FILE_BYTES

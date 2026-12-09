@@ -2,7 +2,7 @@
 Unit & Integration Test Suite for Enterprise Database & Analytics Persistence (TASK-FS6)
 """
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.orm import sessionmaker
 from fastapi.testclient import TestClient
@@ -20,6 +20,13 @@ test_engine = create_engine(
     connect_args={"check_same_thread": False},
     poolclass=StaticPool,
 )
+
+
+@event.listens_for(test_engine, "connect")
+def _attach_benchmark_db(dbapi_conn, _conn_record):
+    dbapi_conn.execute("ATTACH DATABASE ':memory:' AS benchmark")
+
+
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
 
 

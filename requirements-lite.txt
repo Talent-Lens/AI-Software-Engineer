@@ -1,0 +1,2 @@
+# Mirrors production requirements for Render services configured with requirements-lite.txt
+-r requirements.txt

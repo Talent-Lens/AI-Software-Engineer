@@ -71,6 +71,8 @@ def test_no_unguarded_dev_only_imports_in_src():
         "ollama",
         "sklearn",
         "scipy",
+        "numpy",
+        "rank_bm25",
     }
     violations = []
     src_root = pathlib.Path(__file__).resolve().parents[1] / "src"

@@ -42,7 +42,7 @@ def code_chat(
     proposed_fix: str = "",
     security_findings: list[dict[str, Any]] | None = None,
     history: list[dict[str, str]] | None = None,
-    model: str = "qwen-2.5-coder-32b",
+    model: str | None = None,
 ) -> dict[str, Any]:
     """
     Context-aware Code Chat handler.
@@ -104,7 +104,7 @@ def code_chat(
     mode = "llm"
     degraded_reason: Optional[str] = None
     answer_text = ""
-    model_used = model
+    model_used = model or "auto"
     provider_used = "groq"
 
     try:
@@ -112,12 +112,12 @@ def code_chat(
             query=question,
             context=full_context,
             system_prompt=system_prompt,
-            preferred_model=model,
+            preferred_model=model or "",
         )
         mode = router_res.get("mode", "llm")
         degraded_reason = router_res.get("degraded_reason")
-        provider_used = router_res.get("provider_used", "ollama")
-        model_used = router_res.get("model_used", model)
+        provider_used = router_res.get("provider_used") or "ollama"
+        model_used = router_res.get("model_used") or model or "auto"
         answer_text = router_res.get("answer", "")
     except Exception as err:
         mode = "deterministic_fallback"

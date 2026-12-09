@@ -10,8 +10,10 @@ import os
 import subprocess
 import sys
 from typing import Any, Dict
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
+
 from src.api.schemas import (
     SearchRequest,
     SearchResponse,
@@ -20,6 +22,8 @@ from src.api.schemas import (
     IndexRequest,
     IndexResponse,
 )
+from src.api.services.auth_service import get_tenant_id
+from src.api.services.path_guard import resolve_safe_workspace_path
 from src.db.session import get_db
 
 logger = logging.getLogger("ai_engineer.api.retrieval")
@@ -62,26 +66,36 @@ def _get_bm25_fallback_chunks():
     return _BM25_FALLBACK_CHUNKS
 
 
-def _search_sync(request: SearchRequest) -> SearchResponse:
-    from src.indexing.vector_store import get_vector_store
+def _search_sync(
+    request: SearchRequest,
+    repo_id: str = "default",
+    tenant_id: str = "default",
+) -> SearchResponse:
+    from src.indexing.vector_store import get_vector_store, make_repo_collection_name
     from src.retrieval.retriever import HybridRetriever
 
-    store = get_vector_store(repo_name="repo_index")
+    target_repo = (
+        make_repo_collection_name(tenant_id, repo_id)
+        if (repo_id and repo_id != "default") or (tenant_id and tenant_id != "default")
+        else "repo_index"
+    )
+    store = get_vector_store(repo_name=target_repo)
     try:
         stored_count = store.count()
     except Exception:
         stored_count = 0
 
     if stored_count > 0:
-        retriever = HybridRetriever(vector_store=store)
+        retriever = HybridRetriever(vector_store=store, repo_id=repo_id)
     else:
-        retriever = HybridRetriever(chunks=_get_bm25_fallback_chunks())
+        retriever = HybridRetriever(chunks=_get_bm25_fallback_chunks(), repo_id=repo_id)
 
     # Never load local PyTorch CrossEncoder unless explicitly opted in for local dev
     use_rerank = False
     if request.rerank and os.getenv("ENABLE_LOCAL_RERANKER", "false").strip().lower() == "true":
         try:
             import importlib.util
+
             use_rerank = importlib.util.find_spec("sentence_transformers") is not None
         except Exception:
             use_rerank = False
@@ -111,13 +125,17 @@ def _search_sync(request: SearchRequest) -> SearchResponse:
 
 
 @router.post("/retrieval/search", response_model=SearchResponse)
-async def search_retrieval(request: SearchRequest) -> SearchResponse:
+async def search_retrieval(
+    request: SearchRequest,
+    repo_id: str = "default",
+    tenant_id: str = Depends(get_tenant_id),
+) -> SearchResponse:
     """
-    Hybrid dense vector + BM25 keyword search with Cross-Encoder re-ranking.
+    Hybrid dense vector + BM25 keyword search, scoped to tenant_id and repo_id.
     Offloaded to a worker thread so the event loop stays responsive.
     """
     try:
-        return await asyncio.to_thread(_search_sync, request)
+        return await asyncio.to_thread(_search_sync, request, repo_id, tenant_id)
     except Exception as err:
         logger.error("Retrieval search error: %s", err, exc_info=True)
         raise HTTPException(status_code=500, detail=f"Search failed: {err}")
@@ -131,11 +149,15 @@ def _is_github_target(repo_path: str) -> bool:
 
 
 @router.post("/indexing/index", response_model=IndexResponse)
-async def trigger_indexing(request: IndexRequest) -> IndexResponse:
+async def trigger_indexing(
+    request: IndexRequest,
+    repo_id: str = "default",
+    tenant_id: str = Depends(get_tenant_id),
+) -> IndexResponse:
     """
     Trigger repository indexing:
     - GitHub URL/slug: streams tarball in `r|gz` mode (zero git clone, zero disk) off the event loop.
-    - Local directory: runs in an isolated worker subprocess.
+    - Local directory: validated via path guard and run in an isolated worker subprocess.
     Enforces single-job concurrency.
     """
     if _is_github_target(request.repo_path):
@@ -156,14 +178,22 @@ async def trigger_indexing(request: IndexRequest) -> IndexResponse:
                 raise HTTPException(status_code=429, detail=str(err))
             raise HTTPException(status_code=500, detail=f"Indexing failed: {err}")
 
+    safe_repo_path = str(resolve_safe_workspace_path(request.repo_path))
+    from src.indexing.vector_store import make_repo_collection_name
+
+    col_name = (
+        make_repo_collection_name(tenant_id, repo_id)
+        if (repo_id and repo_id != "default") or (tenant_id and tenant_id != "default")
+        else "repo_index"
+    )
     cmd = [
         sys.executable,
         "-m",
         "src.indexing.worker",
         "--repo-path",
-        request.repo_path,
+        safe_repo_path,
         "--collection-name",
-        "repo_index",
+        col_name,
     ]
     if request.force_reindex:
         cmd.append("--force-reindex")
@@ -274,8 +304,8 @@ def _get_job_sync(db: Session, job_id: str) -> Dict[str, Any] | None:
     return job.to_dict() if job else None
 
 
-@router.get("/jobs/{job_id}")
-async def get_job_status(job_id: str, db: Session = Depends(get_db)) -> Dict[str, Any]:
+@router.get("/indexing/jobs/{job_id}")
+async def get_indexing_job_status(job_id: str, db: Session = Depends(get_db)) -> Dict[str, Any]:
     """Non-blocking status endpoint for background indexing jobs."""
     data = await asyncio.to_thread(_get_job_sync, db, job_id)
     if not data:

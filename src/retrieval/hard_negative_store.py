@@ -79,15 +79,64 @@ class HardNegativeStats:
 class HardNegativeStore:
     """
     Active learning vector and persistent memory store for rejected hard-negative code chunks.
+    Uses the unified SQLAlchemy database by default (`tenant_id`-scoped) and supports
+    explicit file-based storage when a custom `storage_path` is passed in tests.
     """
 
-    def __init__(self, storage_path: str = "hard_negatives_store.json"):
-        self.storage_path = storage_path
+    def __init__(self, storage_path: str | None = None, tenant_id: str = "default"):
+        self.tenant_id = tenant_id
+        self._use_db = storage_path is None or storage_path == "hard_negatives_store.json"
+        self.storage_path = storage_path or "hard_negatives_store.json"
         self.events: list[FeedbackEvent] = []
         self._event_counter = 1
+        self._loaded = False
+        if not self._use_db:
+            self._load_store()
+            self._loaded = True
+
+    def _ensure_loaded(self):
+        if self._loaded:
+            return
         self._load_store()
+        self._loaded = True
 
     def _load_store(self):
+        if self._use_db:
+            try:
+                from src.db.models import HardNegativeFeedbackRecord
+                from src.db.session import SessionLocal, init_db
+
+                init_db()
+                db = SessionLocal()
+                try:
+                    rows = (
+                        db.query(HardNegativeFeedbackRecord)
+                        .filter(HardNegativeFeedbackRecord.tenant_id == self.tenant_id)
+                        .order_by(HardNegativeFeedbackRecord.created_at.asc())
+                        .all()
+                    )
+                    self.events = []
+                    for row in rows:
+                        fb_type = FeedbackType.REJECT if row.feedback_type == "REJECT" else FeedbackType.ACCEPT
+                        self.events.append(
+                            FeedbackEvent(
+                                event_id=row.event_id,
+                                query=row.query,
+                                chunk_id=row.chunk_id,
+                                file_path=row.file_path,
+                                code_snippet=row.code_snippet,
+                                feedback_type=fb_type,
+                                user_comment=row.user_comment,
+                                timestamp=datetime.fromtimestamp(row.created_at).isoformat(),
+                            )
+                        )
+                    self._event_counter = len(self.events) + 1
+                finally:
+                    db.close()
+            except Exception:
+                pass
+            return
+
         if os.path.exists(self.storage_path):
             try:
                 with open(self.storage_path, "r", encoding="utf-8") as f:
@@ -110,7 +159,37 @@ class HardNegativeStore:
             except Exception:
                 pass
 
+    def _save_event_to_db(self, event: FeedbackEvent) -> None:
+        try:
+            import time as _time
+            from src.db.models import HardNegativeFeedbackRecord
+            from src.db.session import SessionLocal, init_db
+
+            init_db()
+            db = SessionLocal()
+            try:
+                db.add(
+                    HardNegativeFeedbackRecord(
+                        event_id=event.event_id,
+                        tenant_id=self.tenant_id,
+                        query=event.query,
+                        chunk_id=event.chunk_id,
+                        file_path=event.file_path,
+                        code_snippet=event.code_snippet,
+                        feedback_type=event.feedback_type.value,
+                        user_comment=event.user_comment,
+                        created_at=_time.time(),
+                    )
+                )
+                db.commit()
+            finally:
+                db.close()
+        except Exception:
+            pass
+
     def _save_store(self):
+        if self._use_db:
+            return
         try:
             with open(self.storage_path, "w", encoding="utf-8") as f:
                 json.dump([e.to_dict() for e in self.events], f, indent=2)
@@ -126,8 +205,11 @@ class HardNegativeStore:
         feedback_type: str | FeedbackType,
         user_comment: str | None = None,
     ) -> FeedbackEvent:
+        self._ensure_loaded()
         fb_enum = FeedbackType.REJECT if str(feedback_type).upper() == "REJECT" else FeedbackType.ACCEPT
-        event_id = f"FB-{self._event_counter:04d}"
+        import uuid as _uuid
+
+        event_id = f"FB-{self._event_counter:04d}-{_uuid.uuid4().hex[:6]}" if self._use_db else f"FB-{self._event_counter:04d}"
         self._event_counter += 1
 
         event = FeedbackEvent(
@@ -140,10 +222,14 @@ class HardNegativeStore:
             user_comment=user_comment,
         )
         self.events.append(event)
-        self._save_store()
+        if self._use_db:
+            self._save_event_to_db(event)
+        else:
+            self._save_store()
         return event
 
     def get_rejected_chunks(self) -> list[FeedbackEvent]:
+        self._ensure_loaded()
         return [e for e in self.events if e.feedback_type == FeedbackType.REJECT]
 
 
@@ -185,6 +271,7 @@ class HardNegativeStore:
         return min(1.0, max_penalty)
 
     def get_stats(self) -> HardNegativeStats:
+        self._ensure_loaded()
         total = len(self.events)
         accepts = sum(1 for e in self.events if e.feedback_type == FeedbackType.ACCEPT)
         rejects = sum(1 for e in self.events if e.feedback_type == FeedbackType.REJECT)

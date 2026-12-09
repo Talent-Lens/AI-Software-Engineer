@@ -4,11 +4,10 @@ WebSocket Connection Manager and Stream Engine for LangGraph Execution Logs (TAS
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from datetime import datetime
 from typing import Any
-from fastapi import WebSocket, WebSocketDisconnect
+from fastapi import WebSocket
 
 logger = logging.getLogger("ai_engineer.api.websockets")
 
@@ -28,7 +27,7 @@ class ConnectionManager:
         await self.send_json(websocket, {
             "event": "connection_established",
             "message": "Connected to AI Software Engineer WebSockets Stream Engine",
-            "timestamp": datetime.now().isoformat()
+            "timestamp": datetime.now().isoformat(),
         })
 
     def disconnect(self, websocket: WebSocket) -> None:
@@ -56,9 +55,10 @@ manager = ConnectionManager()
 
 async def stream_pipeline_execution(websocket: WebSocket, filepath: str) -> dict[str, Any]:
     """
-    Executes the LangGraph pipeline while streaming real-time node events to the WebSocket client.
+    Executes the LangGraph pipeline via shared state builder while streaming real
+    node updates to the WebSocket client and cleaning up temp patch files.
     """
-    from graph import app as pipeline_app
+    from graph import app as pipeline_app, build_initial_state, _sanitize_final_state, _cleanup_temp_patch_dir
 
     async def emit(event_type: str, node: str | None = None, data: Any = None, message: str | None = None) -> None:
         payload = {
@@ -66,40 +66,36 @@ async def stream_pipeline_execution(websocket: WebSocket, filepath: str) -> dict
             "node": node,
             "data": data,
             "message": message,
-            "timestamp": datetime.now().isoformat()
+            "timestamp": datetime.now().isoformat(),
         }
         await manager.send_json(websocket, payload)
 
     await emit("pipeline_start", data={"filepath": filepath}, message=f"Starting analysis for {filepath}")
 
-    initial_state = {
-        "filepath": filepath,
-        "agent_response": {},
-        "review": {},
-        "security_response": {},
-        "attempts": 0,
-    }
+    initial_state = build_initial_state(filepath)
+    final_state = dict(initial_state)
 
     try:
-        # Step 1: Detect node
-        await emit("node_start", node="detect", message="Running Bug Detection Agent")
-        state_after_detect = await asyncio.to_thread(pipeline_app.invoke, initial_state)
-        await emit("node_complete", node="detect", data=state_after_detect.get("agent_response", {}))
+        chunks = await asyncio.to_thread(
+            lambda: list(pipeline_app.stream(initial_state, config={"recursion_limit": 60}))
+        )
+        for chunk in chunks:
+            for node_name, node_output in chunk.items():
+                if isinstance(node_output, dict):
+                    final_state.update(node_output)
+                sanitized_output = dict(node_output) if isinstance(node_output, dict) else node_output
+                if isinstance(sanitized_output, dict):
+                    sanitized_output.pop("_temp_patch_dir", None)
+                    sanitized_output.pop("patched_filepath", None)
+                await emit("node_start", node=node_name, message=f"Running {node_name}")
+                await emit("node_complete", node=node_name, data=sanitized_output)
 
-        # Step 2: Review node
-        await emit("node_start", node="review", message="Running Line-Number & AST Grounding Review Agent")
-        review_data = state_after_detect.get("review", {})
-        await emit("node_complete", node="review", data=review_data)
-
-        # Step 3: Security node
-        await emit("node_start", node="security", message="Running SAST Security Audit Agent")
-        security_data = state_after_detect.get("security_response", {})
-        await emit("node_complete", node="security", data=security_data)
-
-        # Pipeline complete
-        await emit("pipeline_complete", data=state_after_detect, message="Analysis complete")
-        return state_after_detect
+        _sanitize_final_state(final_state)
+        await emit("pipeline_complete", data=final_state, message="Analysis complete")
+        return final_state
 
     except Exception as err:
         await emit("pipeline_error", message=f"Error executing pipeline: {err}")
         raise err
+    finally:
+        _cleanup_temp_patch_dir(final_state.get("_temp_patch_dir"))

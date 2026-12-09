@@ -16,13 +16,72 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 from typing import Any, Sequence
+from src.config.settings import get_settings
 from src.schema import Chunk, RetrievalResult
 
 logger = logging.getLogger("ai_engineer.retrieval.reranker")
 
-# Global in-memory cache for CrossEncoder models to avoid redundant weight loads
+# Thread-safe in-memory cache and readiness state for stateless CrossEncoder
+_MODEL_LOCK = threading.Lock()
 _MODEL_CACHE: dict[str, Any] = {}
+_READY_EVENT = threading.Event()
+_RERANKER_STATE: dict[str, Any] = {"status": "loading", "error": None, "model": None}
+
+
+def get_reranker_status() -> dict[str, Any]:
+    settings = get_settings()
+    if not settings.reranker_enabled:
+        return {"status": "disabled", "model": settings.reranker_model}
+    with _MODEL_LOCK:
+        return dict(_RERANKER_STATE)
+
+
+def is_reranker_ready(timeout: float = 0.0) -> bool:
+    settings = get_settings()
+    if not settings.reranker_enabled:
+        return False
+    with _MODEL_LOCK:
+        if _RERANKER_STATE["status"] == "ready":
+            return True
+        if _RERANKER_STATE["status"] in ("failed", "disabled"):
+            return False
+    if timeout > 0:
+        _READY_EVENT.wait(timeout=timeout)
+    with _MODEL_LOCK:
+        return _RERANKER_STATE["status"] == "ready"
+
+
+def start_reranker_background_load(model_name: str | None = None) -> None:
+    """Start loading the CrossEncoder model in a background daemon thread at app startup."""
+    settings = get_settings()
+    target_model = model_name or settings.reranker_model
+    if not settings.reranker_enabled:
+        with _MODEL_LOCK:
+            _RERANKER_STATE.update({"status": "disabled", "error": None, "model": target_model})
+        _READY_EVENT.set()
+        return
+
+    with _MODEL_LOCK:
+        if _RERANKER_STATE["status"] == "ready" or _RERANKER_STATE.get("_started"):
+            return
+        _RERANKER_STATE.update({"status": "loading", "error": None, "model": target_model, "_started": True})
+        _READY_EVENT.clear()
+
+    def _bg() -> None:
+        try:
+            CrossEncoderReRanker(model_name=target_model).load_model()
+            with _MODEL_LOCK:
+                _RERANKER_STATE.update({"status": "ready", "error": None, "model": target_model})
+        except Exception as err:
+            logger.warning("Background CrossEncoder load failed (%s): %s", target_model, err)
+            with _MODEL_LOCK:
+                _RERANKER_STATE.update({"status": "failed", "error": str(err), "model": target_model})
+        finally:
+            _READY_EVENT.set()
+
+    threading.Thread(target=_bg, daemon=True, name="crossencoder-loader").start()
 
 
 def format_chunk_for_reranking(chunk: Chunk) -> str:
@@ -65,9 +124,12 @@ class CrossEncoderReRanker:
             return self._model
 
         cache_key = f"{self.model_name}::{self.device}"
-        if cache_key in _MODEL_CACHE:
-            self._model = _MODEL_CACHE[cache_key]
-            return self._model
+        with _MODEL_LOCK:
+            if cache_key in _MODEL_CACHE:
+                self._model = _MODEL_CACHE[cache_key]
+                _RERANKER_STATE.update({"status": "ready", "error": None, "model": self.model_name})
+                _READY_EVENT.set()
+                return self._model
 
         logger.info("Loading CrossEncoder model '%s' (device=%s)...", self.model_name, self.device)
         try:
@@ -78,11 +140,17 @@ class CrossEncoderReRanker:
                 kwargs["device"] = self.device
 
             model_instance = CrossEncoder(self.model_name, **kwargs)
-            _MODEL_CACHE[cache_key] = model_instance
+            with _MODEL_LOCK:
+                _MODEL_CACHE[cache_key] = model_instance
+                _RERANKER_STATE.update({"status": "ready", "error": None, "model": self.model_name})
+            _READY_EVENT.set()
             self._model = model_instance
             logger.info("Successfully loaded and cached model '%s'.", self.model_name)
             return self._model
         except Exception as err:
+            with _MODEL_LOCK:
+                _RERANKER_STATE.update({"status": "failed", "error": str(err), "model": self.model_name})
+            _READY_EVENT.set()
             logger.error("Failed to load CrossEncoder model '%s': %s", self.model_name, err)
             raise err
 

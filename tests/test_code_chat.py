@@ -72,7 +72,7 @@ def test_agents_chat_api_endpoint_post():
     assert len(data["answer"]) > 5
 
 
-@pytest.mark.integration
+@pytest.mark.live_llm
 def test_code_chat_general_question_natural_reply():
     """Verify general trivia / non-code questions receive a natural answer from the LLM."""
     payload = {

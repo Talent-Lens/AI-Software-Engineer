@@ -39,6 +39,7 @@ class Repository(Base):
     __tablename__ = "repositories"
 
     id = Column(String(36), primary_key=True, default=generate_uuid)
+    tenant_id = Column(String(128), nullable=False, default="default", index=True)
     name = Column(String(255), nullable=False, index=True)
     owner = Column(String(255), nullable=True)
     url = Column(String(1024), nullable=True)
@@ -57,6 +58,7 @@ class Repository(Base):
     def to_dict(self) -> Dict[str, Any]:
         return {
             "id": self.id,
+            "tenant_id": self.tenant_id,
             "name": self.name,
             "owner": self.owner,
             "url": self.url,
@@ -78,6 +80,7 @@ class AnalysisRun(Base):
     __tablename__ = "analysis_runs"
 
     id = Column(String(36), primary_key=True, default=generate_uuid)
+    tenant_id = Column(String(128), nullable=False, default="default", index=True)
     repo_id = Column(String(36), ForeignKey("repositories.id", ondelete="SET NULL"), nullable=True, index=True)
     filepath = Column(String(1024), nullable=False, index=True)
     status = Column(String(50), default="completed", index=True)  # completed, failed, in_progress
@@ -100,6 +103,7 @@ class AnalysisRun(Base):
     def to_dict(self) -> Dict[str, Any]:
         return {
             "id": self.id,
+            "tenant_id": self.tenant_id,
             "repo_id": self.repo_id,
             "filepath": self.filepath,
             "status": self.status,
@@ -123,6 +127,7 @@ class EvalExperiment(Base):
     __tablename__ = "eval_experiments"
 
     id = Column(String(36), primary_key=True, default=generate_uuid)
+    tenant_id = Column(String(128), nullable=False, default="default", index=True)
     experiment_name = Column(String(255), default="rag_triad_benchmark", index=True)
     test_cases_file = Column(String(1024), nullable=True)
     total_test_cases = Column(Integer, default=0)
@@ -142,6 +147,7 @@ class EvalExperiment(Base):
     def to_dict(self) -> Dict[str, Any]:
         return {
             "id": self.id,
+            "tenant_id": self.tenant_id,
             "experiment_name": self.experiment_name,
             "test_cases_file": self.test_cases_file,
             "total_test_cases": self.total_test_cases,
@@ -165,6 +171,7 @@ class UserFeedback(Base):
     __tablename__ = "user_feedback"
 
     id = Column(String(36), primary_key=True, default=generate_uuid)
+    tenant_id = Column(String(128), nullable=False, default="default", index=True)
     query = Column(Text, nullable=False)
     chunk_id = Column(String(255), nullable=False, index=True)
     file_path = Column(String(1024), nullable=False)
@@ -176,6 +183,7 @@ class UserFeedback(Base):
     def to_dict(self) -> Dict[str, Any]:
         return {
             "id": self.id,
+            "tenant_id": self.tenant_id,
             "query": self.query,
             "chunk_id": self.chunk_id,
             "file_path": self.file_path,
@@ -193,6 +201,7 @@ class AuditLog(Base):
     __tablename__ = "audit_logs"
 
     id = Column(String(36), primary_key=True, default=generate_uuid)
+    tenant_id = Column(String(128), nullable=False, default="default", index=True)
     action = Column(String(100), nullable=False, index=True)  # e.g., "analyze_code", "eval_run", "user_feedback"
     actor = Column(String(100), default="system")
     entity_type = Column(String(50), nullable=True)  # e.g., "analysis_run", "eval_experiment"
@@ -203,6 +212,7 @@ class AuditLog(Base):
     def to_dict(self) -> Dict[str, Any]:
         return {
             "id": self.id,
+            "tenant_id": self.tenant_id,
             "action": self.action,
             "actor": self.actor,
             "entity_type": self.entity_type,
@@ -341,4 +351,100 @@ class CodeChunk(Base):
     code = Column(Text, nullable=False)
     embedding_json = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), default=utc_now)
+
+
+class AnalysisJob(Base):
+    """Unified background analysis job state (PostgreSQL in prod, SQLite in dev/tests)."""
+    __tablename__ = "analysis_jobs"
+
+    job_id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False, default="default", index=True)
+    repo_id = Column(String(255), nullable=False)
+    status = Column(String(32), nullable=False, default="queued", index=True)
+    total_files = Column(Integer, nullable=False, default=0)
+    completed_files = Column(Integer, nullable=False, default=0)
+    cancelled = Column(Boolean, nullable=False, default=False)
+    partial_results_json = Column(Text, nullable=False, default="[]")
+    final_report_json = Column(Text, nullable=True)
+    error = Column(Text, nullable=True)
+    created_at = Column(Float, nullable=False)
+    updated_at = Column(Float, nullable=False)
+
+
+class JobEventRecord(Base):
+    """Persisted pipeline lifecycle events keyed by job_id, tenant_id, and file."""
+    __tablename__ = "job_events"
+    __table_args__ = (Index("idx_job_events_job_seq", "job_id", "seq"),)
+
+    seq = Column(Integer, primary_key=True, autoincrement=True)
+    job_id = Column(String(64), nullable=False, index=True)
+    tenant_id = Column(String(128), nullable=False, default="default", index=True)
+    file = Column(String(1024), nullable=False)
+    event_json = Column(Text, nullable=False)
+    created_at = Column(Float, nullable=False)
+
+
+class FileResultCacheRecord(Base):
+    """Deterministic per-file analysis result cache."""
+    __tablename__ = "file_result_cache"
+
+    cache_key = Column(String(128), primary_key=True)
+    result_json = Column(Text, nullable=False)
+    created_at = Column(Float, nullable=False)
+
+
+class ManagedRepository(Base):
+    """Tenant-scoped repository indexing registry (replaces isolated sqlite repositories table)."""
+    __tablename__ = "managed_repositories"
+
+    tenant_id = Column(String(128), primary_key=True)
+    repo_id = Column(String(255), primary_key=True)
+    source_url = Column(String(1024), nullable=False, default="")
+    default_branch = Column(String(128), nullable=False, default="main")
+    local_path = Column(String(1024), nullable=True)
+    last_indexed_commit = Column(String(64), nullable=True)
+    index_status = Column(String(32), nullable=False, default="pending")
+    index_error = Column(Text, nullable=True)
+    updated_at = Column(Float, nullable=False)
+
+
+class VectorCollectionMeta(Base):
+    """Collection provenance metadata for pgvector / DB-backed vector storage."""
+    __tablename__ = "vector_collections"
+
+    name = Column(String(128), primary_key=True)
+    tenant_id = Column(String(128), nullable=False, default="default", index=True)
+    repo_id = Column(String(255), nullable=False, default="default")
+    metadata_json = Column(JSON, default=dict)
+    created_at = Column(Float, nullable=False)
+    updated_at = Column(Float, nullable=False)
+
+
+class CodeChunkVector(Base):
+    """Code chunk text + metadata + embedding vector stored in Postgres/DB."""
+    __tablename__ = "code_chunk_vectors"
+    __table_args__ = (Index("idx_code_chunk_col_file", "collection_name", "file_path"),)
+
+    collection_name = Column(String(128), primary_key=True)
+    chunk_id = Column(String(255), primary_key=True)
+    file_path = Column(String(1024), nullable=False, default="")
+    document = Column(Text, nullable=False)
+    metadata_json = Column(JSON, default=dict)
+    embedding_json = Column(JSON, nullable=False, default=list)
+    created_at = Column(Float, nullable=False)
+
+
+class HardNegativeFeedbackRecord(Base):
+    """Tenant-scoped HITL hard-negative feedback store persisted in the database."""
+    __tablename__ = "hard_negative_feedback"
+
+    event_id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False, default="default", index=True)
+    query = Column(Text, nullable=False)
+    chunk_id = Column(String(255), nullable=False)
+    file_path = Column(String(1024), nullable=False)
+    code_snippet = Column(Text, nullable=False, default="")
+    feedback_type = Column(String(20), nullable=False, index=True)
+    user_comment = Column(Text, nullable=True)
+    created_at = Column(Float, nullable=False)
 

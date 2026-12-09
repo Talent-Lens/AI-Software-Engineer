@@ -57,7 +57,7 @@ export const CodeChatPanel: React.FC<CodeChatPanelProps> = ({
   isOpen,
   onClose,
   onJumpToLine,
-  activeModel = 'qwen-2.5-coder-32b',
+  activeModel = 'auto',
   onModelChange,
   layoutMode = 'right-dock',
 }) => {
@@ -145,7 +145,7 @@ export const CodeChatPanel: React.FC<CodeChatPanelProps> = ({
         proposed_fix: currentFile?.proposedFix,
         security_findings: currentFile?.securityIssues || [],
         history: historyForApi,
-        model: activeModel,
+        model: activeModel === 'auto' ? undefined : activeModel,
       });
 
       const assistantMessage: ChatMessageItem = {
@@ -373,8 +373,10 @@ export const CodeChatPanel: React.FC<CodeChatPanelProps> = ({
                 className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-950/70 text-indigo-300 border border-indigo-500/30 font-medium cursor-pointer focus:outline-none focus:ring-1 focus:ring-indigo-400"
                 title="Select reasoning model for Code Q&A"
               >
-                <option value="qwen-2.5-coder-32b" className="bg-[#151722] text-white">Qwen-2.5 Coder (32B)</option>
-                <option value="deepseek-r1-7b" className="bg-[#151722] text-white">DeepSeek-R1 (7B)</option>
+                <option value="auto" className="bg-[#151722] text-white">Auto Tiered (Strong / Fast)</option>
+                <option value="openai/gpt-oss-120b" className="bg-[#151722] text-white">GPT-OSS 120B (Strong Tier)</option>
+                <option value="openai/gpt-oss-20b" className="bg-[#151722] text-white">GPT-OSS 20B (Fast Tier)</option>
+                <option value="qwen2.5:7b" className="bg-[#151722] text-white">Qwen 2.5 (Local Ollama)</option>
                 <option value="gemini-2.5-flash" className="bg-[#151722] text-white">Gemini 2.5 Flash</option>
               </select>
             </div>

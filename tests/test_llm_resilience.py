@@ -325,3 +325,40 @@ def test_gateway_build_chain_uses_live_groq_models_and_skips_render_localhost_ol
     assert ("groq", "openai/gpt-oss-20b") in chain
     assert all(m != "qwen/qwen3.6-27b" for _, m in chain)
     assert all(p != "ollama" for p, _ in chain)
+
+
+def test_top_level_script_without_functions_generates_module_tests_instead_of_skipping(tmp_path, monkeypatch):
+    from src.agents.test_generation import generate_test_suite_for_file, validate_generated_test_code
+
+    script = tmp_path / "compress.py"
+    script.write_text("import json\ndata = {'a': 1}\npayload = json.dumps(data)\n", encoding="utf-8")
+
+    # 1. Empty / comment-only Python file still skips
+    empty_script = tmp_path / "empty.py"
+    empty_script.write_text("# comment only\n", encoding="utf-8")
+    empty_res = generate_test_suite_for_file(str(empty_script))
+    assert empty_res["status"] == "SKIPPED"
+
+    # 2. Deterministic fallback on executable script produces valid __module__ suite
+    monkeypatch.setenv("LLM_ENABLED", "false")
+    res_fallback = generate_test_suite_for_file(str(script))
+    assert res_fallback["status"] == "GENERATED"
+    assert "__module__" in res_fallback["per_function"]
+    ok, err = validate_generated_test_code(res_fallback["per_function"]["__module__"])
+    assert ok, err
+
+    # 3. With LLM enabled, routes to generate_tests_for_module (not skipped)
+    monkeypatch.setenv("LLM_ENABLED", "true")
+    monkeypatch.setattr(
+        "src.agents.test_generation._invoke_test_llm",
+        lambda prompt, timeout=15.0, task_tier="fast": (
+            "def test_compress_payload():\n"
+            "    import compress\n"
+            "    assert '\"a\": 1' in compress.payload\n"
+        ),
+    )
+    tracker = {"count": 0}
+    res_llm = generate_test_suite_for_file(str(script), llm_call_tracker=tracker)
+    assert res_llm["status"] == "GENERATED"
+    assert tracker["count"] == 1
+    assert "__module__" in res_llm["per_function"]

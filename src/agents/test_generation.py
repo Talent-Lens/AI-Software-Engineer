@@ -218,6 +218,61 @@ Important constraints:
         return deterministic_test_generation_fallback(func_code, func_name)
 
 
+def generate_tests_for_module(
+    source_code: str,
+    filepath: str,
+    context_notes: str = "",
+    llm_call_tracker: dict[str, int] | None = None,
+    task_tier: str = "fast",
+) -> str:
+    """
+    Generate pytest unit tests for an executable top-level Python script module
+    that contains no top-level function/class definitions.
+    """
+    from src.llm.fallbacks import deterministic_test_generation_fallback
+    from src.llm.gateway import LLMUnavailableError, get_llm_gateway
+
+    filename = os.path.basename(filepath)
+    module_name = os.path.splitext(filename)[0]
+    prefix_block = f"{context_notes}\n\n" if context_notes else ""
+    prompt = f"""{prefix_block}Write concise pytest test cases for this top-level Python script module `{filename}` (module `{module_name}`), which has no `def` or `class` definitions.
+
+Script `{filename}`:
+```python
+{source_code[:4000]}
+```
+
+Important constraints:
+- The test runs inside an isolated sandbox container where `{filename}` exists next to the test file, but external `.pkl`/`.csv` datasets or third-party GUI frameworks may not exist.
+- Include `import {module_name}` inside the test functions (not top-level unguarded `import {module_name}`) or mock external file I/O (`builtins.open`, `pickle.load`) using `unittest.mock.patch` before importing/running `{module_name}` so side-effecting top-level code runs safely.
+- Also verify syntax/AST compilation (`ast.parse`) and core script behavior.
+- Return only valid Python pytest code (`def test_...` functions), no explanation text."""
+
+    gateway = get_llm_gateway()
+    if not gateway.enabled:
+        gateway.record_fallback("test_generation_module", "LLM disabled via LLM_ENABLED=false", "disabled")
+        return deterministic_test_generation_fallback(source_code, "__module__", filepath=filepath)
+
+    try:
+        if llm_call_tracker is not None:
+            llm_call_tracker["count"] = llm_call_tracker.get("count", 0) + 1
+        out = _invoke_test_llm(prompt, task_tier=task_tier)
+        if not out or out.startswith("# Test generation failed:"):
+            raise RuntimeError(out or "Empty LLM module test output")
+        is_valid, _ = validate_generated_test_code(out)
+        if not is_valid:
+            raise RuntimeError("Generated module test code failed validation")
+        return out
+    except LLMUnavailableError as err:
+        gateway.record_fallback("test_generation_module", str(err), err.category)
+        return deterministic_test_generation_fallback(source_code, "__module__", filepath=filepath)
+    except Exception as e:
+        if type(e).__name__ == "GroqAuthError":
+            raise
+        gateway.record_fallback("test_generation_module", str(e), "unknown")
+        return deterministic_test_generation_fallback(source_code, "__module__", filepath=filepath)
+
+
 def refine_failing_tests(
     func_code: str,
     func_name: str,
@@ -511,15 +566,47 @@ def generate_test_suite_for_file(
         }
 
     if not functions:
+        try:
+            with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+                source_code = f.read()
+            parsed_mod = ast.parse(source_code)
+        except Exception:
+            source_code = ""
+            parsed_mod = None
+
+        if not parsed_mod or not parsed_mod.body:
+            return {
+                "status": "SKIPPED",
+                "filepath": filepath,
+                "language": "python",
+                "function_count": 0,
+                "per_function": {},
+                "function_code": {},
+                "generation_errors": {},
+                "summary": f"No functions or executable statements found in {filepath}; skipping test generation.",
+            }
+
+        target_key = "__module__"
+        excerpt = source_code[:6000]
+        generated = generate_tests_for_module(
+            source_code=excerpt,
+            filepath=filepath,
+            context_notes=context_prefix,
+            llm_call_tracker=llm_call_tracker,
+        )
+        is_valid, err_msg = validate_generated_test_code(generated)
+        per_function = {target_key: generated}
+        function_code = {target_key: excerpt}
+        generation_errors = {} if is_valid else {target_key: err_msg or "Invalid test code generated."}
         return {
-            "status": "SKIPPED",
+            "status": "ERROR" if generation_errors else "GENERATED",
             "filepath": filepath,
             "language": "python",
-            "function_count": 0,
-            "per_function": {},
-            "function_code": {},
-            "generation_errors": {},
-            "summary": f"No functions found in {filepath}; skipping test generation.",
+            "function_count": 1,
+            "per_function": per_function,
+            "function_code": function_code,
+            "generation_errors": generation_errors,
+            "summary": _format_test_summary(per_function, {}, generation_errors),
         }
 
     per_function: dict[str, str] = {}

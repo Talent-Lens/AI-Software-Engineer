@@ -23,13 +23,31 @@ htmlcov/
 *.swp
 *.swo
 
+# Local Heavy Data, Repos, Tests & Frontend (deployed separately)
+tools/
+data/
+chroma_db/
+test_repo/
+tests/
+frontend/
+benchmarks/snapshots/
+benchmarks/triage/
+benchmarks/ground_truth/
+*.sqlite3
+*.db
+.env
+.env.*
+*.pem
+*.key
+
 # Project Temp & Log Files
 *.log
 scratch/
 eval_report.json
 eval_report.csv
 
-# Frontend Node modules & builds (for when frontend is added)
+# Frontend Node modules & builds
 node_modules/
+**/node_modules/
 dist/
 build/

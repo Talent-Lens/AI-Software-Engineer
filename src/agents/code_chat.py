@@ -100,20 +100,46 @@ def code_chat(
         "4. NEVER output boilerplate, generic, or templated responses. Always generate a real, tailored answer directly addressing the user's specific prompt."
     )
 
-    # Execute LLM call via model router
-    router_res = route_and_execute(
-        query=question,
-        context=full_context,
-        system_prompt=system_prompt,
-        preferred_model=model,
-    )
+    # Execute LLM call via model router with deterministic fallback on any failure
+    mode = "llm"
+    degraded_reason: Optional[str] = None
+    answer_text = ""
+    model_used = model
+    provider_used = "groq"
 
-    answer_text = router_res.get("answer", "")
-    if not answer_text or not answer_text.strip():
-        raise RuntimeError("Empty response received from LLM.")
+    try:
+        router_res = route_and_execute(
+            query=question,
+            context=full_context,
+            system_prompt=system_prompt,
+            preferred_model=model,
+        )
+        mode = router_res.get("mode", "llm")
+        degraded_reason = router_res.get("degraded_reason")
+        provider_used = router_res.get("provider_used", "ollama")
+        model_used = router_res.get("model_used", model)
+        answer_text = router_res.get("answer", "")
+    except Exception as err:
+        mode = "deterministic_fallback"
+        degraded_reason = str(err)
+        from src.llm.gateway import get_llm_gateway
+        get_llm_gateway().record_fallback("code_chat", degraded_reason, "unknown")
 
-    model_used = router_res.get("model_used", model)
-    provider_used = router_res.get("provider_used", "ollama")
+    if mode == "deterministic_fallback" or provider_used == "deterministic-fallback" or not answer_text or not answer_text.strip():
+        from src.llm.fallbacks import deterministic_code_chat_fallback
+
+        mode = "deterministic_fallback"
+        degraded_reason = degraded_reason or "LLM provider unavailable"
+        provider_used = "deterministic-fallback"
+        model_used = "codeguardian-ast-engine"
+        answer_text = deterministic_code_chat_fallback(
+            question=question,
+            filepath=filepath,
+            file_code=file_code,
+            proposed_fix=proposed_fix,
+            security_findings=findings,
+            reason=degraded_reason,
+        )
 
     line_refs = _extract_line_references(answer_text)
     files_ref = [filepath] if filepath else []
@@ -125,6 +151,8 @@ def code_chat(
         "line_references": line_refs,
         "files_referenced": files_ref,
         "status": "completed",
+        "mode": mode,
+        "degraded_reason": degraded_reason,
     }
 
 

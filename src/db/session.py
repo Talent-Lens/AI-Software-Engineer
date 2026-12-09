@@ -5,9 +5,11 @@ Supports Supabase / PostgreSQL with automatic SQLite local fallback.
 from __future__ import annotations
 
 import os
+import re
 import logging
 from pathlib import Path
 from typing import Generator
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from dotenv import load_dotenv
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, Session
@@ -18,10 +20,40 @@ load_dotenv()
 
 logger = logging.getLogger("ai_engineer.db")
 
+_URL_SECRET_RE = re.compile(r"://([^:/@\s]+):([^@\s]+)@")
+
+
+def _redact_secrets(text: str) -> str:
+    return _URL_SECRET_RE.sub(r"://\1:***@", str(text))
+
+
 def _normalize_db_url(raw_url: str) -> str:
-    if raw_url.startswith("postgres://"):
-        return raw_url.replace("postgres://", "postgresql://", 1)
-    return raw_url
+    url = raw_url.strip()
+    if url.startswith("postgres://"):
+        url = url.replace("postgres://", "postgresql://", 1)
+
+    try:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").lower()
+        is_supabase = host.endswith(".supabase.co") or host.endswith(".supabase.com")
+        if parsed.scheme.startswith("postgresql") and is_supabase:
+            params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+            if "sslmode" not in params:
+                params["sslmode"] = "require"
+                url = urlunsplit(
+                    (
+                        parsed.scheme,
+                        parsed.netloc,
+                        parsed.path,
+                        urlencode(params),
+                        parsed.fragment,
+                    )
+                )
+    except Exception:
+        # Leave unparseable URLs untouched; engine creation handles errors safely.
+        pass
+
+    return url
 
 
 def get_database_url() -> str:
@@ -54,8 +86,50 @@ def get_benchmark_importer_db_url() -> str:
 DATABASE_URL = get_database_url()
 
 
-def create_active_engine(db_url: str):
-    """Create engine with SQLite fallback if remote DB is unreachable."""
+def validate_database_url(db_url: str) -> tuple[bool, str | None]:
+    """
+    Validate database URL format without exposing credentials.
+    Returns (is_valid, error_reason).
+    """
+    if not db_url or not db_url.strip():
+        return False, "Database URL is empty"
+    if db_url.startswith("sqlite"):
+        return True, None
+    try:
+        parsed = urlsplit(db_url)
+    except Exception as err:
+        return False, f"Malformed database URL: {type(err).__name__}"
+
+    if not parsed.scheme.startswith("postgresql"):
+        return False, f"Unsupported database scheme '{parsed.scheme}'"
+    if not parsed.hostname:
+        return False, "Missing hostname in database URL"
+    try:
+        _ = parsed.port
+    except ValueError:
+        return False, "Invalid port in database URL"
+    if not parsed.path or parsed.path == "/":
+        return False, "Missing database name in URL path"
+    return True, None
+
+
+def _sqlite_fallback_engine(sqlite_opts: dict):
+    data_dir = Path("data")
+    data_dir.mkdir(parents=True, exist_ok=True)
+    sqlite_path = data_dir / "ai_engineer.db"
+    return create_engine(
+        f"sqlite:///{sqlite_path.as_posix()}",
+        connect_args={"check_same_thread": False},
+        execution_options=sqlite_opts,
+        echo=False,
+    )
+
+
+def create_active_engine(db_url: str, probe_connection: bool = False):
+    """
+    Create SQLAlchemy engine cleanly without blocking module import on network I/O.
+    Validates URL format and falls back to SQLite if URL is invalid or engine setup fails.
+    """
     sqlite_opts = {"schema_translate_map": {"benchmark": None}}
     if db_url.startswith("sqlite"):
         return create_engine(
@@ -64,6 +138,16 @@ def create_active_engine(db_url: str):
             execution_options=sqlite_opts,
             echo=False,
         )
+
+    is_valid, reason = validate_database_url(db_url)
+    if not is_valid:
+        logger.error(
+            "Invalid database URL configuration (%s): %s. Falling back to local SQLite.",
+            reason,
+            _redact_secrets(db_url),
+        )
+        return _sqlite_fallback_engine(sqlite_opts)
+
     try:
         remote_engine = create_engine(
             db_url,
@@ -75,24 +159,16 @@ def create_active_engine(db_url: str):
             connect_args={"connect_timeout": 5},
             echo=False,
         )
-        # Test connection immediately
-        with remote_engine.connect():
-            pass
+        if probe_connection:
+            with remote_engine.connect():
+                pass
         return remote_engine
     except Exception as err:
         logger.warning(
-            "Remote database connection failed (%s). Falling back automatically to local SQLite.",
-            err,
+            "Remote database engine setup failed (%s). Falling back automatically to local SQLite.",
+            _redact_secrets(err),
         )
-        data_dir = Path("data")
-        data_dir.mkdir(parents=True, exist_ok=True)
-        sqlite_path = data_dir / "ai_engineer.db"
-        return create_engine(
-            f"sqlite:///{sqlite_path.as_posix()}",
-            connect_args={"check_same_thread": False},
-            execution_options=sqlite_opts,
-            echo=False,
-        )
+        return _sqlite_fallback_engine(sqlite_opts)
 
 
 engine = create_active_engine(DATABASE_URL)
@@ -155,18 +231,40 @@ def _migrate_benchmark_columns(target_engine) -> None:
         logger.debug("Benchmark column migration skipped or failed: %s", e)
 
 
+def _migrate_indexing_jobs_columns(target_engine) -> None:
+    from sqlalchemy import inspect, text
+    try:
+        inspector = inspect(target_engine)
+        if "indexing_jobs" not in inspector.get_table_names():
+            return
+        existing_cols = {col["name"] for col in inspector.get_columns("indexing_jobs")}
+        cols_to_add = [
+            ("progress", "FLOAT DEFAULT 0.0"),
+            ("total_files", "INTEGER DEFAULT 0"),
+            ("processed_files", "INTEGER DEFAULT 0"),
+        ]
+        with target_engine.connect() as conn:
+            for col_name, col_type in cols_to_add:
+                if col_name not in existing_cols:
+                    conn.execute(text(f"ALTER TABLE indexing_jobs ADD COLUMN {col_name} {col_type}"))
+                    conn.commit()
+    except Exception as e:
+        logger.debug("indexing_jobs column migration skipped or failed: %s", e)
+
+
 def init_db(target_engine=None) -> None:
     """
     Initialize database schema (create all tables if they do not exist).
     """
     from sqlalchemy import text
     active_engine = target_engine or engine
-    logger.info("Initializing database tables on engine: %s", active_engine.url)
+    logger.info("Initializing database tables on engine: %s", _redact_secrets(active_engine.url))
     if active_engine.dialect.name == "postgresql":
         with active_engine.begin() as conn:
             conn.execute(text("CREATE SCHEMA IF NOT EXISTS benchmark"))
     Base.metadata.create_all(bind=active_engine)
     _migrate_benchmark_columns(active_engine)
+    _migrate_indexing_jobs_columns(active_engine)
 
 
 def get_db() -> Generator[Session, None, None]:

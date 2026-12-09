@@ -12,10 +12,25 @@ from src.indexing.git_indexer import GitIncrementalIndexer, SUPPORTED_EXTENSIONS
 from src.indexing.vector_store import get_collection
 
 
+_SKIP_DIRS = {
+    "venv",
+    ".venv",
+    "env",
+    "node_modules",
+    ".git",
+    "__pycache__",
+    "chroma_db",
+    "dist",
+    "build",
+    "benchmarks_research",
+}
+
+
 def get_repository_files(folder_path: str) -> list[str]:
     """Finds all supported source code files in a folder path."""
     repo_files = []
-    for root, _, files in os.walk(folder_path):
+    for root, dirs, files in os.walk(folder_path):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
         for f in files:
             ext = os.path.splitext(f)[1].lower()
             if ext in SUPPORTED_EXTENSIONS:

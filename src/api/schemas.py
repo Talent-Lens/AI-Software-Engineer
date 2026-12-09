@@ -14,6 +14,7 @@ class HealthResponse(BaseModel):
     vector_store: str = "ready"
     timestamp: str
     llm_providers: Optional[dict[str, bool]] = None
+    llm_status: Optional[dict[str, Any]] = None
 
 
 class AnalyzeRequest(BaseModel):
@@ -28,6 +29,8 @@ class AnalyzeResponse(BaseModel):
     review: dict[str, Any]
     security_response: dict[str, Any]
     attempts: int
+    mode: Optional[str] = "llm"
+    degraded_reason: Optional[str] = None
 
 
 class ChunkSchema(BaseModel):
@@ -102,6 +105,8 @@ class SecurityAuditResponse(BaseModel):
     status: str
     scorecard: dict[str, Any]
     raw_response: dict[str, Any]
+    mode: Optional[str] = "llm"
+    degraded_reason: Optional[str] = None
 
 
 class TestGenRequest(BaseModel):
@@ -114,6 +119,8 @@ class TestGenResponse(BaseModel):
     status: str
     generated_test_code: str
     execution_result: dict[str, Any]
+    mode: Optional[str] = "llm"
+    degraded_reason: Optional[str] = None
 
 
 class DocGenRequest(BaseModel):
@@ -125,6 +132,8 @@ class DocGenResponse(BaseModel):
     status: str
     updated_code: str
     verifier_report: dict[str, Any]
+    mode: Optional[str] = "llm"
+    degraded_reason: Optional[str] = None
 
 
 class FeedbackRequest(BaseModel):
@@ -165,6 +174,8 @@ class CodeChatResponse(BaseModel):
     line_references: list[int] = Field(default_factory=list, description="Line numbers referenced in the answer")
     files_referenced: list[str] = Field(default_factory=list, description="Files referenced in the answer")
     status: str = "completed"
+    mode: Optional[str] = "llm"
+    degraded_reason: Optional[str] = None
 
 
 

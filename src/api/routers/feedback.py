@@ -8,7 +8,6 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from src.api.schemas import FeedbackRequest, FeedbackResponse
-from src.retrieval.hard_negative_store import HardNegativeStore
 from src.db.session import get_db
 from src.db import crud
 
@@ -25,6 +24,8 @@ async def submit_feedback(
     Log user Accept/Reject feedback on retrieved code chunks into ChromaDB and Enterprise Relational DB.
     """
     try:
+        from src.retrieval.hard_negative_store import HardNegativeStore
+
         # 1. Record into vector hard-negatives store
         store = HardNegativeStore()
         event = store.record_feedback(

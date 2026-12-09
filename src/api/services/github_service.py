@@ -4,6 +4,7 @@ Handles HMAC signature verification, PR diff fetching, AI review generation, and
 """
 from __future__ import annotations
 
+import asyncio
 import hmac
 import hashlib
 import os
@@ -207,7 +208,7 @@ async def process_pull_request_event(
             filename = f.get("filename", "")
             if filename.endswith((".py", ".js", ".ts", ".go", ".java")):
                 try:
-                    res = run_pipeline(filename)
+                    res = await asyncio.to_thread(run_pipeline, filename)
                     analysis_results.append({
                         "filepath": filename,
                         "agent_response": res.get("agent_response", {}),
@@ -219,7 +220,7 @@ async def process_pull_request_event(
     else:
         # Fallback default analysis if files couldn't be fetched remotely
         try:
-            res = run_pipeline("graph.py")
+            res = await asyncio.to_thread(run_pipeline, "graph.py")
             analysis_results.append({
                 "filepath": "graph.py",
                 "agent_response": res.get("agent_response", {}),
@@ -283,6 +284,62 @@ def _parse_github_url(url: str) -> Tuple[str, str]:
     raise ValueError(f"Invalid GitHub repository URL: '{url}'. Expected format: https://github.com/owner/repo")
 
 
+def _analyze_repo_file_sync(
+    owner: str,
+    repo: str,
+    idx: int,
+    name: str,
+    path: str,
+    content: str,
+    language: str,
+) -> Dict[str, Any]:
+    """Run CPU-bound AST security & bug scanning off the asyncio event loop."""
+    import ast
+    from src.agents.security_auditor import SecurityASTScanner
+
+    security_issues = []
+    bug_issues = []
+    has_security_risk = False
+    has_bug = False
+
+    if language == "python":
+        try:
+            scanner = SecurityASTScanner(content, filename=name)
+            scanner.visit(ast.parse(content))
+            for finding in scanner.findings:
+                has_security_risk = True
+                security_issues.append({
+                    "title": finding.title,
+                    "rule": finding.owasp_category,
+                    "severity": finding.severity,
+                    "line": finding.line_number,
+                    "description": finding.description,
+                    "remediation": finding.remediation,
+                })
+        except Exception as err:
+            logger.debug("AST parsing issue for %s: %s", name, err)
+
+        try:
+            for line_idx, line_content in enumerate(content.splitlines(), start=1):
+                stripped = line_content.strip()
+                if stripped == "except:" or stripped.startswith("except:"):
+                    has_bug = True
+                    bug_issues.append({
+                        "rule": "BARE_EXCEPT",
+                        "line": line_idx,
+                        "message": "Bare except clause catches SystemExit and KeyboardInterrupt silently.",
+                    })
+        except Exception as err:
+            logger.debug("Bug scanner issue for %s: %s", name, err)
+
+    return {
+        "security_issues": security_issues,
+        "bug_issues": bug_issues,
+        "has_security_risk": has_security_risk,
+        "has_bug": has_bug,
+    }
+
+
 async def fetch_and_analyze_repository(
     repo_url: str,
     token: Optional[str] = None,
@@ -294,19 +351,6 @@ async def fetch_and_analyze_repository(
     and return structured CodeFile objects ready for the frontend workspace.
     """
     import base64
-    from src.agents.security_auditor import SecurityASTScanner
-
-    def _scan_bugs(code_str: str) -> list[dict]:
-        found = []
-        for line_idx, line_content in enumerate(code_str.splitlines(), start=1):
-            stripped = line_content.strip()
-            if stripped == "except:" or stripped.startswith("except:"):
-                found.append({
-                    "rule": "BARE_EXCEPT",
-                    "lineno": line_idx,
-                    "message": "Bare except clause catches SystemExit and KeyboardInterrupt silently.",
-                })
-        return found
 
     owner, repo = _parse_github_url(repo_url)
     github_token = token or os.getenv("GITHUB_TOKEN")
@@ -444,41 +488,14 @@ async def fetch_and_analyze_repository(
             }
             language = lang_map.get(ext, "python")
 
-            # Run Security & Bug Audit
-            security_issues = []
-            bug_issues = []
-            has_security_risk = False
-            has_bug = False
-
-            if language == "python":
-                try:
-                    scanner = SecurityASTScanner(content, filename=name)
-                    scanner.visit(ast.parse(content))
-                    for finding in scanner.findings:
-                        has_security_risk = True
-                        security_issues.append({
-                            "title": finding.title,
-                            "rule": finding.owasp_category,
-                            "severity": finding.severity,
-                            "line": finding.line_number,
-                            "description": finding.description,
-                            "remediation": finding.remediation,
-                        })
-                except Exception as err:
-                    logger.debug("AST parsing issue for %s: %s", name, err)
-
-                try:
-                    bugs = _scan_bugs(content)
-                    if bugs:
-                        has_bug = True
-                        for b in bugs:
-                            bug_issues.append({
-                                "rule": b.get("rule", "AST_ERROR"),
-                                "line": b.get("lineno", 1),
-                                "message": b.get("message", "Potential logic bug detected"),
-                            })
-                except Exception as err:
-                    logger.debug("Bug scanner issue for %s: %s", name, err)
+            # Run Security & Bug Audit off the event loop
+            scan_res = await asyncio.to_thread(
+                _analyze_repo_file_sync, owner, repo, idx, name, path, content, language
+            )
+            security_issues = scan_res["security_issues"]
+            bug_issues = scan_res["bug_issues"]
+            has_security_risk = scan_res["has_security_risk"]
+            has_bug = scan_res["has_bug"]
 
             # Generate Safe Proposed Fix
             proposed_fix = content

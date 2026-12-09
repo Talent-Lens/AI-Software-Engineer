@@ -14,7 +14,6 @@ import time
 from pathlib import Path
 from typing import Any, Sequence, cast
 
-import git
 from src.indexing.chunker import chunk_file
 from src.indexing.vector_store import get_collection
 from src.schema import Chunk
@@ -45,6 +44,8 @@ class GitIncrementalIndexer:
         self.repo_path = Path(repo_path).resolve()
         if not (self.repo_path / ".git").exists():
             raise ValueError(f"Path '{self.repo_path}' is not a valid Git repository.")
+
+        import git
 
         self.repo = git.Repo(self.repo_path)
         self.collection_name = collection_name

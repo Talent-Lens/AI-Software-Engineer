@@ -3,10 +3,10 @@ Chat Router — Context-Aware Code Q&A with LLM (TASK-FS1 / Restore Chat)
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from fastapi import APIRouter, HTTPException
 from src.api.schemas import CodeChatRequest, CodeChatResponse
-from src.agents.code_chat import code_chat
 
 logger = logging.getLogger("ai_engineer.api.chat")
 router = APIRouter(prefix="/chat", tags=["Code Chat & Q&A"])
@@ -20,8 +20,11 @@ async def ask_code_question(request: CodeChatRequest) -> CodeChatResponse:
     Powered by Qwen-2.5 Coder 32B with automatic AST grounding & line reference extraction.
     """
     try:
+        from src.agents.code_chat import code_chat
+
         history_dicts = [m.model_dump() for m in request.history] if request.history else []
-        res = code_chat(
+        res = await asyncio.to_thread(
+            code_chat,
             question=request.question,
             filepath=request.filepath or "",
             file_code=request.file_code or "",
@@ -37,6 +40,8 @@ async def ask_code_question(request: CodeChatRequest) -> CodeChatResponse:
             line_references=res.get("line_references", []),
             files_referenced=res.get("files_referenced", []),
             status="completed",
+            mode=res.get("mode", "llm"),
+            degraded_reason=res.get("degraded_reason"),
         )
     except Exception as err:
         logger.error("Chat endpoint error: %s", err, exc_info=True)

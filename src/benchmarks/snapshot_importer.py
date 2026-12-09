@@ -11,6 +11,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import uuid
@@ -18,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from src.db.benchmark_models import (
     BenchmarkFinding,
@@ -46,13 +47,16 @@ REQUIRED_TOP_LEVEL_KEYS = {
 
 
 def compute_snapshot_sha256(payload_without_checksum: Dict[str, Any]) -> str:
-    canonical = json.dumps(
-        payload_without_checksum,
+    """Computes SHA-256 over canonical JSON without materializing the full string in memory."""
+    hasher = hashlib.sha256()
+    encoder = json.JSONEncoder(
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
-    ).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
+    )
+    for chunk in encoder.iterencode(payload_without_checksum):
+        hasher.update(chunk.encode("utf-8"))
+    return hasher.hexdigest()
 
 
 def validate_snapshot_payload(raw_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -285,15 +289,17 @@ def import_snapshot(
     snapshot_path: Path,
     dry_run: bool = False,
 ) -> Dict[str, Any]:
-    raw_data = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    with snapshot_path.open("r", encoding="utf-8") as fh:
+        raw_data = json.load(fh)
     payload = validate_snapshot_payload(raw_data)
 
-    existing_repos = {r.id for r in db.query(ResearchRepo).all()}
+    existing_repos = {r[0] for r in db.query(ResearchRepo.id).all()}
     incoming_repos = payload.get("repos", [])
     repos_to_add = [r["name"] for r in incoming_repos if r["id"] not in existing_repos]
     repos_to_update = [r["name"] for r in incoming_repos if r["id"] in existing_repos]
     prev_active = (
         db.query(BenchmarkSnapshot)
+        .options(defer(BenchmarkSnapshot.payload_json))
         .filter(BenchmarkSnapshot.is_active == True)
         .order_by(BenchmarkSnapshot.imported_at.desc())
         .first()
@@ -340,7 +346,7 @@ def import_snapshot(
 
         counts = _apply_snapshot_rows(db, payload, snap_row.id)
         db.commit()
-        return {
+        result = {
             "dry_run": False,
             "status": "imported",
             "snapshot_id": snap_row.snapshot_id,
@@ -348,6 +354,11 @@ def import_snapshot(
             "sha256": snap_row.sha256,
             "counts": counts,
         }
+        # Release temporary ORM identity map references & large parsed snapshot dicts
+        db.expunge_all()
+        del raw_data, payload
+        gc.collect()
+        return result
     except Exception:
         db.rollback()
         raise
@@ -357,6 +368,7 @@ def rollback_snapshot(db: Session) -> Dict[str, Any]:
     """Rolls back atomically to the previous imported snapshot."""
     current = (
         db.query(BenchmarkSnapshot)
+        .options(defer(BenchmarkSnapshot.payload_json))
         .filter(BenchmarkSnapshot.is_active == True)
         .order_by(BenchmarkSnapshot.imported_at.desc())
         .first()

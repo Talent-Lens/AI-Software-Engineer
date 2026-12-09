@@ -17,9 +17,13 @@ router = APIRouter(tags=["Observability & Tracing"])
 @router.get("/telemetry/metrics")
 async def get_telemetry_metrics() -> Dict[str, Any]:
     """
-    Get aggregated telemetry metrics: token consumption, latency breakdowns, and error rates.
+    Get aggregated telemetry metrics: token consumption, latency breakdowns, error rates, and LLM gateway counters.
     """
-    return collector.get_metrics_summary()
+    from src.llm.gateway import get_llm_gateway
+
+    summary = collector.get_metrics_summary()
+    summary["llm_gateway"] = get_llm_gateway().get_status()["metrics"]
+    return summary
 
 
 @router.get("/telemetry/traces")

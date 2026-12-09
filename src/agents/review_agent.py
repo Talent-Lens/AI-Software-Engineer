@@ -434,9 +434,16 @@ class LLMReviewVerifier:
         filepath: str = "<unknown>",
     ) -> dict | None:
         """
-        Executes semantic verification across Groq -> Ollama -> Graceful fallback.
+        Executes semantic verification via centralized LLMGateway -> Graceful fallback.
         Returns parsed review dictionary or None if LLM is unavailable.
         """
+        from src.llm.gateway import LLMUnavailableError, get_llm_gateway
+
+        gateway = get_llm_gateway()
+        if not gateway.enabled:
+            gateway.record_fallback("review_agent", "LLM disabled via LLM_ENABLED=false", "disabled")
+            return None
+
         user_prompt = (
             f"Target File: {filepath}\n\n"
             f"--- SOURCE CODE ---\n```python\n{source_code}\n```\n\n"
@@ -445,24 +452,23 @@ class LLMReviewVerifier:
             "Evaluate each issue, suggested fix, explanation, and provide verdict in JSON."
         )
 
-        # 1. Primary: Groq API
-        if self.groq_api_key:
-            res = self._call_groq_api(user_prompt)
-            if res:
-                parsed = self._parse_llm_json(res)
-                if parsed:
-                    logger.info("Semantic review successfully verified via Groq Cloud.")
-                    return parsed
-
-        # 2. Fallback: Ollama local API
-        res = self._call_ollama_api(user_prompt)
-        if res:
-            parsed = self._parse_llm_json(res)
+        try:
+            res = gateway.generate(
+                prompt=user_prompt,
+                system_prompt=REVIEW_SYSTEM_PROMPT,
+                json_mode=True,
+                providers=["groq", "ollama"],
+            )
+            parsed = self._parse_llm_json(res.text)
             if parsed:
-                logger.info("Semantic review successfully verified via Ollama local fallback.")
+                logger.info("Semantic review verified via %s.", res.provider)
                 return parsed
+        except LLMUnavailableError as err:
+            gateway.record_fallback("review_agent", str(err), err.category)
+        except Exception as err:
+            gateway.record_fallback("review_agent", str(err), "unknown")
 
-        # 3. Graceful degradation: No LLM available
+        # Graceful degradation: No LLM available
         logger.info("LLM Reviewer unavailable; degrading gracefully to deterministic pass.")
         return None
 
@@ -546,6 +552,7 @@ def review_bug_detection_output(agent_response: dict, filepath: str = None) -> d
             "llm_review": None,
             "llm_available": False,
             "review_mode": "deterministic",
+            "mode": "deterministic_fallback",
         }
 
     # =========================================================================
@@ -580,6 +587,7 @@ def review_bug_detection_output(agent_response: dict, filepath: str = None) -> d
             "llm_review": None,
             "llm_available": False,
             "review_mode": "deterministic",
+            "mode": "deterministic_fallback",
         }
 
     # Process LLM Semantic Critique
@@ -624,4 +632,5 @@ def review_bug_detection_output(agent_response: dict, filepath: str = None) -> d
         "llm_review": llm_critique,
         "llm_available": True,
         "review_mode": "hybrid",
+        "mode": "llm",
     }

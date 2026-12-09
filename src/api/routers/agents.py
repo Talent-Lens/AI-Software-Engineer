@@ -3,6 +3,7 @@ Agents Router — SAST Security, Test Generation, & Docstring Generation (TASK-F
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from fastapi import APIRouter, HTTPException
 from src.api.schemas import (
@@ -15,10 +16,6 @@ from src.api.schemas import (
     CodeChatRequest,
     CodeChatResponse,
 )
-from src.agents.security_auditor import audit_file
-from src.agents.test_generation import analyze_and_generate
-from src.agents.documentation_agent import generate_docs
-from src.agents.code_chat import code_chat
 
 logger = logging.getLogger("ai_engineer.api.agents")
 router = APIRouter(tags=["Agents & Tools"])
@@ -30,8 +27,11 @@ async def chat_with_code(request: CodeChatRequest) -> CodeChatResponse:
     Interactive Q&A agent for code, security findings, and diffs using Qwen-2.5 Coder 32B.
     """
     try:
+        from src.agents.code_chat import code_chat
+
         history_dicts = [m.model_dump() for m in request.history] if request.history else []
-        res = code_chat(
+        res = await asyncio.to_thread(
+            code_chat,
             question=request.question,
             filepath=request.filepath or "",
             file_code=request.file_code or "",
@@ -47,6 +47,8 @@ async def chat_with_code(request: CodeChatRequest) -> CodeChatResponse:
             line_references=res.get("line_references", []),
             files_referenced=res.get("files_referenced", []),
             status="completed",
+            mode=res.get("mode", "llm"),
+            degraded_reason=res.get("degraded_reason"),
         )
     except Exception as err:
         logger.error("Code chat failed: %s", err, exc_info=True)
@@ -60,13 +62,18 @@ async def audit_security(request: SecurityAuditRequest) -> SecurityAuditResponse
     Run SAST Security & Vulnerability Auditor on a file against OWASP Top 10 risks.
     """
     try:
-        res = audit_file(request.filepath)
-        scorecard = res.get("details", {}).get("scorecard", {})
+        from src.agents.security_auditor import audit_file
+
+        res = await asyncio.to_thread(audit_file, request.filepath)
+        details = res.get("details", {}) or {}
+        scorecard = details.get("scorecard", {})
         return SecurityAuditResponse(
             filepath=request.filepath,
             status="completed",
             scorecard=scorecard,
             raw_response=res,
+            mode=details.get("mode", "llm"),
+            degraded_reason=details.get("degraded_reason"),
         )
     except Exception as err:
         logger.error("Security audit failed: %s", err, exc_info=True)
@@ -79,7 +86,9 @@ async def generate_tests(request: TestGenRequest) -> TestGenResponse:
     Generate pytest test cases for functions and run them in isolated subprocess sandbox.
     """
     try:
-        res = analyze_and_generate(request.filepath)
+        from src.agents.test_generation import analyze_and_generate
+
+        res = await asyncio.to_thread(analyze_and_generate, request.filepath)
         summary = res.get("summary", "")
         details = res.get("details", {})
         return TestGenResponse(
@@ -87,6 +96,8 @@ async def generate_tests(request: TestGenRequest) -> TestGenResponse:
             status="completed",
             generated_test_code=summary,
             execution_result=details,
+            mode=details.get("mode", "llm"),
+            degraded_reason=details.get("degraded_reason"),
         )
     except Exception as err:
         logger.error("Test generation failed: %s", err, exc_info=True)
@@ -99,7 +110,9 @@ async def generate_docstrings(request: DocGenRequest) -> DocGenResponse:
     Generate Google-style/JSDoc docstrings for undocumented functions in a file.
     """
     try:
-        res = generate_docs(request.filepath)
+        from src.agents.documentation_agent import generate_docs
+
+        res = await asyncio.to_thread(generate_docs, request.filepath)
         summary = res.summary
         details = res.details
         return DocGenResponse(
@@ -107,6 +120,8 @@ async def generate_docstrings(request: DocGenRequest) -> DocGenResponse:
             status="completed",
             updated_code=summary,
             verifier_report=details,
+            mode=details.get("mode", "llm"),
+            degraded_reason=details.get("degraded_reason"),
         )
     except Exception as err:
         logger.error("Docstring generation failed: %s", err, exc_info=True)

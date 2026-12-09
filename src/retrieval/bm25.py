@@ -4,10 +4,73 @@ Task: TASK-R3 (Hybrid Search Engine)
 """
 from __future__ import annotations
 
+import math
 import re
+from collections import Counter
 from typing import Sequence
-from rank_bm25 import BM25Plus, BM25Okapi
 from src.schema import Chunk
+
+
+class _PureBM25Plus:
+    """
+    Zero-dependency pure-Python implementation of BM25+ matching
+    rank_bm25.BM25Plus without pulling in numpy (~60 MB on disk).
+    """
+
+    def __init__(
+        self,
+        corpus: Sequence[list[str]],
+        k1: float = 1.5,
+        b: float = 0.75,
+        delta: float = 1.0,
+    ) -> None:
+        self.k1 = k1
+        self.b = b
+        self.delta = delta
+        self.corpus_size = len(corpus)
+        self.doc_len: list[int] = []
+        self.doc_freqs: list[dict[str, int]] = []
+        self.idf: dict[str, float] = {}
+
+        nd: dict[str, int] = {}
+        total_len = 0
+        for document in corpus:
+            dl = len(document)
+            self.doc_len.append(dl)
+            total_len += dl
+            freqs = dict(Counter(document))
+            self.doc_freqs.append(freqs)
+            for word in freqs:
+                nd[word] = nd.get(word, 0) + 1
+
+        self.avgdl = (total_len / self.corpus_size) if self.corpus_size else 0.0
+        for word, freq in nd.items():
+            self.idf[word] = math.log((self.corpus_size + 1) / freq)
+
+    def get_scores(self, query: Sequence[str]) -> list[float]:
+        return self.get_batch_scores(query, range(self.corpus_size))
+
+    def get_batch_scores(self, query: Sequence[str], doc_ids: Sequence[int]) -> list[float]:
+        scores = [0.0] * len(doc_ids)
+        avgdl = self.avgdl
+        k1 = self.k1
+        b = self.b
+        delta = self.delta
+
+        norms = [
+            k1 * (1.0 - b + b * (self.doc_len[di] / avgdl)) if avgdl > 0 else k1
+            for di in doc_ids
+        ]
+        for q in query:
+            idf = self.idf.get(q, 0.0)
+            if idf == 0.0:
+                continue
+            for idx, di in enumerate(doc_ids):
+                q_freq = self.doc_freqs[di].get(q, 0)
+                denom = norms[idx] + q_freq
+                tf_component = (q_freq * (k1 + 1.0)) / denom if denom > 0 else 0.0
+                scores[idx] += idf * (delta + tf_component)
+        return scores
 
 
 def tokenize_code(text: str) -> list[str]:
@@ -41,14 +104,14 @@ def tokenize_code(text: str) -> list[str]:
 
 class BM25Indexer:
     """
-    BM25 Keyword Search Indexer wrapping rank_bm25.BM25Plus for code chunks.
+    BM25 Keyword Search Indexer using pure-Python BM25Plus for code chunks.
     BM25Plus prevents negative/zero IDF on small corpora or code identifiers.
     """
 
     def __init__(self, chunks: Sequence[Chunk] | None = None) -> None:
         self.chunks: list[Chunk] = []
         self.corpus_tokens: list[list[str]] = []
-        self.bm25: BM25Plus | BM25Okapi | None = None
+        self.bm25: _PureBM25Plus | None = None
 
         if chunks:
             self.fit(chunks)
@@ -67,10 +130,7 @@ class BM25Indexer:
             self.corpus_tokens.append(tokens)
 
         if self.corpus_tokens:
-            try:
-                self.bm25 = BM25Plus(self.corpus_tokens)
-            except Exception:
-                self.bm25 = BM25Okapi(self.corpus_tokens, epsilon=0.25)
+            self.bm25 = _PureBM25Plus(self.corpus_tokens)
         else:
             self.bm25 = None
 

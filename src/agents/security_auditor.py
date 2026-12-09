@@ -1220,18 +1220,26 @@ If no vulnerabilities are found, return {"vulnerabilities": []}."""
         if not code_text.strip():
             return []
 
+        from src.llm.gateway import get_llm_gateway
+
+        gateway = get_llm_gateway()
+        if not gateway.enabled:
+            gateway.record_fallback("security_auditor", "LLM disabled via LLM_ENABLED=false", "disabled")
+            return []
+
         prompt = f"Filename: {filename}\nSource Code:\n```python\n{code_text}\n```"
 
-        # Attempt 1: Call Groq API if API Key is available
-        if self.groq_api_key:
+        # Attempt 1: Call Groq API if API Key is available and circuit is closed
+        if self.groq_api_key and gateway._can_attempt("groq"):
             llm_res = self._call_groq_api(prompt)
             if llm_res:
                 return self._parse_llm_json(llm_res, code_text, filename=filename)
 
         # Attempt 2: Fallback to local Ollama API with configurable timeout and graceful degradation
-        ollama_res = self._call_ollama_api(prompt, timeout=timeout)
-        if ollama_res:
-            return self._parse_llm_json(ollama_res, code_text, filename=filename)
+        if gateway._can_attempt("ollama"):
+            ollama_res = self._call_ollama_api(prompt, timeout=timeout)
+            if ollama_res:
+                return self._parse_llm_json(ollama_res, code_text, filename=filename)
 
         # Attempt 3: No LLM available or timeout occurred, gracefully return empty list (AST rules serve as baseline)
         return []
@@ -1246,20 +1254,33 @@ If no vulnerabilities are found, return {"vulnerabilities": []}."""
         if not code_text.strip():
             return []
 
+        from src.llm.gateway import get_llm_gateway
+
+        gateway = get_llm_gateway()
+        if not gateway.enabled:
+            gateway.record_fallback("security_auditor", "LLM disabled via LLM_ENABLED=false", "disabled")
+            return []
+
         prompt = f"Filename: {filename}\nSource Code:\n```python\n{code_text}\n```"
 
-        if self.groq_api_key:
+        if self.groq_api_key and gateway._can_attempt("groq"):
             llm_res = await asyncio.to_thread(self._call_groq_api, prompt)
             if llm_res:
                 return self._parse_llm_json(llm_res, code_text, filename=filename)
 
-        ollama_res = await self._call_ollama_api_async(prompt, timeout=timeout)
-        if ollama_res:
-            return self._parse_llm_json(ollama_res, code_text, filename=filename)
+        if gateway._can_attempt("ollama"):
+            ollama_res = await self._call_ollama_api_async(prompt, timeout=timeout)
+            if ollama_res:
+                return self._parse_llm_json(ollama_res, code_text, filename=filename)
 
         return []
 
     def _call_groq_api(self, user_prompt: str) -> str | None:
+        from src.llm.gateway import LLMErrorCategory, classify_http_error, get_llm_gateway
+
+        gateway = get_llm_gateway()
+        if not gateway.enabled or not gateway._can_attempt("groq"):
+            return None
         headers = {
             "Authorization": f"Bearer {self.groq_api_key}",
             "Content-Type": "application/json",
@@ -1274,12 +1295,20 @@ If no vulnerabilities are found, return {"vulnerabilities": []}."""
             "temperature": 0.1,
         }
         try:
-            resp = requests.post(GROQ_API_URL, headers=headers, json=payload, timeout=20)
+            resp = requests.post(GROQ_API_URL, headers=headers, json=payload, timeout=gateway.timeout_seconds)
             if resp.status_code == 200:
                 data = resp.json()
+                gateway._record_success("groq")
                 return data["choices"][0]["message"]["content"]
-        except Exception:
-            pass
+            cat = classify_http_error(resp.status_code, resp.text)
+            gateway._record_failure("groq", cat, f"Groq HTTP {resp.status_code}")
+            gateway.record_fallback("security_auditor", f"Groq HTTP {resp.status_code}", cat)
+        except requests.Timeout:
+            gateway._record_failure("groq", LLMErrorCategory.TIMEOUT, "Groq timeout")
+            gateway.record_fallback("security_auditor", "Groq timeout", LLMErrorCategory.TIMEOUT)
+        except Exception as exc:
+            gateway._record_failure("groq", LLMErrorCategory.PROVIDER_OUTAGE, type(exc).__name__)
+            gateway.record_fallback("security_auditor", type(exc).__name__, LLMErrorCategory.PROVIDER_OUTAGE)
         return None
 
     def _call_ollama_api_sync(self, user_prompt: str) -> str | None:

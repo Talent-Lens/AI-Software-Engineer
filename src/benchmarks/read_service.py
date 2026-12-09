@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, defer, selectinload
 
 from src.db.benchmark_models import (
     BenchmarkLatencyPass,
@@ -432,6 +432,7 @@ class BenchmarkReadService:
 
         active_snapshot = (
             self.db.query(BenchmarkSnapshot)
+            .options(defer(BenchmarkSnapshot.payload_json))
             .filter(BenchmarkSnapshot.is_active == True)
             .order_by(BenchmarkSnapshot.imported_at.desc())
             .first()

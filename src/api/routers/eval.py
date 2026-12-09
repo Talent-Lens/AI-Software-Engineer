@@ -3,13 +3,13 @@ Evaluation Suite Router (TASK-FS1 & TASK-FS6)
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from src.api.schemas import EvalRequest, EvalResponse
-from src.eval.eval_runner import RAGTriadEvalRunner
 from src.db.session import get_db
 from src.db import crud
 
@@ -27,11 +27,13 @@ async def run_eval_suite(
     and persist experiment results to enterprise database.
     """
     try:
+        from src.eval.eval_runner import RAGTriadEvalRunner
+
         runner = RAGTriadEvalRunner()
         if request.test_cases_file:
-            report = runner.run_eval(test_cases_path=request.test_cases_file)
+            report = await asyncio.to_thread(runner.run_eval, test_cases_path=request.test_cases_file)
         else:
-            report = runner.run_eval()
+            report = await asyncio.to_thread(runner.run_eval)
 
         results_list = [r.to_dict() for r in report.results]
 

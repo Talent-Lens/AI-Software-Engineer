@@ -3,6 +3,7 @@ WebSocket Connection Manager and Stream Engine for LangGraph Execution Logs (TAS
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import datetime
@@ -82,7 +83,7 @@ async def stream_pipeline_execution(websocket: WebSocket, filepath: str) -> dict
     try:
         # Step 1: Detect node
         await emit("node_start", node="detect", message="Running Bug Detection Agent")
-        state_after_detect = pipeline_app.invoke(initial_state)
+        state_after_detect = await asyncio.to_thread(pipeline_app.invoke, initial_state)
         await emit("node_complete", node="detect", data=state_after_detect.get("agent_response", {}))
 
         # Step 2: Review node

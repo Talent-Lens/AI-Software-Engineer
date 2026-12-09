@@ -3,6 +3,7 @@ Analyze Pipeline Router (TASK-FS1 & TASK-FS6)
 """
 from __future__ import annotations
 
+import asyncio
 import time
 import logging
 from fastapi import APIRouter, Depends, HTTPException
@@ -28,13 +29,24 @@ async def analyze_code(
     start_time = time.perf_counter()
     try:
         from graph import run_pipeline
-        result = run_pipeline(request.filepath)
+        result = await asyncio.to_thread(run_pipeline, request.filepath)
         duration_ms = (time.perf_counter() - start_time) * 1000.0
 
         agent_response = result.get("agent_response", {})
         review = result.get("review", {})
         security_response = result.get("security_response", {})
         attempts = result.get("attempts", 1)
+
+        modes = {
+            agent_response.get("mode", "llm"),
+            review.get("mode", "llm"),
+            security_response.get("details", {}).get("mode", "llm") if isinstance(security_response.get("details"), dict) else "llm",
+        }
+        mode = "deterministic_fallback" if "deterministic_fallback" in modes else "llm"
+        degraded_reason = (
+            agent_response.get("degraded_reason")
+            or (security_response.get("details", {}).get("degraded_reason") if isinstance(security_response.get("details"), dict) else None)
+        )
 
         # Check vulnerability indicators
         has_vulnerabilities = bool(
@@ -70,6 +82,8 @@ async def analyze_code(
             review=review,
             security_response=security_response,
             attempts=attempts,
+            mode=mode,
+            degraded_reason=degraded_reason,
         )
     except Exception as err:
         logger.error("Error during analysis pipeline: %s", err, exc_info=True)

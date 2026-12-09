@@ -6,7 +6,6 @@ self-corrects test cases if stack trace errors occur until tests pass cleanly (T
 
 import os
 import re
-import ollama
 from src.indexing.chunker import chunk_file
 from src.schema import Chunk
 from src.sandbox.runner import execute_tests_in_sandbox
@@ -45,18 +44,19 @@ Function:
 
 Return only valid Python test code using pytest conventions (test_ prefixed functions), no explanation text."""
 
+    from src.llm.fallbacks import deterministic_test_generation_fallback
+    from src.llm.gateway import LLMUnavailableError, get_llm_gateway
+
+    gateway = get_llm_gateway()
     try:
-        response = ollama.chat(
-            model=MODEL_NAME,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        if isinstance(response, dict):
-            raw = response.get("message", {}).get("content", "")
-        else:
-            raw = getattr(getattr(response, "message", None), "content", str(response))
-        return _clean_code_output(raw)
-    except Exception as e:
-        return f"# Test generation failed: {e}"
+        res = gateway.generate(prompt=prompt, preferred_model=MODEL_NAME)
+        return _clean_code_output(res.text)
+    except LLMUnavailableError as err:
+        gateway.record_fallback("test_generation", str(err), err.category)
+        return deterministic_test_generation_fallback(func_code, func_name)
+    except Exception as err:
+        gateway.record_fallback("test_generation", str(err), "unknown")
+        return deterministic_test_generation_fallback(func_code, func_name)
 
 
 def refine_failing_tests(
@@ -83,17 +83,16 @@ Sandbox Error Traceback:
 Please fix the test code so that all pytest assertions pass cleanly without errors.
 Return ONLY valid Python test code, no explanation text."""
 
+    from src.llm.gateway import LLMUnavailableError, get_llm_gateway
+
+    gateway = get_llm_gateway()
     try:
-        response = ollama.chat(
-            model=MODEL_NAME,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        if isinstance(response, dict):
-            raw = response.get("message", {}).get("content", "")
-        else:
-            raw = getattr(getattr(response, "message", None), "content", str(response))
-        return _clean_code_output(raw)
-    except Exception as e:
+        res = gateway.generate(prompt=prompt, preferred_model=MODEL_NAME)
+        return _clean_code_output(res.text)
+    except LLMUnavailableError as err:
+        gateway.record_fallback("test_generation_refine", str(err), err.category)
+        return failing_test_code
+    except Exception:
         return failing_test_code
 
 
@@ -133,13 +132,18 @@ def analyze_and_generate(filepath: str, max_attempts: int = 3) -> dict:
     sandbox_results = {}
     passed_funcs = 0
 
+    from src.llm.gateway import get_llm_gateway
+
+    gateway = get_llm_gateway()
+    llm_available = gateway.enabled and gateway.get_status()["status"] in ("available", "degraded")
+
     for func in functions:
         attempt = 1
         current_tests = generate_tests_for_function(func.code, func.name)
         sandbox_res = execute_tests_in_sandbox(filepath, current_tests)
 
-        # Self-correction loop: retry up to max_attempts if tests fail
-        while sandbox_res["status"] != "PASSED" and attempt < max_attempts:
+        # Self-correction loop only when live LLM is available
+        while llm_available and sandbox_res["status"] != "PASSED" and attempt < max_attempts:
             attempt += 1
             traceback_info = sandbox_res.get("error_traceback") or sandbox_res.get("stderr") or "Test failure"
             current_tests = refine_failing_tests(
@@ -162,6 +166,9 @@ def analyze_and_generate(filepath: str, max_attempts: int = 3) -> dict:
 
     summary = "\n\n".join(all_verified_tests) if all_verified_tests else "No tests generated."
     confidence = round(passed_funcs / len(functions), 2) if functions else 0.0
+    gw_status = gateway.get_status()
+    mode = "llm" if gw_status["status"] == "available" else "deterministic_fallback"
+    degraded_reason = gw_status["metrics"].get("last_degraded_reason") if mode != "llm" else None
 
     return {
         "agent_name": "test_generation",
@@ -172,6 +179,8 @@ def analyze_and_generate(filepath: str, max_attempts: int = 3) -> dict:
             "function_count": len(functions),
             "passed_functions": passed_funcs,
             "filepath": filepath,
+            "mode": mode,
+            "degraded_reason": degraded_reason,
         },
         "confidence": confidence,
     }

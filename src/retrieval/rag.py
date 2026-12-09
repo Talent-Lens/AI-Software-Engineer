@@ -74,16 +74,19 @@ Answer:"""
 
 
 def ask_ollama(prompt, model="llama3.2:1b", timeout=60):
+    from src.llm.fallbacks import deterministic_rag_fallback
+    from src.llm.gateway import LLMUnavailableError, get_llm_gateway
+
+    gateway = get_llm_gateway()
     try:
-        response = requests.post(
-            "http://localhost:11434/api/generate",
-            json={"model": model, "prompt": prompt, "stream": False},
-            timeout=timeout,
-        )
-        response.raise_for_status()
-        return response.json().get("response", "No response content returned from Ollama.")
+        res = gateway.generate(prompt=prompt, preferred_model=model, timeout=float(timeout))
+        return res.text
+    except LLMUnavailableError as err:
+        gateway.record_fallback("rag", str(err), err.category)
+        return deterministic_rag_fallback(prompt, reason=str(err))
     except Exception as e:
-        return f"Error querying Ollama ({model}): {e}"
+        gateway.record_fallback("rag", str(e), "unknown")
+        return deterministic_rag_fallback(prompt, reason=str(e))
 
 
 def rag_query(collection, question):

@@ -145,8 +145,10 @@ class HybridRetriever:
         chunks: Sequence[Chunk] | None = None,
         bm25_indexer: BM25Indexer | None = None,
         reranker: CrossEncoderReRanker | None = None,
+        vector_store: Any = None,
     ) -> None:
         self.collection = collection
+        self.vector_store = vector_store
         self.bm25_indexer: BM25Indexer
         self.reranker = reranker
 
@@ -154,6 +156,9 @@ class HybridRetriever:
             self.bm25_indexer = bm25_indexer
         elif chunks is not None:
             self.bm25_indexer = BM25Indexer(chunks)
+        elif vector_store is not None:
+            extracted_chunks = vector_store.get_chunks(limit=500)
+            self.bm25_indexer = BM25Indexer(extracted_chunks)
         elif collection is not None:
             extracted_chunks = collection_to_chunks(collection)
             self.bm25_indexer = BM25Indexer(extracted_chunks)
@@ -188,7 +193,12 @@ class HybridRetriever:
         Returns top_k RetrievalResult items sorted by relevance score.
         """
         vector_ranked: list[tuple[Chunk, float, int]] = []
-        if self.collection is not None:
+        if self.vector_store is not None:
+            try:
+                vector_ranked = self.vector_store.similarity_search(query, top_k=vector_k)
+            except Exception as err:
+                logger.warning("VectorStore search failed, using BM25 fallback: %s", err)
+        elif self.collection is not None:
             vector_ranked = vector_search(self.collection, query, top_k=vector_k)
 
         bm25_ranked = self.bm25_indexer.search(query, top_k=bm25_k)

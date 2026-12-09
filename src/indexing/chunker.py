@@ -277,6 +277,13 @@ def chunk_file(file_path: str) -> list[Chunk]:
         print(f"Error reading {file_path}: {e}")
         return []
 
+    return chunk_source(file_path, source)
+
+
+def chunk_source(file_path: str, source: str) -> list[Chunk]:
+    """
+    Parses an in-memory source string using Tree-Sitter (or line fallback) without disk I/O.
+    """
     if not source.strip():
         return []
 
@@ -340,4 +347,4 @@ def chunk_file(file_path: str) -> list[Chunk]:
     if not chunks:
         return _line_fallback_chunker(file_path, source, imports=file_imports)
 
-    return chunks
+    return chunks

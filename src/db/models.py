@@ -281,3 +281,64 @@ class GitHubInstallation(Base):
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
 
+
+class IndexingJob(Base):
+    """
+    Persistent background indexing job record for idempotency, progress tracking,
+    and restart recovery.
+    """
+    __tablename__ = "indexing_jobs"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"job_{uuid.uuid4().hex[:12]}")
+    repo_path = Column(String(1024), nullable=False, index=True)
+    collection_name = Column(String(255), default="repo_index", nullable=False)
+    force_reindex = Column(Boolean, default=False)
+    status = Column(String(32), default="queued", nullable=False, index=True)  # queued | running | completed | failed
+    progress = Column(Float, default=0.0)
+    total_files = Column(Integer, default=0)
+    processed_files = Column(Integer, default=0)
+    indexed_files = Column(Integer, default=0)
+    total_chunks = Column(Integer, default=0)
+    error_message = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now, index=True)
+    updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "job_id": self.id,
+            "repo_path": self.repo_path,
+            "collection_name": self.collection_name,
+            "force_reindex": bool(self.force_reindex),
+            "status": self.status,
+            "progress": round(float(self.progress or 0.0), 4),
+            "total_files": self.total_files or 0,
+            "processed_files": self.processed_files or 0,
+            "indexed_files": self.indexed_files or 0,
+            "total_chunks": self.total_chunks or 0,
+            "error_message": self.error_message,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "completed_at": self.completed_at.isoformat() if self.completed_at else None,
+        }
+
+
+class CodeChunk(Base):
+    """
+    Persisted AST code chunk for hosted pgvector / SQLite hybrid retrieval.
+    """
+    __tablename__ = "code_chunks"
+
+    id = Column(String(512), primary_key=True)
+    repo_name = Column(String(255), nullable=False, default="default", index=True)
+    file_path = Column(String(1024), nullable=False, index=True)
+    start_line = Column(Integer, nullable=False, default=0)
+    end_line = Column(Integer, nullable=False, default=0)
+    chunk_type = Column(String(64), nullable=False, default="code_block")
+    name = Column(String(255), nullable=False, default="")
+    parent_name = Column(String(255), nullable=True)
+    imports = Column(JSON, default=list)
+    code = Column(Text, nullable=False)
+    embedding_json = Column(JSON, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now)
+

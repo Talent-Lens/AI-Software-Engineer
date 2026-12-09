@@ -12,14 +12,16 @@ services:
     runtime: python
     region: oregon
     plan: free
-    buildCommand: "pip install --upgrade pip && pip install -r requirements.txt"
-    startCommand: "uvicorn src.api.server:app --host 0.0.0.0 --port $PORT"
+    buildCommand: "pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r requirements.txt"
+    startCommand: "uvicorn src.api.server:app --host 0.0.0.0 --port $PORT --workers 1 --timeout-graceful-shutdown 10"
     healthCheckPath: /api/v1/health
     envVars:
       - key: PYTHON_VERSION
-        value: 3.10.0
+        value: 3.11.9
       - key: PORT
         value: 10000
+      - key: MALLOC_ARENA_MAX
+        value: "2"
       - key: SUPABASE_DB_URL
         sync: false
       - key: DATABASE_URL
@@ -42,16 +44,32 @@ services:
         sync: false
       - key: FRONTEND_BASE_URL
         sync: false
-      - key: GROQ_API_KEY
-        sync: false
-      - key: GEMINI_API_KEY
-        sync: false
       - key: JWT_SECRET_KEY
         sync: false
       - key: BENCHMARK_MODE
         value: readonly
-      - key: OLLAMA_BASE_URL
-        value: http://localhost:11434
+      - key: BENCHMARK_AUTO_SEED
+        value: "false"
+      - key: LLM_ENABLED
+        value: "true"
+      - key: LLM_TIMEOUT_SECONDS
+        value: "10.0"
+      - key: LLM_CIRCUIT_BREAKER_THRESHOLD
+        value: "3"
+      - key: LLM_COOLDOWN_SECONDS
+        value: "60.0"
+      - key: VECTOR_STORE_BACKEND
+        value: pgvector
+      - key: INDEX_MAX_FILES
+        value: "500"
+      - key: INDEX_MAX_FILE_BYTES
+        value: "262144"
+      - key: INDEX_MAX_TOTAL_BYTES
+        value: "10485760"
+      - key: INDEX_BATCH_SIZE
+        value: "16"
+      - key: INDEX_MEMORY_LIMIT_MB
+        value: "400"
 
   # -----------------------------------------------------------
   # 2. React + Vite Frontend Static Site (Global CDN)

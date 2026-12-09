@@ -56,6 +56,8 @@ class RouterResponse:
     execution_time_ms: float
     fallback_attempts: int
     telemetry: dict[str, Any] = field(default_factory=dict)
+    mode: str = "llm"
+    degraded_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -68,6 +70,8 @@ class RouterResponse:
             "execution_time_ms": round(self.execution_time_ms, 2),
             "fallback_attempts": self.fallback_attempts,
             "telemetry": self.telemetry,
+            "mode": self.mode,
+            "degraded_reason": self.degraded_reason,
         }
 
 
@@ -233,49 +237,33 @@ class ModelProviderChain:
 
     @classmethod
     def execute_chain(
-        cls, decision: RoutingDecision, prompt: str, system_prompt: str = ""
+        cls,
+        decision: RoutingDecision,
+        prompt: str,
+        system_prompt: str = "",
+        preferred_model: str = "",
     ) -> tuple[str, str, str, int]:
         """
-        Iterates through the fallback chain until a provider succeeds.
-        Returns: (answer_text, provider_used, model_used, fallback_attempts)
+        Executes through the centralized LLMGateway (with circuit breaker,
+        bounded retries, and error classification). Returns a clean fallback
+        marker when no LLM provider is available.
         """
-        attempts = 0
-        error_log: list[str] = []
+        from src.llm.gateway import LLMUnavailableError, get_llm_gateway
 
-        for prov, mod in decision.fallback_chain:
-            attempts += 1
-            res = None
-            actual_model = mod
-
-            try:
-                if prov == "groq":
-                    res, actual_model, err_detail = cls._call_groq(mod, prompt, system_prompt)
-                    if err_detail:
-                        error_log.append(err_detail)
-                elif prov == "gemini":
-                    res, actual_model, err_detail = cls._call_gemini(mod, prompt, system_prompt)
-                    if err_detail:
-                        error_log.append(err_detail)
-                elif prov == "ollama":
-                    res = cls._call_ollama(mod, prompt, system_prompt)
-            except Exception as err:
-                error_log.append(f"{prov}/{mod}: {err}")
-
-            if res and res.strip():
-                return res.strip(), prov, actual_model, (attempts - 1)
-
-        # Build detailed diagnostic fallback message
-        diag_str = "\n".join(f"- {e}" for e in error_log[-4:]) if error_log else "No provider errors recorded."
-        fallback_msg = (
-            "🤖 **CodeGuardian Assistant Status**\n\n"
-            "Unable to get a response from configured LLM providers.\n\n"
-            f"**Provider Diagnostics:**\n{diag_str}\n\n"
-            "**Troubleshooting:**\n"
-            "1. Verify `GROQ_API_KEY` or `GEMINI_API_KEY` in Render Dashboard → Environment.\n"
-            "2. Ensure API key is valid and not rate-limited.\n"
-            "3. If using local Ollama, ensure `ollama serve` is active."
-        )
-        return fallback_msg, "system-fallback", "codeguardian-rule-engine", attempts
+        gateway = get_llm_gateway()
+        try:
+            res = gateway.generate(
+                prompt=prompt,
+                system_prompt=system_prompt,
+                preferred_model=preferred_model or decision.primary_model,
+            )
+            return res.text, res.provider, res.model, res.fallback_attempts
+        except LLMUnavailableError as err:
+            gateway.record_fallback("model_router", str(err), err.category)
+            return f"__DEGRADED__:{err.category.value}:{err}", "deterministic-fallback", "codeguardian-rule-engine", 1
+        except Exception as err:
+            gateway.record_fallback("model_router", str(err), "unknown")
+            return f"__DEGRADED__:unknown:{err}", "deterministic-fallback", "codeguardian-rule-engine", 1
 
     @classmethod
     def _call_groq(cls, model: str, prompt: str, system_prompt: str) -> tuple[str | None, str, str | None]:
@@ -462,8 +450,17 @@ def route_and_execute(
 
     # 4. Execute via fallback chain
     answer, prov_used, mod_used, fallbacks = ModelProviderChain.execute_chain(
-        decision, full_prompt, system_prompt
+        decision, full_prompt, system_prompt, preferred_model=preferred_model
     )
+
+    mode = "llm"
+    degraded_reason = None
+    if prov_used == "deterministic-fallback" or answer.startswith("__DEGRADED__:"):
+        mode = "deterministic_fallback"
+        parts = answer.split(":", 2)
+        degraded_reason = parts[2] if len(parts) == 3 else "LLM provider unavailable"
+        from src.llm.fallbacks import deterministic_rag_fallback
+        answer = deterministic_rag_fallback(full_prompt, reason=degraded_reason)
 
     elapsed_ms = (time.time() - start_time) * 1000.0
 
@@ -482,6 +479,8 @@ def route_and_execute(
         execution_time_ms=elapsed_ms,
         fallback_attempts=fallbacks,
         telemetry=GLOBAL_ROUTING_TRACKER.get_telemetry_summary(),
+        mode=mode,
+        degraded_reason=degraded_reason,
     )
 
     return response.to_dict()

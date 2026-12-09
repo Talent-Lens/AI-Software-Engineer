@@ -97,6 +97,13 @@ GEMINI_API_KEY=AIzaSy...
 OLLAMA_BASE_URL=http://localhost:11434
 DEFAULT_LLM_MODEL=qwen2.5-coder:7b
 
+# LLM Resilience & Circuit Breaker (Optional; safe defaults shown)
+LLM_ENABLED=true
+LLM_TIMEOUT_SECONDS=10.0
+LLM_CIRCUIT_BREAKER_THRESHOLD=3
+LLM_COOLDOWN_SECONDS=60.0
+LLM_CACHE_TTL_SECONDS=300.0
+
 # GitHub Integration (Optional for PR review bot)
 GITHUB_TOKEN=ghp_...
 GITHUB_WEBHOOK_SECRET=your_secret_key

@@ -9,8 +9,12 @@ import os
 import re
 from tree_sitter import Language, Parser
 import tree_sitter_python as tspython
-import ollama
 import requests
+
+try:
+    import ollama  # Optional for local dev; production uses HTTP or deterministic fallback
+except ImportError:
+    ollama = None  # type: ignore[assignment]
 
 PY_LANGUAGE = Language(tspython.language())
 parser = Parser(PY_LANGUAGE)
@@ -553,20 +557,39 @@ def analyze_and_explain(filepath: str) -> dict:
     # First, run zero-latency AST bug scan
     raw_findings = run_bug_scan(filepath)
 
+    from src.llm.fallbacks import deterministic_bug_detection_fallback
+    from src.llm.gateway import get_llm_gateway
+
+    gateway = get_llm_gateway()
+    if not gateway.enabled or not gateway._can_attempt("ollama"):
+        gateway.record_fallback("bug_detection", "LLM disabled or Ollama circuit open", "disabled")
+        return {
+            "agent_name": "bug_detection",
+            "summary": deterministic_bug_detection_fallback(filepath, raw_findings),
+            "details": {"raw_findings": raw_findings, "filepath": filepath, "mode": "deterministic_fallback"},
+            "confidence": 1.0,
+            "mode": "deterministic_fallback",
+            "degraded_reason": "LLM disabled or Ollama unavailable",
+        }
+
     # Fast connectivity check: skip Ollama wait if daemon is offline
     ollama_online = False
     try:
-        r = requests.get("http://localhost:11434/api/tags", timeout=0.5)
+        base_url = (os.getenv("OLLAMA_BASE_URL") or "http://localhost:11434").rstrip("/")
+        r = requests.get(f"{base_url}/api/tags", timeout=0.5)
         ollama_online = (r.status_code == 200)
     except Exception:
         ollama_online = False
 
     if not ollama_online:
+        gateway.record_fallback("bug_detection", "Ollama daemon offline", "provider_outage")
         return {
             "agent_name": "bug_detection",
-            "summary": f"Bug scan completed via static AST analyzer.\n\n{raw_findings}",
-            "details": {"raw_findings": raw_findings, "filepath": filepath},
+            "summary": deterministic_bug_detection_fallback(filepath, raw_findings),
+            "details": {"raw_findings": raw_findings, "filepath": filepath, "mode": "deterministic_fallback"},
             "confidence": 1.0,
+            "mode": "deterministic_fallback",
+            "degraded_reason": "Ollama daemon offline",
         }
 
     messages = [
@@ -578,14 +601,16 @@ def analyze_and_explain(filepath: str) -> dict:
         import concurrent.futures
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(ollama.chat, model=MODEL_NAME, messages=messages, tools=TOOLS)
-            response = future.result(timeout=1.0)
-
-    except Exception:
+            response = future.result(timeout=min(gateway.timeout_seconds, 5.0))
+    except Exception as exc:
+        gateway.record_fallback("bug_detection", str(exc), "timeout")
         return {
             "agent_name": "bug_detection",
-            "summary": f"Bug scan completed via static AST analyzer.\n\n{raw_findings}",
-            "details": {"raw_findings": raw_findings, "filepath": filepath},
+            "summary": deterministic_bug_detection_fallback(filepath, raw_findings),
+            "details": {"raw_findings": raw_findings, "filepath": filepath, "mode": "deterministic_fallback"},
             "confidence": 1.0,
+            "mode": "deterministic_fallback",
+            "degraded_reason": str(exc),
         }
 
 
@@ -634,4 +659,4 @@ def analyze_and_explain(filepath: str) -> dict:
 if __name__ == "__main__":
     # quick manual test using current file
     result = analyze_and_explain(__file__)
-    print(result["summary"])
+    print(result["summary"])

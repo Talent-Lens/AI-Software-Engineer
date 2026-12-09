@@ -4,6 +4,7 @@ FastAPI Server Core Application (TASK-FS1 & TASK-FS6)
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -13,56 +14,107 @@ from fastapi.responses import JSONResponse
 
 from src.api.routers import health, analyze, retrieval, eval as eval_router, agents, feedback, analytics, github, telemetry, chat, benchmark, auth
 from src.api.websockets import manager, stream_pipeline_execution
-from src.db.session import init_db
+import src.db.session as db_session
+from src.llm.gateway import LLMUnavailableError
 from src.telemetry.middleware import TelemetryMiddleware
 
 logger = logging.getLogger("ai_engineer.api.server")
+
+
+def _run_startup_maintenance() -> None:
+    """
+    Run DB schema verification, orphaned-job recovery, and optional snapshot
+    auto-seeding in a background worker thread after Uvicorn binds $PORT.
+    """
+    try:
+        db_session.init_db()
+        logger.info("Database schema verified and initialized.")
+    except Exception as err:
+        logger.warning("Database initialization warning (continuing in degraded mode): %s", err)
+        return
+
+    try:
+        from src.db.session import SessionLocal
+        from src.benchmarks.read_service import BenchmarkReadService
+        from src.db.models import IndexingJob
+        from datetime import datetime, timezone
+
+        db = SessionLocal()
+        try:
+            BenchmarkReadService(db).recover_orphaned_jobs_on_startup()
+            stale_jobs = (
+                db.query(IndexingJob)
+                .filter(IndexingJob.status.in_(["queued", "running"]))
+                .all()
+            )
+            if stale_jobs:
+                now = datetime.now(timezone.utc)
+                for j in stale_jobs:
+                    j.status = "failed"
+                    j.error_message = "Interrupted by server restart"
+                    j.completed_at = now
+                db.commit()
+                logger.warning("Marked %d stale indexing job(s) as failed on startup.", len(stale_jobs))
+        finally:
+            db.close()
+    except Exception as err:
+        logger.warning("Orphaned benchmark/indexing job recovery warning: %s", err)
+
+    auto_seed = os.getenv("BENCHMARK_AUTO_SEED", "true").strip().lower() != "false"
+    if auto_seed:
+        try:
+            from pathlib import Path
+            from src.db.session import SessionLocal
+            from src.db.benchmark_models import ResearchRepo
+
+            snapshot_path = Path(__file__).resolve().parents[2] / "benchmarks" / "snapshots" / "latest.json"
+            if snapshot_path.is_file():
+                db = SessionLocal()
+                try:
+                    if db.query(ResearchRepo.id).first() is None:
+                        from src.benchmarks.snapshot_importer import import_snapshot
+
+                        res = import_snapshot(db, snapshot_path)
+                        logger.info("Auto-seeded benchmark snapshot on startup: %s", res)
+                finally:
+                    db.close()
+        except Exception as err:
+            logger.warning("Startup benchmark snapshot auto-seed warning: %s", err)
+
+    gc.collect()
+
+
+async def _startup_maintenance_runner() -> None:
+    """Run startup DB maintenance in a thread with a hard 20s timeout."""
+    try:
+        await asyncio.wait_for(asyncio.to_thread(_run_startup_maintenance), timeout=20.0)
+    except asyncio.TimeoutError:
+        logger.warning("Background startup maintenance timed out after 20s; continuing in degraded mode.")
+    except asyncio.CancelledError:
+        raise
+    except Exception as err:
+        logger.warning("Background startup maintenance failed (%s); continuing in degraded mode.", err)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
     Application startup and shutdown lifespan handler.
-    Initializes database tables on boot.
+    Schedules DB maintenance in the background so $PORT binds in <1s.
     """
     logger.info("Starting AI Software Engineer API Server...")
+    maintenance_task = asyncio.create_task(_startup_maintenance_runner())
+    app.state.startup_maintenance_task = maintenance_task
     try:
-        init_db()
-        logger.info("Database schema verified and initialized.")
-    except Exception as err:
-        logger.error("Database initialization warning: %s", err)
-
-    try:
-        from src.db.session import SessionLocal
-        from src.benchmarks.read_service import BenchmarkReadService
-        db = SessionLocal()
-        try:
-            BenchmarkReadService(db).recover_orphaned_jobs_on_startup()
-        finally:
-            db.close()
-    except Exception as err:
-        logger.warning("Orphaned benchmark job recovery warning: %s", err)
-
-    try:
-        from pathlib import Path
-        from src.db.session import SessionLocal
-        from src.db.benchmark_models import ResearchRepo
-        from src.benchmarks.snapshot_importer import import_snapshot
-
-        snapshot_path = Path(__file__).resolve().parents[2] / "benchmarks" / "snapshots" / "latest.json"
-        if snapshot_path.is_file():
-            db = SessionLocal()
+        yield
+    finally:
+        if not maintenance_task.done():
+            maintenance_task.cancel()
             try:
-                if db.query(ResearchRepo).count() == 0:
-                    res = import_snapshot(db, snapshot_path)
-                    logger.info("Auto-seeded benchmark snapshot on startup: %s", res)
-            finally:
-                db.close()
-    except Exception as err:
-        logger.warning("Startup benchmark snapshot auto-seed warning: %s", err)
-
-    yield
-    logger.info("Shutting down AI Software Engineer API Server...")
+                await maintenance_task
+            except asyncio.CancelledError:
+                pass
+        logger.info("Shutting down AI Software Engineer API Server...")
 
 
 app = FastAPI(
@@ -98,6 +150,25 @@ app.add_middleware(TelemetryMiddleware)
 REQUEST_TIMEOUT_SECONDS = float(os.getenv("REQUEST_TIMEOUT_SECONDS", "30"))
 
 
+@app.exception_handler(LLMUnavailableError)
+async def llm_unavailable_exception_handler(request: Request, exc: LLMUnavailableError):
+    logger.warning(
+        "LLM unavailable on %s %s (category=%s, provider=%s)",
+        request.method,
+        request.url.path,
+        exc.category.value,
+        exc.provider,
+    )
+    return JSONResponse(
+        {
+            "detail": "LLM provider temporarily unavailable; please retry or use deterministic mode.",
+            "mode": "deterministic_fallback",
+            "category": exc.category.value,
+        },
+        status_code=503,
+    )
+
+
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     logger.exception("Unhandled exception on %s %s", request.method, request.url.path, exc_info=exc)
@@ -111,6 +182,8 @@ async def request_timeout_and_readonly_404_middleware(request: Request, call_nex
     except asyncio.TimeoutError:
         logger.error("Request timed out after %.1fs: %s %s", REQUEST_TIMEOUT_SECONDS, request.method, request.url.path)
         return JSONResponse({"detail": "Request timed out"}, status_code=504)
+    except LLMUnavailableError as exc:
+        return await llm_unavailable_exception_handler(request, exc)
     except Exception as exc:
         logger.exception("Unhandled middleware exception on %s %s", request.method, request.url.path, exc_info=exc)
         return JSONResponse({"detail": "Internal Server Error"}, status_code=500)

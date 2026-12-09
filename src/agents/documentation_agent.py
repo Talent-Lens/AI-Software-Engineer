@@ -198,50 +198,30 @@ class DocstringAgent:
         self.groq_api_key = os.environ.get("GROQ_API_KEY", "")
 
     def _call_llm(self, prompt: str) -> str:
-        """Invokes configured LLM backend (Groq, Ollama, or Mock)."""
+        """Invokes configured LLM backend via centralized LLMGateway or mock client."""
         if self.llm_client is not None:
             if hasattr(self.llm_client, "generate"):
                 return self.llm_client.generate(prompt)
             elif callable(self.llm_client):
                 return self.llm_client(prompt)
 
-        if (self.provider in ("groq", "auto")) and self.groq_api_key:
-            try:
-                headers = {
-                    "Authorization": f"Bearer {self.groq_api_key}",
-                    "Content-Type": "application/json",
-                }
-                payload = {
-                    "model": self.model if "coder" in self.model else "qwen-2.5-coder-32b",
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.2,
-                }
-                resp = requests.post(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    headers=headers,
-                    json=payload,
-                    timeout=self.timeout,
-                )
-                resp.raise_for_status()
-                return resp.json()["choices"][0]["message"]["content"]
-            except Exception as err:
-                logger.warning("Groq API call failed: %s. Falling back to Ollama.", err)
+        from src.llm.gateway import get_llm_gateway
 
-        try:
-            resp = requests.post(
-                "http://localhost:11434/api/chat",
-                json={
-                    "model": "qwen2.5:3b" if self.model == "qwen-2.5-coder-32b" else self.model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "stream": False,
-                },
-                timeout=self.timeout,
-            )
-            resp.raise_for_status()
-            return resp.json()["message"]["content"]
-        except Exception as err:
-            logger.error("Ollama API call failed: %s", err)
-            raise RuntimeError(f"Failed to query LLM provider: {err}")
+        providers = None
+        if self.provider == "groq":
+            providers = ["groq"]
+        elif self.provider == "ollama":
+            providers = ["ollama"]
+        else:
+            providers = ["groq", "ollama"]
+
+        res = get_llm_gateway().generate(
+            prompt=prompt,
+            preferred_model=self.model,
+            timeout=float(self.timeout),
+            providers=providers,
+        )
+        return res.text
 
     def generate_docstring_for_chunk(self, chunk: Chunk, style: str | None = None) -> str:
         """
@@ -264,10 +244,19 @@ Instructions:
 2. Do not wrap in markdown code blocks.
 3. Include parameter types, return descriptions, and any raised exceptions.
 """
-        raw_response = self._call_llm(prompt)
-        clean_resp = re.sub(r"^```[a-zA-Z]*\n", "", raw_response.strip())
-        clean_resp = re.sub(r"\n```$", "", clean_resp).strip()
-        return clean_resp
+        try:
+            raw_response = self._call_llm(prompt)
+            clean_resp = re.sub(r"^```[a-zA-Z]*\n", "", raw_response.strip())
+            clean_resp = re.sub(r"\n```$", "", clean_resp).strip()
+            return clean_resp
+        except Exception as err:
+            from src.llm.fallbacks import deterministic_docstring_fallback
+            from src.llm.gateway import LLMUnavailableError, get_llm_gateway
+
+            cat = err.category if isinstance(err, LLMUnavailableError) else "unknown"
+            get_llm_gateway().record_fallback("documentation_agent", str(err), cat)
+            self._last_degraded_reason = str(err)
+            return deterministic_docstring_fallback(chunk, style=target_style)
 
     def generate_docs_for_file(
         self,
@@ -296,16 +285,20 @@ Instructions:
 
             target_style = style or detect_docstring_style(file_path)
             doc_map: dict[str, str] = {}
+            self._last_degraded_reason = None
 
             for c in target_chunks:
                 docstr = self.generate_docstring_for_chunk(c, style=target_style)
                 doc_map[c.name] = docstr
 
+            mode = "deterministic_fallback" if self._last_degraded_reason else "llm"
             details = {
                 "file_path": file_path,
                 "style": target_style,
                 "function_docs": doc_map,
                 "undocumented_count": len(target_chunks),
+                "mode": mode,
+                "degraded_reason": self._last_degraded_reason,
             }
 
             if verify_file_docstrings is not None:

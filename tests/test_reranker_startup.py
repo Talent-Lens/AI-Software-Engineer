@@ -83,3 +83,32 @@ def test_ready_reranker_is_used(monkeypatch):
             reranker_mod._MODEL_CACHE.pop(cache_key, None)
             reranker_mod._RERANKER_STATE.update(prev_state)
         get_settings.cache_clear()
+
+
+def test_background_reranker_disables_cleanly_without_sentence_transformers(monkeypatch):
+    import importlib.util
+    import sys
+
+    get_settings.cache_clear()
+    monkeypatch.setenv("RERANKER_ENABLED", "true")
+    monkeypatch.delitem(sys.modules, "sentence_transformers", raising=False)
+    orig_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, package=None: None if name == "sentence_transformers" else orig_find_spec(name, package),
+    )
+
+    with reranker_mod._MODEL_LOCK:
+        prev_state = dict(reranker_mod._RERANKER_STATE)
+        reranker_mod._RERANKER_STATE.update({"status": "loading", "error": None, "_started": False})
+
+    try:
+        reranker_mod.start_reranker_background_load()
+        st = reranker_mod.get_reranker_status()
+        assert st["status"] == "disabled"
+    finally:
+        with reranker_mod._MODEL_LOCK:
+            reranker_mod._RERANKER_STATE.update(prev_state)
+        reranker_mod._READY_EVENT.set()
+        get_settings.cache_clear()

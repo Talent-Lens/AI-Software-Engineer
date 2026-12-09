@@ -245,8 +245,9 @@ Script `{filename}`:
 
 Important constraints:
 - The test runs inside an isolated sandbox container where `{filename}` exists next to the test file, but external `.pkl`/`.csv` datasets or third-party GUI frameworks may not exist.
-- Include `import {module_name}` inside the test functions (not top-level unguarded `import {module_name}`) or mock external file I/O (`builtins.open`, `pickle.load`) using `unittest.mock.patch` before importing/running `{module_name}` so side-effecting top-level code runs safely.
-- Also verify syntax/AST compilation (`ast.parse`) and core script behavior.
+- Read `{filename}` source for `ast.parse` / `compile` checks BEFORE entering `unittest.mock.patch('builtins.open', ...)`, or scope file I/O patches narrowly so source file reads are never overwritten by mocks.
+- Include `import {module_name}` inside the test functions (not top-level unguarded `import {module_name}`), and ALWAYS call `sys.modules.pop({module_name!r}, None)` right before `importlib.import_module({module_name!r})` inside each test that expects top-level statements to run under fresh mocks.
+- Verify syntax/AST compilation (`ast.parse`), safe sandboxed import under mocked I/O/missing libraries, and observable module attributes or `.called` checks rather than fragile exact call counts (`assert_called_once`) or exact call args (`assert_called_with`).
 - Return only valid Python pytest code (`def test_...` functions), no explanation text."""
 
     gateway = get_llm_gateway()
@@ -288,6 +289,11 @@ def refine_failing_tests(
     to hide implementation bugs.
     """
     prefix_block = f"{context_notes}\n\n" if context_notes else ""
+    module_hint = (
+        "\n- This target is a top-level script module (`__module__`): pop it from `sys.modules` before `importlib.import_module(...)` inside each test, read source files BEFORE patching `builtins.open`, mock external datasets/libraries cleanly, and avoid brittle mock call-count/argument assertions."
+        if func_name == "__module__"
+        else ""
+    )
     prompt = f"""{prefix_block}The generated pytest code for function `{func_name}` failed during Docker sandbox execution due to a test-setup, syntax, import, or call-signature error.
 
 Original Function Source:
@@ -305,7 +311,7 @@ Actual Sandbox Pytest Output / Traceback:
 {error_traceback}
 ```
 
-Fix ONLY the test setup, imports, syntax, fixtures, or function call signature so the test executes cleanly against the real signatures shown above and in the Repository Context.
+Fix ONLY the test setup, imports, syntax, fixtures, mock wiring, or function call signature so the test executes cleanly against the real source shown above and in the Repository Context.{module_hint}
 Do NOT weaken or alter expected behavior assertions just to make a buggy implementation pass.
 Return ONLY valid Python test code, no explanation text."""
 
@@ -486,6 +492,18 @@ def classify_sandbox_failure(
             "reason": "Generated test called the target function with an incompatible signature.",
         }
 
+    # Mock expectation / sys.modules-caching assertion failures are test harness bugs, not source oracle mismatches
+    if re.search(
+        r"(?:Expected\s+['\"].+?['\"]\s+to\s+(?:be|have been)\s+called|Expected\s+mock\s+to\b|Called\s+0\s+times\b|AssertionError:\s*expected call\b)",
+        combined,
+        re.IGNORECASE,
+    ):
+        return {
+            "classification": "test_code_error",
+            "refinable": True,
+            "reason": "Generated test failed on a unittest.mock expectation or cached module import setup.",
+        }
+
     # Distinguish whether an exception originated in the source file vs an AssertionError in test file
     is_assertion_failure = "AssertionError" in combined or bool(
         re.search(r"^\s*E\s+assert\b", combined, re.MULTILINE)
@@ -516,6 +534,12 @@ def classify_sandbox_failure(
         }
 
     if test_filename in combined or "AssertionError" in combined or status == "FAILED":
+        if func_name == "__module__":
+            return {
+                "classification": "test_code_error",
+                "refinable": True,
+                "reason": "Generated script-level (`__module__`) test harness assertion failed; refining mock/import setup.",
+            }
         return {
             "classification": "ambiguous_assertion_failure",
             "refinable": False,
@@ -929,6 +953,24 @@ def analyze_test_execution_results(
     total_funcs = len(per_function)
     executed_in_container = bool(sandbox_results.get("executed_in_container", False))
 
+    def _short_failure_detail(sres: dict[str, Any]) -> str:
+        raw_text = "\n".join(
+            str(x)
+            for x in (
+                sres.get("error_traceback") or "",
+                sres.get("stdout") or "",
+                sres.get("stderr") or "",
+            )
+        )
+        for line in raw_text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("E   ") or "AssertionError:" in stripped or stripped.startswith("FAILED "):
+                return re.sub(r"\s+", " ", stripped)[:140]
+        return ""
+
+    failure_detail = _short_failure_detail(sandbox_results)
+    detail_suffix = f" ({failure_detail})" if failure_detail else ""
+
     if has_timeout:
         verdict = "timeout"
         top_class = "timeout"
@@ -941,7 +983,7 @@ def analyze_test_execution_results(
         verdict = "possible_implementation_bug"
         top_class = "possible_implementation_bug"
         summary = (
-            f"Possible implementation bug detected in {', '.join(possible_bug_functions)}; "
+            f"Possible implementation bug detected in {', '.join(possible_bug_functions)}{detail_suffix}; "
             "failing tests were preserved without rewriting assertions."
         )
     elif dependency_unavailable_functions:
@@ -955,12 +997,12 @@ def analyze_test_execution_results(
     elif refinable_functions:
         verdict = "test_code_error"
         top_class = "test_code_error"
-        summary = f"Test syntax/import/signature issue in {', '.join(refinable_functions)}."
+        summary = f"Test syntax/import/signature issue in {', '.join(refinable_functions)}{detail_suffix}."
     elif ambiguous_functions:
         verdict = "ambiguous_assertion_failure"
         top_class = "ambiguous_assertion_failure"
         summary = (
-            f"Assertion failure in {', '.join(ambiguous_functions)} without an external oracle; "
+            f"Assertion failure in {', '.join(ambiguous_functions)} without an external oracle{detail_suffix}; "
             "requires manual review."
         )
     elif has_gen_error or has_sandbox_error:

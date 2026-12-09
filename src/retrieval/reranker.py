@@ -55,11 +55,21 @@ def is_reranker_ready(timeout: float = 0.0) -> bool:
 
 def start_reranker_background_load(model_name: str | None = None) -> None:
     """Start loading the CrossEncoder model in a background daemon thread at app startup."""
+    import importlib.util
+    import sys
+
     settings = get_settings()
     target_model = model_name or settings.reranker_model
     if not settings.reranker_enabled:
         with _MODEL_LOCK:
             _RERANKER_STATE.update({"status": "disabled", "error": None, "model": target_model})
+        _READY_EVENT.set()
+        return
+
+    if "sentence_transformers" not in sys.modules and importlib.util.find_spec("sentence_transformers") is None:
+        logger.info("Optional package 'sentence_transformers' not installed; reranker disabled (using RRF).")
+        with _MODEL_LOCK:
+            _RERANKER_STATE.update({"status": "disabled", "error": "sentence_transformers not installed", "model": target_model})
         _READY_EVENT.set()
         return
 

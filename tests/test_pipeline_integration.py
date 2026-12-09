@@ -567,6 +567,86 @@ class TestClassificationTableAndRepairLoops(unittest.TestCase):
         self.assertNotIn("generate_tests", skipped_nodes)
         self.assertNotIn("sandbox", skipped_nodes)
 
+    def test_mock_and_module_harness_failures_refine_while_function_oracle_stays_ambiguous(self):
+        from src.agents.test_generation import analyze_dual_sandbox_results
+
+        mock_err = classify_sandbox_failure(
+            func_name="fetch_data",
+            source_filepath="app.py",
+            test_code="def test_fetch():\n    assert True\n",
+            sandbox_res={
+                "status": "FAILED",
+                "exit_code": 1,
+                "passed_count": 1,
+                "failed_count": 1,
+                "executed_in_container": True,
+                "error_traceback": "AssertionError: Expected 'open' to have been called once. Called 0 times.",
+            },
+        )
+        self.assertEqual(mock_err["classification"], "test_code_error")
+        self.assertTrue(mock_err["refinable"])
+
+        mod_analysis = analyze_dual_sandbox_results(
+            filepath="compress.py",
+            test_generation_state={
+                "status": "GENERATED",
+                "per_function": {"__module__": "def test_mod():\n    assert True\n"},
+                "generation_errors": {},
+            },
+            sandbox_results_original={
+                "status": "FAILED",
+                "exit_code": 1,
+                "passed_count": 0,
+                "failed_count": 1,
+                "executed_in_container": True,
+                "error_traceback": "E   AssertionError: expected compressed file",
+                "per_function": {
+                    "__module__": {
+                        "status": "FAILED",
+                        "exit_code": 1,
+                        "passed_count": 0,
+                        "failed_count": 1,
+                        "executed_in_container": True,
+                        "error_traceback": "E   AssertionError: expected compressed file",
+                    }
+                },
+            },
+            patch_status="no_fix_proposed",
+        )
+        self.assertEqual(mod_analysis["classification"], "test_code_error")
+        self.assertEqual(mod_analysis["loop_target"], "generate_tests")
+
+        func_ambig = analyze_dual_sandbox_results(
+            filepath="calc.py",
+            test_generation_state={
+                "status": "GENERATED",
+                "per_function": {"add": "def test_add():\n    assert add(1, 2) == 4\n"},
+                "generation_errors": {},
+            },
+            sandbox_results_original={
+                "status": "FAILED",
+                "exit_code": 1,
+                "passed_count": 0,
+                "failed_count": 1,
+                "executed_in_container": True,
+                "error_traceback": "E   AssertionError: assert 3 == 4",
+                "per_function": {
+                    "add": {
+                        "status": "FAILED",
+                        "exit_code": 1,
+                        "passed_count": 0,
+                        "failed_count": 1,
+                        "executed_in_container": True,
+                        "error_traceback": "E   AssertionError: assert 3 == 4",
+                    }
+                },
+            },
+            patch_status="no_fix_proposed",
+        )
+        self.assertEqual(func_ambig["classification"], "ambiguous_assertion_failure")
+        self.assertIsNone(func_ambig["loop_target"])
+        self.assertIn("AssertionError: assert 3 == 4", func_ambig["summary"])
+
     @patch("src.agents.test_generation.execute_tests_in_sandbox")
     @patch("src.agents.test_generation.refine_failing_tests")
     @patch("src.agents.test_generation.generate_tests_for_function")

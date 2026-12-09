@@ -75,6 +75,8 @@ def validate_generated_test_code(test_code: str) -> tuple[bool, str | None]:
 
 def _is_ollama_available_or_mocked() -> bool:
     """Returns True if ollama.chat is mocked in tests or local Ollama daemon is reachable."""
+    if ollama is None:
+        return False
     if getattr(ollama.chat, "__module__", "").startswith("unittest.mock") or hasattr(
         ollama.chat, "assert_called"
     ):
@@ -87,6 +89,9 @@ def _is_ollama_available_or_mocked() -> bool:
 
 
 def _call_ollama_with_timeout(prompt: str, timeout: float = DEFAULT_LLM_TIMEOUT) -> str:
+    if ollama is None:
+        raise RuntimeError("ollama package is not installed")
+
     def _invoke() -> Any:
         return ollama.chat(
             model=MODEL_NAME,

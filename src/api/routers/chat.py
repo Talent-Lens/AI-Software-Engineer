@@ -29,8 +29,6 @@ async def ask_code_question(
     try:
         from src.agents.code_chat import code_chat
 
-        from src.agents.code_chat import code_chat
-
         history_dicts = [m.model_dump() for m in request.history] if request.history else []
         res = await asyncio.to_thread(
             code_chat,

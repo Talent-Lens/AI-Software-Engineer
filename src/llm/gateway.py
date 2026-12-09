@@ -143,6 +143,7 @@ class LLMGateway:
         self._breakers: dict[str, _ProviderBreaker] = {
             "groq": _ProviderBreaker(),
             "gemini": _ProviderBreaker(),
+            "gemini_embedding": _ProviderBreaker(),
             "ollama": _ProviderBreaker(),
         }
         self._cache: OrderedDict[str, tuple[float, LLMResult]] = OrderedDict()
@@ -308,19 +309,34 @@ class LLMGateway:
         chain: list[tuple[str, str]] = []
         pref = (preferred_model or "").lower()
 
+        groq_default = (
+            os.getenv("GROQ_FAST_MODEL")
+            or os.getenv("GROQ_MODEL")
+            or "openai/gpt-oss-20b"
+        ).strip()
+        groq_strong = (
+            os.getenv("GROQ_STRONG_MODEL")
+            or os.getenv("GROQ_MODEL")
+            or "openai/gpt-oss-120b"
+        ).strip()
+        groq_coder = (os.getenv("GROQ_CODER_MODEL") or "qwen/qwen3.8-27b").strip()
+
         if pref:
             if "gemini" in pref and gemini_key and "gemini" in allowed:
                 chain.append(("gemini", "gemini-2.5-flash"))
             elif ("qwen" in pref or "coder" in pref) and groq_key and "groq" in allowed:
-                chain.append(("groq", "qwen/qwen3.6-27b"))
+                chain.append(("groq", groq_coder))
             elif ("deepseek" in pref or "reason" in pref) and groq_key and "groq" in allowed:
-                chain.append(("groq", "openai/gpt-oss-120b"))
+                chain.append(("groq", groq_strong))
 
         if groq_key and "groq" in allowed:
-            chain.append(("groq", "qwen/qwen3.6-27b"))
+            chain.append(("groq", groq_default))
         if gemini_key and "gemini" in allowed:
             chain.append(("gemini", "gemini-2.5-flash"))
-        if allow_ollama and "ollama" in allowed and (os.getenv("OLLAMA_BASE_URL") or "").strip():
+        ollama_url = (os.getenv("OLLAMA_BASE_URL") or "").strip()
+        is_render = (os.getenv("RENDER") or "").strip().lower() in ("1", "true", "yes")
+        is_local_ollama = "localhost" in ollama_url or "127.0.0.1" in ollama_url
+        if allow_ollama and "ollama" in allowed and ollama_url and not (is_render and is_local_ollama):
             # Only attempt Ollama if explicitly configured (avoid localhost hangs in cloud)
             chain.append(("ollama", os.getenv("DEFAULT_LLM_MODEL", "qwen2.5-coder:7b")))
 

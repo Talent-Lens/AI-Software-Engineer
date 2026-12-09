@@ -69,7 +69,7 @@ class GeminiEmbeddingFunction:
     Implements name(), get_config(), and build_from_config() required by ChromaDB >= 1.0.
     """
 
-    def __init__(self, api_key: str | None = None, model_name: str = "text-embedding-004") -> None:
+    def __init__(self, api_key: str | None = None, model_name: str = "gemini-embedding-001") -> None:
         self.api_key = api_key
         self.model_name = model_name
 
@@ -82,7 +82,7 @@ class GeminiEmbeddingFunction:
 
     @staticmethod
     def build_from_config(config: Dict[str, Any]) -> "GeminiEmbeddingFunction":
-        return GeminiEmbeddingFunction(model_name=str(config.get("model_name", "text-embedding-004")))
+        return GeminiEmbeddingFunction(model_name=str(config.get("model_name", "gemini-embedding-001")))
 
     def __call__(self, input: Sequence[str]) -> List[List[float]]:
         from src.llm.embeddings import embed_texts_gemini

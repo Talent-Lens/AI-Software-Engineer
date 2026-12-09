@@ -183,3 +183,41 @@ def test_streaming_tarball_memory_guard_aborts_gracefully(monkeypatch):
         assert "memory guard" in (updated.error_message or "").lower()
     finally:
         db2.close()
+
+
+def test_gemini_embeddings_404_falls_back_to_gemini_embedding_001_and_isolates_chat_circuit(monkeypatch):
+    from src.llm.gateway import CircuitState, get_llm_gateway, reset_llm_gateway
+
+    reset_llm_gateway()
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaDummy")
+    monkeypatch.setenv("GEMINI_EMBEDDING_MODEL", "text-embedding-004")
+
+    seen_urls: list[str] = []
+
+    def fake_post_404_then_ok(url, json=None, timeout=None):
+        seen_urls.append(url)
+        if "text-embedding-004" in url:
+            r = MagicMock(status_code=404, text='{"error":{"message":"models/text-embedding-004 is not found"}}')
+            return r
+        reqs = json["requests"]
+        r = MagicMock(status_code=200)
+        r.json.return_value = {"embeddings": [{"values": [0.2] * 768} for _ in reqs]}
+        return r
+
+    monkeypatch.setattr(requests, "post", fake_post_404_then_ok)
+    vecs = embed_texts_gemini(["def foo(): pass"])
+    assert len(vecs) == 1
+    assert len(vecs[0]) == 768
+    assert any("gemini-embedding-001:batchEmbedContents" in u for u in seen_urls)
+
+    # Opening gemini_embedding breaker must NOT open gemini chat breaker
+    reset_llm_gateway()
+    monkeypatch.setenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
+    monkeypatch.setenv("LLM_CIRCUIT_BREAKER_THRESHOLD", "2")
+    monkeypatch.setattr(requests, "post", lambda *a, **k: MagicMock(status_code=429, text="quota"))
+    with pytest.raises(LLMUnavailableError):
+        embed_texts_gemini(["boom"])
+    st = get_llm_gateway().get_status()
+    assert st["circuit_breakers"]["gemini_embedding"]["state"] == CircuitState.OPEN.value
+    assert st["circuit_breakers"]["gemini"]["state"] == CircuitState.CLOSED.value
+    reset_llm_gateway()

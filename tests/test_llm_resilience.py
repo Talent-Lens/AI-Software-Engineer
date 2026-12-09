@@ -294,3 +294,34 @@ def test_slow_llm_does_not_block_health_or_auth(monkeypatch):
         assert live.status_code == 200
         assert elapsed < 0.5
         assert slow_fut.result().status_code == 200
+
+
+def test_test_generation_skips_missing_ollama_and_uses_groq(monkeypatch):
+    import src.agents.test_generation as tg
+
+    monkeypatch.setattr(tg, "ollama", None)
+    assert tg._is_ollama_available_or_mocked() is False
+
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_dummy")
+    monkeypatch.setattr(
+        tg,
+        "_call_groq_for_tests",
+        lambda prompt, timeout=15.0, task_tier="strong": "def test_ok():\n    assert True\n",
+    )
+    out = tg._invoke_test_llm("generate test")
+    assert "def test_ok" in out
+
+
+def test_gateway_build_chain_uses_live_groq_models_and_skips_render_localhost_ollama(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_dummy")
+    monkeypatch.setenv("GEMINI_API_KEY", "gsk_gem")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434")
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.delenv("GROQ_FAST_MODEL", raising=False)
+    monkeypatch.delenv("GROQ_MODEL", raising=False)
+
+    gw = get_llm_gateway()
+    chain = gw._build_chain()
+    assert ("groq", "openai/gpt-oss-20b") in chain
+    assert all(m != "qwen/qwen3.6-27b" for _, m in chain)
+    assert all(p != "ollama" for p, _ in chain)

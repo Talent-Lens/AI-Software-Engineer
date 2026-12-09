@@ -614,6 +614,8 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
           parsedFiles = backendResult.files.map((f: any, idx: number) => {
             const securityIssues = Array.isArray(f.security_issues) ? f.security_issues : [];
             const proposedFix = f.proposed_fix || f.patched_code || f.original_code || '';
+            const sandboxOrig = f.sandbox_results_original || f.sandbox_results;
+            const sandboxRes = f.sandbox_results || sandboxOrig;
             return {
               id: f.id || `${f.path || f.name}-${idx}`,
               name: f.name,
@@ -626,6 +628,27 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
               docstringStatus: f.docstring_status || 'pending',
               lineCitations: Array.isArray(f.line_citations) ? f.line_citations : [],
               securityIssues,
+              testGeneration: f.test_generation,
+              sandboxResults: sandboxRes,
+              sandboxResultsOriginal: sandboxOrig,
+              sandboxResultsPatched: f.sandbox_results_patched,
+              testAnalysis: f.test_analysis,
+              securityDiff: f.security_diff,
+              proposedFixEntries: f.proposed_fixes || (Array.isArray(f.proposed_fix) ? f.proposed_fix : []),
+              patchStatus: f.patch_status,
+              patchError: f.patch_error ?? null,
+              fixStatus: f.fix_status,
+              repairAttempts: f.repair_attempts ?? 0,
+              exitReason: f.exit_reason,
+              reviewApproved: Boolean(f.review_approved ?? f.review?.approved),
+              pipelineStatus: f.pipeline_status || backendResult.status,
+              backendErrors: f.errors || [],
+              contextStatus: f.context_status,
+              contextReason: f.context_reason,
+              sandboxStatus: f.sandbox_status,
+              sandboxReason: f.sandbox_reason,
+              analysisMode: f.analysis_mode,
+              staticOnlyReason: f.static_only_reason,
               repoId: backendResult.repo_id || f.repo_id,
             };
           });

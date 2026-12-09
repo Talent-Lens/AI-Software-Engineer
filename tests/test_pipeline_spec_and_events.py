@@ -196,6 +196,28 @@ def test_pipeline_emits_retry_repair_and_skipped_events(tmp_path: Path):
     assert "sandbox" in skipped_nodes
     assert "No testable functions" in skipped_nodes["sandbox"]
 
+    # Also verify fallback from summary -> reason when `reason` is omitted (real test_generation behavior)
+    summary_skip_events: list[dict] = []
+    with (
+        patch("graph.RepositoryContextService.build_context", return_value=fake_bundle),
+        patch("graph.analyze_and_explain", return_value={"summary": "Clean", "details": {"bug_detected": False}}),
+        patch("graph.review_bug_detection_output", return_value={"approved": True, "review_status": "approved", "issues": []}),
+        patch("graph.audit_file", return_value={"status": "PASS", "details": {"scorecard": {"status": "PASS", "vulnerabilities": []}}}),
+        patch("graph.diff_security_scorecards", return_value={"new_findings_introduced_by_patch": []}),
+        patch("graph.test_generation.generate_test_suite_for_file", return_value={"status": "SKIPPED", "summary": "No functions found in loop.py; skipping test generation."}),
+        patch("graph.test_generation.analyze_dual_sandbox_results", return_value={"classification": "no_fix_proposed", "fix_status": "no_fix_proposed", "loop_target": None}),
+    ):
+        graph.run_pipeline(
+            str(target),
+            event_callback=summary_skip_events.append,
+            run_id="run_skip2",
+            job_id="job_skip2",
+            display_filepath="loop.py",
+        )
+    summary_skipped = {e["node"]: e["reason"] for e in summary_skip_events if e["event_type"] == "node_skipped"}
+    assert "No functions found" in summary_skipped["generate_tests"]
+    assert "No functions found" in summary_skipped["sandbox"]
+
 
 def test_pipeline_emits_node_failed_on_exception(tmp_path: Path):
     target = tmp_path / "fail.py"

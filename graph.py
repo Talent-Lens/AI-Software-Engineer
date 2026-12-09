@@ -912,8 +912,9 @@ def _emit_node_completion(
         tg = out.get("test_generation") or {}
         tg_status = tg.get("status", "READY")
         att = out.get("test_attempts", state.get("test_attempts", 0) + 1)
+        skip_detail = tg.get("reason") or tg.get("summary")
         if tg_status == "SKIPPED":
-            reason = tg.get("reason") or "Test generation skipped"
+            reason = skip_detail or "Test generation skipped"
             emitter(_make_node_event(
                 "node_skipped", run_id=run_id, job_id=job_id, tenant_id=tenant_id, file=file,
                 node="generate_tests", duration_ms=duration_ms, reason=reason,
@@ -928,7 +929,7 @@ def _emit_node_completion(
                 metadata={"test_generation_status": tg_status},
             ))
         if tg_status in ("SKIPPED", "ERROR"):
-            skip_reason = tg.get("reason") or f"Skipped because generate_tests returned {tg_status}"
+            skip_reason = skip_detail or f"Skipped because generate_tests returned {tg_status}"
             emitter(_make_node_event(
                 "node_skipped", run_id=run_id, job_id=job_id, tenant_id=tenant_id, file=file,
                 node="sandbox", reason=skip_reason,

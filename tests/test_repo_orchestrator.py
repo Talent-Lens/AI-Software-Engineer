@@ -283,3 +283,46 @@ def test_pr_webhook_uses_orchestrator():
         res = asyncio.run(process_pull_request_event(payload))
     assert mock_orch.called
     assert res["files_analyzed"] == 1
+
+
+def test_repo_analyzer_preserves_test_generation_and_sandbox_fields(tmp_path: Path):
+    repo = tmp_path / "sample_repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    store = JobStore(db_path=str(tmp_path / "jobs.db"))
+
+    def fake_runner(filepath, *args, **kwargs):
+        return {
+            "filepath": filepath,
+            "context_status": "full",
+            "sandbox_status": "verified",
+            "sandbox_reason": "Both original and patched executed in sandbox; patch verified.",
+            "exit_reason": "fix_verified",
+            "fix_status": "verified",
+            "patch_status": "applied",
+            "patched_code": "def add(a, b):\n    return int(a) + int(b)\n",
+            "review": {"approved": True, "review_status": "approved"},
+            "security_diff": {"patched_scanned": True, "new_findings_introduced_by_patch": []},
+            "test_generation": {"status": "GENERATED", "function_count": 1, "per_function": {"add": "def test_add(): pass"}},
+            "test_analysis": {"classification": "fix_verified", "fix_status": "verified"},
+            "sandbox_results_original": {"status": "FAILED", "executed_in_container": True, "failed_count": 1},
+            "sandbox_results_patched": {"status": "PASSED", "executed_in_container": True, "passed_count": 1},
+            "sandbox_results": {"status": "PASSED", "executed_in_container": True, "passed_count": 1},
+            "test_attempts": 1,
+            "repair_attempts": 0,
+            "agent_response": {"summary": "Fixed", "details": {"bug_detected": True}},
+            "security_response": {"details": {"scorecard": {"vulnerabilities": []}}},
+            "llm_calls_used": 2,
+        }
+
+    orch = RepoAnalyzer(job_store=store, pipeline_runner=fake_runner)
+    report = orch.analyze_directory(repo, repo_id="r_fields", use_cache=False)
+    f = report["files"][0]
+    assert f["test_generation"]["status"] == "GENERATED"
+    assert f["test_analysis"]["classification"] == "fix_verified"
+    assert f["sandbox_results"]["status"] == "PASSED"
+    assert f["sandbox_results_original"]["status"] == "FAILED"
+    assert f["sandbox_results_patched"]["status"] == "PASSED"
+    assert f["security_diff"]["patched_scanned"] is True
+    assert f["review_approved"] is True
+    assert f["test_attempts"] == 1

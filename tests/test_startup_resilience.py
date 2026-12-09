@@ -25,6 +25,31 @@ def test_supabase_session_pooler_url_adds_sslmode_require():
     assert "sslmode=require" in normalized
 
 
+def test_supabase_psycopg3_scheme_normalizes_when_psycopg_absent(monkeypatch):
+    import importlib.util
+    from src.db.session import create_active_engine
+
+    real_find_spec = importlib.util.find_spec
+
+    def fake_find_spec(name, *args, **kwargs):
+        if name == "psycopg":
+            return None
+        return real_find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec)
+    raw = "postgresql+psycopg://postgres.abc123:supersecret@aws-0-ap-south-1.pooler.supabase.com:5432/postgres"
+    normalized = _normalize_db_url(raw)
+    assert normalized.startswith("postgresql://")
+    assert "+psycopg" not in normalized
+    assert "sslmode=require" in normalized
+
+    # Even with ALLOW_SQLITE_FALLBACK=false, engine creation must not fail with No module named 'psycopg'
+    monkeypatch.setenv("ALLOW_SQLITE_FALLBACK", "false")
+    eng = create_active_engine(raw, allow_fallback=False)
+    assert eng.dialect.name == "postgresql"
+    assert eng.dialect.driver == "psycopg2"
+
+
 def test_supabase_url_preserves_existing_sslmode():
     raw = "postgresql://postgres.abc123:supersecret@aws-0-us-east-1.pooler.supabase.com:5432/postgres?sslmode=verify-full"
     normalized = _normalize_db_url(raw)

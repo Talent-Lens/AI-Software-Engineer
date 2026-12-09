@@ -4,6 +4,7 @@ Supports Supabase / PostgreSQL with automatic SQLite local fallback.
 """
 from __future__ import annotations
 
+import importlib.util
 import os
 import re
 import logging
@@ -32,6 +33,9 @@ def _normalize_db_url(raw_url: str) -> str:
     url = raw_url.strip()
     if url.startswith("postgres://"):
         url = url.replace("postgres://", "postgresql://", 1)
+    elif url.startswith("postgresql+psycopg://") and importlib.util.find_spec("psycopg") is None:
+        # Production uses psycopg2-binary; map psycopg3 dialect URLs seamlessly.
+        url = url.replace("postgresql+psycopg://", "postgresql://", 1)
 
     try:
         parsed = urlsplit(url)
@@ -147,6 +151,7 @@ def create_active_engine(
     """
     from sqlalchemy import event
 
+    db_url = _normalize_db_url(db_url) if db_url else db_url
     sqlite_opts = {"schema_translate_map": {"benchmark": None}}
     if db_url.startswith("sqlite"):
         eng = create_engine(

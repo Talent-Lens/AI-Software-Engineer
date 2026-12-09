@@ -15,10 +15,6 @@ from sqlalchemy import text
 
 from src.api.schemas import HealthResponse
 from src.db.session import engine
-from src.indexing.vector_store import chroma_health_check
-from src.llm.gateway import get_llm_gateway
-from src.orchestrator.job_store import JobStore
-from src.sandbox.backends import get_sandbox_health
 
 logger = logging.getLogger("ai_engineer.api.health")
 router = APIRouter(tags=["Health"])
@@ -48,6 +44,11 @@ async def readiness_check() -> Dict[str, Any]:
     Readiness probe reporting database, vector store, sandbox, job store,
     reranker, and non-blocking LLM gateway status.
     """
+    from src.indexing.vector_store import chroma_health_check
+    from src.llm.gateway import get_llm_gateway
+    from src.orchestrator.job_store import JobStore
+    from src.sandbox.backends import get_sandbox_health
+
     async def _check_db() -> str:
         try:
             await asyncio.to_thread(_check_db_sync)

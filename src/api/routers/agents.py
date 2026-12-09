@@ -20,10 +20,8 @@ from src.api.schemas import (
 )
 from src.api.services.auth_service import get_tenant_id
 from src.api.services.path_guard import resolve_safe_workspace_path
-from src.agents.security_auditor import audit_file
-from src.agents.test_generation import analyze_and_generate
-from src.agents.documentation_agent import generate_docs
-from src.agents.code_chat import code_chat
+
+code_chat = None  # Lazy-loaded at runtime; kept at module level for test patching
 
 logger = logging.getLogger("ai_engineer.api.agents")
 router = APIRouter(tags=["Agents & Tools"])
@@ -45,8 +43,11 @@ async def chat_with_code(
             else ""
         )
         history_dicts = [m.model_dump() for m in request.history] if request.history else []
+        chat_fn = code_chat
+        if chat_fn is None:
+            from src.agents.code_chat import code_chat as chat_fn
         res = await run_in_threadpool(
-            code_chat,
+            chat_fn,
             question=request.question,
             filepath=safe_path,
             file_code=request.file_code or "",
@@ -82,6 +83,8 @@ async def audit_security(
     """
     _ = tenant_id
     try:
+        from src.agents.security_auditor import audit_file
+
         safe_path = str(resolve_safe_workspace_path(request.filepath))
         res = await run_in_threadpool(audit_file, safe_path)
         details = res.get("details", {}) or {}
@@ -112,6 +115,8 @@ async def generate_tests(
     _ = tenant_id
     try:
         safe_path = str(resolve_safe_workspace_path(request.filepath))
+        from src.agents.test_generation import analyze_and_generate
+
         timeout_s = float(os.getenv("ANALYZE_TIMEOUT_SECONDS", "120"))
         res = await asyncio.wait_for(
             asyncio.to_thread(analyze_and_generate, safe_path),
@@ -146,6 +151,8 @@ async def generate_docstrings(
     """
     _ = tenant_id
     try:
+        from src.agents.documentation_agent import generate_docs
+
         safe_path = str(resolve_safe_workspace_path(request.filepath))
         res = await run_in_threadpool(generate_docs, safe_path)
         summary = res.summary

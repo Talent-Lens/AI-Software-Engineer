@@ -4,7 +4,6 @@ Supports Supabase / PostgreSQL with automatic SQLite local fallback.
 """
 from __future__ import annotations
 
-import importlib.util
 import os
 import re
 import logging
@@ -29,13 +28,30 @@ def _redact_secrets(text: str) -> str:
     return _URL_SECRET_RE.sub(r"://\1:***@", str(text))
 
 
+def _can_import_psycopg3() -> bool:
+    try:
+        import psycopg  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
 def _normalize_db_url(raw_url: str) -> str:
-    url = raw_url.strip()
-    if url.startswith("postgres://"):
-        url = url.replace("postgres://", "postgresql://", 1)
-    elif url.startswith("postgresql+psycopg://") and importlib.util.find_spec("psycopg") is None:
-        # Production uses psycopg2-binary; map psycopg3 dialect URLs seamlessly.
-        url = url.replace("postgresql+psycopg://", "postgresql://", 1)
+    url = raw_url.strip().strip("'\"")
+    if "://" in url:
+        raw_scheme, rest = url.split("://", 1)
+        scheme_lower = raw_scheme.lower()
+        if scheme_lower in (
+            "postgres",
+            "postgresql+psycopg",
+            "postgres+psycopg",
+            "postgresql+psycopg_async",
+            "postgres+psycopg_async",
+        ):
+            if scheme_lower == "postgres" or not _can_import_psycopg3():
+                url = f"postgresql://{rest}"
+        elif scheme_lower != raw_scheme:
+            url = f"{scheme_lower}://{rest}"
 
     try:
         parsed = urlsplit(url)

@@ -26,28 +26,32 @@ def test_supabase_session_pooler_url_adds_sslmode_require():
 
 
 def test_supabase_psycopg3_scheme_normalizes_when_psycopg_absent(monkeypatch):
-    import importlib.util
+    import sys
+    import types
     from src.db.session import create_active_engine
 
-    real_find_spec = importlib.util.find_spec
+    # Simulate broken/missing psycopg (even if partially present as namespace package without import)
+    broken_psycopg = types.ModuleType("psycopg")
+    monkeypatch.setitem(sys.modules, "psycopg", None)
+    try:
+        raw_variants = [
+            "postgresql+psycopg://postgres.abc123:supersecret@aws-0-ap-south-1.pooler.supabase.com:5432/postgres",
+            "PostgreSQL+psycopg://postgres.abc123:supersecret@aws-0-ap-south-1.pooler.supabase.com:5432/postgres",
+            '"postgresql+psycopg://postgres.abc123:supersecret@aws-0-ap-south-1.pooler.supabase.com:5432/postgres"',
+            "postgres+psycopg://postgres.abc123:supersecret@aws-0-ap-south-1.pooler.supabase.com:5432/postgres",
+        ]
+        for raw in raw_variants:
+            normalized = _normalize_db_url(raw)
+            assert normalized.startswith("postgresql://")
+            assert "+psycopg" not in normalized
+            assert "sslmode=require" in normalized
 
-    def fake_find_spec(name, *args, **kwargs):
-        if name == "psycopg":
-            return None
-        return real_find_spec(name, *args, **kwargs)
-
-    monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec)
-    raw = "postgresql+psycopg://postgres.abc123:supersecret@aws-0-ap-south-1.pooler.supabase.com:5432/postgres"
-    normalized = _normalize_db_url(raw)
-    assert normalized.startswith("postgresql://")
-    assert "+psycopg" not in normalized
-    assert "sslmode=require" in normalized
-
-    # Even with ALLOW_SQLITE_FALLBACK=false, engine creation must not fail with No module named 'psycopg'
-    monkeypatch.setenv("ALLOW_SQLITE_FALLBACK", "false")
-    eng = create_active_engine(raw, allow_fallback=False)
-    assert eng.dialect.name == "postgresql"
-    assert eng.dialect.driver == "psycopg2"
+        monkeypatch.setenv("ALLOW_SQLITE_FALLBACK", "false")
+        eng = create_active_engine(raw_variants[0], allow_fallback=False)
+        assert eng.dialect.name == "postgresql"
+        assert eng.dialect.driver == "psycopg2"
+    finally:
+        _ = broken_psycopg
 
 
 def test_supabase_url_preserves_existing_sslmode():

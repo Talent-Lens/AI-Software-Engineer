@@ -164,6 +164,17 @@ def validate_generated_test_code(test_code: str) -> tuple[bool, str | None]:
     except SyntaxError as err:
         return False, f"Generated test code has a syntax error: {err}"
 
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+            if not node.body:
+                return False, f"Generated test `{node.name}` has an empty body."
+            last_stmt = node.body[-1]
+            if isinstance(last_stmt, ast.Expr) and isinstance(last_stmt.value, ast.Name):
+                return (
+                    False,
+                    f"Generated test `{node.name}` appears truncated at bare identifier `{last_stmt.value.id}`.",
+                )
+
     has_test = any(
         (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"))
         or (isinstance(node, ast.ClassDef) and node.name.startswith("Test"))
@@ -298,8 +309,9 @@ def generate_tests_for_function(
     if top_level_side_effects and module_name:
         import_constraint = (
             f"- IMPORTANT: `{module_name}.py` executes top-level data loading or UI code on import. "
-            f"Do NOT rely on implicit top-level import; inside each test function, patch ALL external file/data/HTTP/serialization calls "
-            f"(e.g. `pandas.read_csv`, `pickle.load` returning `MagicMock()`, `pickle.dump`, `joblib.dump`, `builtins.open` using `unittest.mock.mock_open()`, and `requests.get`) "
+            f"Do NOT rely on implicit top-level import and NEVER assign `sys.modules['os'] = MagicMock()` or `sys.modules['pickle'] = MagicMock()` directly "
+            f"(in `pickle.load(open(...))`, `open(...)` runs BEFORE `pickle.load`). Inside each test function, use `unittest.mock.patch` context managers to patch ALL external I/O "
+            f"(`builtins.open` via `unittest.mock.mock_open(read_data=b'{{}}')`, `gzip.open`, `pandas.read_csv`, `pickle.load` returning `MagicMock()`, `pickle.dump`, `joblib.dump`, and `requests.get`) "
             f"BEFORE importing `{module_name}` via `sys.modules.pop({module_name!r}, None); mod = importlib.import_module({module_name!r})`, "
             f"set any needed module globals (e.g. `mod.movies`, `mod.similarity`) to small synthetic test fixtures, and call `mod.{func_name}(...)`. "
             f"Never leave `pickle.dump` or `builtins.open` unmocked when `pandas.read_csv` returns a `MagicMock` (that raises `PicklingError: Can't pickle MagicMock`)."
@@ -326,7 +338,7 @@ Important constraints:
 - Always include `import pytest` (if using `pytest.raises`/`pytest.approx`/`monkeypatch`) and any stdlib modules you use (e.g. `unittest.mock`, `json`, `pathlib`, `importlib`, `sys`) directly at the top of the test code.
 {import_constraint}{method_note}
 - The isolated sandbox has no internet access and external dataset files (e.g., `.pkl`, `.csv`) may not exist; use `unittest.mock.patch` / `MagicMock` when testing functions that perform HTTP calls or open external data files, unless testing missing-file/network error handling itself.
-- Keep tests concise without multi-line docstrings so output never truncates.
+- Keep tests SHORT: write at most 3 concise test_* functions (<= 55 lines total, zero docstrings) so output never truncates.
 - Return only valid Python test code using pytest conventions (test_ prefixed functions), no explanation text."""
 
     from src.llm.fallbacks import deterministic_test_generation_fallback
@@ -383,9 +395,11 @@ Script `{filename}`:
 
 Important constraints:
 - The test runs inside an isolated sandbox container where `{filename}` exists next to the test file, but external `.pkl`/`.csv` datasets or third-party GUI frameworks may not exist.
-- Read `{filename}` source for `ast.parse` / `compile` checks BEFORE entering `unittest.mock.patch('builtins.open', ...)`, or scope file I/O patches narrowly so source file reads are never overwritten by mocks.
+- Read `{filename}` source for `ast.parse` / `compile` checks BEFORE entering `unittest.mock.patch('builtins.open', ...)`, or scope file I/O patches narrowly so source file reads are never overwritten by mocks. NEVER overwrite `sys.modules['os']`.
 - Include `import {module_name}` inside the test functions (not top-level unguarded `import {module_name}`), and ALWAYS call `sys.modules.pop({module_name!r}, None)` right before calling `importlib.import_module({module_name!r})` (passing the literal string {module_name!r}) inside each test that expects top-level statements to run under fresh mocks.
+- When testing `f_out.writelines(f_in)`, set `mock_f_in.__iter__.return_value = [b'row1\n']` so iterating `mock_f_in` yields lines cleanly.
 - Verify syntax/AST compilation (`ast.parse` and `compile` without fragile AST node count assertions like `len(with_nodes) == ...`), safe sandboxed import under mocked I/O/missing libraries, and observable module attributes or `.called` checks rather than fragile exact call counts (`assert_called_once`) or exact call args (`assert_called_with`).
+- Keep tests SHORT: write at most 3 small test_* functions (<= 45 lines total, zero docstrings) so output never truncates.
 - Return only valid Python pytest code (`def test_...` functions), no explanation text."""
 
     gateway = get_llm_gateway()
@@ -413,6 +427,76 @@ Important constraints:
         return deterministic_test_generation_fallback(source_code, "__module__", filepath=filepath)
 
 
+_CG_ISOLATED_IMPORT_HELPER = """def _cg_import_isolated(_mod_name):
+    import importlib as _il
+    import sys as _sys
+    from contextlib import ExitStack as _ES
+    from unittest.mock import MagicMock as _MM, mock_open as _mo, patch as _pt
+    _df = _MM()
+    _df.merge.return_value = _df
+    _df.__getitem__.return_value = _df
+    _df.apply.return_value = _df
+    _df.drop.return_value = _df
+    with _ES() as _st:
+        _st.enter_context(_pt("builtins.open", _mo(read_data=b"{}")))
+        _st.enter_context(_pt("pickle.load", return_value=_df))
+        _st.enter_context(_pt("pickle.dump", return_value=None))
+        _st.enter_context(_pt("gzip.open", _mo(read_data=b"{}")))
+        try:
+            import pandas as _pd  # noqa: F401
+            _st.enter_context(_pt("pandas.read_csv", return_value=_df))
+            _st.enter_context(_pt("pandas.DataFrame", return_value=_df))
+        except Exception:
+            pass
+        _sys.modules.pop(_mod_name, None)
+        return _il.import_module(_mod_name)
+"""
+
+
+def _needs_top_level_io_wrapper(test_code: str, error_traceback: str, filepath: str) -> bool:
+    if not filepath or not os.path.isfile(filepath) or not _has_top_level_side_effects(filepath):
+        return False
+    if "import_module" not in test_code or "_cg_import_isolated" in test_code:
+        return False
+    tb = error_traceback or ""
+    is_io_err = (
+        ("PicklingError" in tb and "MagicMock" in tb)
+        or bool(
+            re.search(
+                r"FileNotFoundError:.*?\.(?:pkl|pickle|joblib|csv|tsv|parquet|feather|h5|hdf5|pt|pth|onnx|safetensors|npy|npz|db|sqlite|sqlite3|gz)['\"]",
+                tb,
+                re.IGNORECASE,
+            )
+        )
+    )
+    if not is_io_err:
+        return False
+    return (
+        "sys.modules['os']" in test_code
+        or 'sys.modules["os"]' in test_code
+        or "builtins.open" not in test_code
+        or ("PicklingError" in tb and "pickle.dump" not in test_code)
+        or (".csv" in tb.lower() and "read_csv" not in test_code)
+    )
+
+
+def _wrap_top_level_import_io_mocks(test_code: str) -> str:
+    """
+    Rewrites fragile importlib.import_module(...) + unsafe sys.modules['os'/'pickle'/'gzip']
+    assignments into scoped ExitStack patches around import time when refining side-effecting scripts.
+    """
+    cleaned = re.sub(
+        r"^([ \t]*)sys\.modules\[(['\"])(?:os|pickle|gzip)\2\]\s*=.*$",
+        r"\1pass  # stdlib module isolated via _cg_import_isolated",
+        test_code,
+        flags=re.MULTILINE,
+    )
+    cleaned = re.sub(r"\bimportlib\.import_module\(", "_cg_import_isolated(", cleaned)
+    wrapped = f"{_CG_ISOLATED_IMPORT_HELPER}\n{cleaned}"
+    ok, _ = validate_generated_test_code(wrapped)
+    return wrapped if ok else test_code
+
+
 def refine_failing_tests(
     func_code: str,
     func_name: str,
@@ -428,19 +512,29 @@ def refine_failing_tests(
     to hide implementation bugs.
     """
     import inspect
+    from src.llm.fallbacks import deterministic_test_generation_fallback
 
     prefix_block = f"{context_notes}\n\n" if context_notes else ""
     same_file_ctx = _build_same_file_context(filepath) if filepath else ""
     same_file_block = (
-        f"\nSame-File Imports, Globals & Scope:\n```python\n{same_file_ctx}\n```\n"
+        f"\nSame-File Imports, Globals & Scope:\n```python\n{same_file_ctx[:1200]}\n```\n"
         if same_file_ctx
         else ""
     )
+    io_extra = ""
+    if "FileNotFoundError" in (error_traceback or ""):
+        io_extra = (
+            " NOTE: `open(...)` runs BEFORE `pickle.load(...)`/`gzip.open(...)`; NEVER set `sys.modules['os']` or `sys.modules['pickle']` directly — "
+            "always use `with patch('builtins.open', mock_open(read_data=b'{}')), patch('gzip.open', mock_open(read_data=b'{}')), patch('pickle.load', ...), patch('pickle.dump'), patch('pandas.read_csv', ...):` around `importlib.import_module(...)`."
+        )
+    elif "PicklingError" in (error_traceback or ""):
+        io_extra = " NOTE: A MagicMock reached unmocked `pickle.dump`; patch `pickle.dump` and `builtins.open` alongside `pandas.read_csv`."
+
     module_hint = (
-        "\n- This target is a top-level script module (`__module__`): pop it from `sys.modules` before `importlib.import_module(...)` inside each test, read source files BEFORE patching `builtins.open`, mock external datasets/libraries cleanly, and avoid brittle mock call-count/argument assertions."
+        "\n- This target is a top-level script module (`__module__`): pop it from `sys.modules` before `importlib.import_module(...)` inside each test, read source files BEFORE patching `builtins.open`, set `mock_f_in.__iter__.return_value = [b'x']` when testing `writelines(f_in)`, NEVER assign `sys.modules['os']`, and keep <= 45 lines (<= 3 tests, zero docstrings) so output never truncates."
         if func_name == "__module__"
         else (
-            f"\n- `{os.path.basename(filepath)}` executes top-level data/UI statements on import: patch ALL of `pandas.read_csv`, `pickle.load` (returning `MagicMock()`), `pickle.dump`, `joblib.dump`, `builtins.open` (`mock_open`), and `requests.get` BEFORE importing `{os.path.splitext(os.path.basename(filepath))[0]}` via `sys.modules.pop(..., None); mod = importlib.import_module(...)`, set synthetic module globals if needed, and call `mod.{func_name}(...)` (never let a `MagicMock` reach an unmocked `pickle.dump`)."
+            f"\n- `{os.path.basename(filepath)}` executes top-level data/UI statements on import: patch ALL of `builtins.open` (`mock_open(read_data=b'{{}}')`), `gzip.open`, `pandas.read_csv`, `pickle.load` (returning `MagicMock()`), `pickle.dump`, `joblib.dump`, and `requests.get` BEFORE importing `{os.path.splitext(os.path.basename(filepath))[0]}` via `sys.modules.pop(..., None); mod = importlib.import_module(...)`, set synthetic module globals if needed, and call `mod.{func_name}(...)`.{io_extra}"
             if filepath and _has_top_level_side_effects(filepath)
             else ""
         )
@@ -449,21 +543,22 @@ def refine_failing_tests(
 {same_file_block}
 Original Function Source:
 ```python
-{func_code}
+{func_code[:2000]}
 ```
 
 Failing Test Code:
 ```python
-{failing_test_code}
+{failing_test_code[:2500]}
 ```
 
 Actual Sandbox Pytest Output / Traceback:
 ```text
-{error_traceback}
+{error_traceback[:1400]}
 ```
 
 Fix ONLY the test setup, imports, syntax, fixtures, mock wiring, or function call signature so the test executes cleanly against the real source shown above and in the Repository Context.{module_hint}
 Always include `import pytest` / stdlib imports if used.
+Keep tests SHORT (at most 3 test_* functions, <= 55 lines total, zero docstrings) so output never truncates.
 Do NOT weaken or alter expected behavior assertions just to make a buggy implementation pass.
 Return ONLY valid Python test code, no explanation text."""
 
@@ -486,14 +581,21 @@ Return ONLY valid Python test code, no explanation text."""
             refined = _invoke_test_llm(prompt)
         cleaned = _clean_code_output(refined)
         is_valid, _ = validate_generated_test_code(cleaned)
-        return cleaned if is_valid else failing_test_code
+        if is_valid:
+            if _needs_top_level_io_wrapper(cleaned, error_traceback, filepath):
+                return _wrap_top_level_import_io_mocks(cleaned)
+            return cleaned
     except LLMUnavailableError as err:
         gateway.record_fallback("test_generation_refine", str(err), err.category)
-        return failing_test_code
     except Exception as e:
         if type(e).__name__ == "GroqAuthError":
             raise
-        return failing_test_code
+
+    if func_name == "__module__" and func_code:
+        return deterministic_test_generation_fallback(func_code, "__module__", filepath=filepath)
+    if _needs_top_level_io_wrapper(failing_test_code, error_traceback, filepath):
+        return _wrap_top_level_import_io_mocks(failing_test_code)
+    return failing_test_code
 
 
 def _extract_context_notes(
@@ -603,7 +705,7 @@ def classify_sandbox_failure(
 
     # Missing external dataset/model asset files (skipped during isolated sandbox copy)
     missing_asset_match = re.search(
-        r"FileNotFoundError:.*?['\"]([^'\"]+\.(?:pkl|pickle|joblib|csv|tsv|parquet|feather|h5|hdf5|pt|pth|onnx|safetensors|npy|npz|db|sqlite|sqlite3))['\"]",
+        r"FileNotFoundError:.*?['\"]([^'\"]+\.(?:pkl|pickle|joblib|csv|tsv|parquet|feather|h5|hdf5|pt|pth|onnx|safetensors|npy|npz|db|sqlite|sqlite3|gz))['\"]",
         combined,
         re.IGNORECASE,
     )
@@ -613,9 +715,15 @@ def classify_sandbox_failure(
         asset_lower = missing_asset.lower()
         test_lacks_io_mock = (
             "patch" not in test_code
+            or "sys.modules['os']" in test_code
+            or 'sys.modules["os"]' in test_code
             or (".csv" in asset_lower and "read_csv" not in test_code)
-            or ((".pkl" in asset_lower or ".pickle" in asset_lower) and "pickle.load" not in test_code and "builtins.open" not in test_code)
-            or (".joblib" in asset_lower and "joblib.load" not in test_code and "builtins.open" not in test_code)
+            or (
+                (".pkl" in asset_lower or ".pickle" in asset_lower)
+                and ("builtins.open" not in test_code or "pickle.load" not in test_code)
+            )
+            or (".gz" in asset_lower and "gzip.open" not in test_code)
+            or (".joblib" in asset_lower and ("builtins.open" not in test_code or "joblib.load" not in test_code))
         )
         if has_side_effects_source and test_lacks_io_mock and ("import_module" in test_code or f"import {source_stem}" in test_code):
             return {

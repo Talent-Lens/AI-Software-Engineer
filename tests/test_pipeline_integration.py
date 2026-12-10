@@ -411,6 +411,97 @@ class TestClassificationTableAndRepairLoops(unittest.TestCase):
             self.assertEqual(mocked["classification"], "dependency_unavailable")
             self.assertFalse(mocked["refinable"])
 
+    def test_validate_rejects_truncated_identifier_and_refine_isolates_pickle_open(self):
+        import subprocess
+        import sys
+        import tempfile
+        from src.agents.test_generation import (
+            classify_sandbox_failure,
+            refine_failing_tests,
+            validate_generated_test_code,
+        )
+
+        # 1. Truncated trailing bare identifier (e.g. `tree`) is rejected
+        truncated = (
+            "def test_ok():\n    assert 1 == 1\n\n"
+            "def test_truncated():\n    with open('compress.py', 'r') as f:\n        source = f.read()\n    tree\n"
+        )
+        ok, err = validate_generated_test_code(truncated)
+        self.assertFalse(ok)
+        self.assertIn("truncated", (err or "").lower())
+
+        # 2. refine_failing_tests wraps importlib.import_module when sys.modules['os'/'pickle'] + unmocked open fails
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app_path = os.path.join(tmpdir, "app_sample.py")
+            with open(app_path, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import gzip, os, pickle, requests\n"
+                    "movies_dict = pickle.load(open('movie_list.pkl', 'rb'))\n"
+                    "similarity = pickle.load(gzip.open('similarity.pkl.gz', 'rb'))\n"
+                    "def fetch_poster_and_url(movie_id):\n"
+                    "    return [f'p/{movie_id}'], f'u/{movie_id}'\n"
+                )
+
+            failing_test = (
+                "import importlib, sys\n"
+                "from unittest.mock import MagicMock, patch\n"
+                "def _import_module():\n"
+                "    sys.modules.pop('app_sample', None)\n"
+                "    sys.modules['pickle'] = MagicMock()\n"
+                "    sys.modules['gzip'] = MagicMock()\n"
+                "    sys.modules['os'] = MagicMock()\n"
+                "    return importlib.import_module('app_sample')\n"
+                "def test_fetch():\n"
+                "    mod = _import_module()\n"
+                "    assert mod.fetch_poster_and_url(7) == (['p/7'], 'u/7')\n"
+            )
+            pkl_tb = (
+                "app_sample.py:2: in <module>\n"
+                "    movies_dict = pickle.load(open('movie_list.pkl', 'rb'))\n"
+                "FileNotFoundError: [Errno 2] No such file or directory: 'movie_list.pkl'"
+            )
+            cls = classify_sandbox_failure(
+                "fetch_poster_and_url",
+                app_path,
+                failing_test,
+                {"status": "FAILED", "exit_code": 1, "passed_count": 0, "failed_count": 1, "executed_in_container": True, "error_traceback": pkl_tb},
+            )
+            self.assertEqual(cls["classification"], "test_code_error")
+            self.assertTrue(cls["refinable"])
+
+            # Simulate LLM failure/timeout during refinement -> safety wrapper isolates import and passes pytest
+            with patch("src.agents.test_generation._invoke_test_llm", side_effect=RuntimeError("rate limit")):
+                refined = refine_failing_tests(
+                    "def fetch_poster_and_url(movie_id): ...",
+                    "fetch_poster_and_url",
+                    failing_test,
+                    pkl_tb,
+                    filepath=app_path,
+                )
+            test_path = os.path.join(tmpdir, "test_app_sample.py")
+            with open(test_path, "w", encoding="utf-8") as fh:
+                fh.write(refined)
+            proc = subprocess.run(
+                [sys.executable, "-m", "pytest", test_path, "-v"],
+                cwd=tmpdir,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
+            self.assertIn("1 passed", proc.stdout)
+
+            # 3. __module__ failure falls back deterministically rather than keeping broken test when LLM fails
+            with patch("src.agents.test_generation._invoke_test_llm", side_effect=RuntimeError("rate limit")):
+                mod_refined = refine_failing_tests(
+                    "with open('similarity.pkl', 'rb') as f: pass\n",
+                    "__module__",
+                    failing_test,
+                    "NameError: name 'tree' is not defined",
+                    filepath=app_path,
+                )
+            self.assertIn("Deterministic fallback test", mod_refined)
+
     @patch("graph.analyze_and_explain")
     @patch("src.agents.test_generation.execute_tests_in_sandbox")
     @patch("src.agents.test_generation.generate_tests_for_function")

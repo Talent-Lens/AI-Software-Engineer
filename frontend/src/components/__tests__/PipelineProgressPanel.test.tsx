@@ -171,4 +171,66 @@ describe('PipelineProgressPanel', () => {
     expect(screen.getByTestId('pipeline-static-fallback-banner')).toHaveTextContent('Static-only fallback');
     expect(screen.getByTestId('pipeline-static-fallback-banner')).toHaveTextContent('job_llm_budget_exceeded');
   });
+
+  it('displays not needed (clean) for clean files with skipped patched sandbox and PASSED when patched ran', () => {
+    const cleanEvents: PipelineEvent[] = [
+      {
+        event_type: 'node_finished',
+        run_id: 'r1',
+        file: 'compress.py',
+        node: 'sandbox',
+        timestamp: '2026-12-04T10:00:05Z',
+        metadata: {
+          sandbox_status: 'executed',
+          original_status: 'PASSED',
+          patched_status: 'SKIPPED',
+          patch_status: 'no_fix_proposed',
+          has_issues: false,
+        },
+      },
+    ];
+    const cleanMap = reducePipelineEvents(REAL_8_NODE_SPEC, cleanEvents, ['compress.py']);
+    render(
+      <PipelineProgressPanel
+        spec={REAL_8_NODE_SPEC}
+        fileProgressMap={cleanMap}
+        events={cleanEvents}
+        activeFile="compress.py"
+      />
+    );
+    expect(screen.getByTestId('badge-sandbox-runs')).toHaveTextContent(
+      'original: PASSED + patched: not needed (clean)'
+    );
+
+    cleanup();
+
+    const patchedEvents: PipelineEvent[] = [
+      {
+        event_type: 'node_finished',
+        run_id: 'r2',
+        file: 'app.py',
+        node: 'sandbox',
+        timestamp: '2026-12-04T10:00:06Z',
+        metadata: {
+          sandbox_status: 'executed',
+          original_status: 'PASSED',
+          patched_status: 'PASSED',
+          patch_status: 'applied',
+          has_issues: true,
+        },
+      },
+    ];
+    const patchedMap = reducePipelineEvents(REAL_8_NODE_SPEC, patchedEvents, ['app.py']);
+    render(
+      <PipelineProgressPanel
+        spec={REAL_8_NODE_SPEC}
+        fileProgressMap={patchedMap}
+        events={patchedEvents}
+        activeFile="app.py"
+      />
+    );
+    expect(screen.getByTestId('badge-sandbox-runs')).toHaveTextContent(
+      'original: PASSED + patched: PASSED'
+    );
+  });
 });

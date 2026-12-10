@@ -536,11 +536,11 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
     });
   };
 
-  const handleIndexGithubRepo = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleIndexGithubRepo = async (e?: React.FormEvent, overrideUrl?: string) => {
+    e?.preventDefault();
     if (isIndexing) return;
 
-    const rawInput = githubUrl.trim();
+    const rawInput = (overrideUrl ?? githubUrl).trim();
     if (!rawInput) {
       setIndexError('Please enter a GitHub repository URL.');
       return;
@@ -787,19 +787,22 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
         });
         setIsReadOnlyScan(true);
       }
+      const initialSelectedFile =
+        parsedFiles.find(f => f.patchStatus === 'applied' || f.hasSecurityRisk || f.hasBug) ||
+        parsedFiles[0];
       if (onUploadMultipleFiles) {
         onUploadMultipleFiles(parsedFiles);
       } else {
-        onUploadCustomFile(parsedFiles[0]);
+        onUploadCustomFile(initialSelectedFile);
       }
-      onSelectFile(parsedFiles[0]);
+      onSelectFile(initialSelectedFile);
       setPrRepoUrl(`https://github.com/${owner}/${repo}`);
       setGithubUrl('');
       if (usedBackendRepoAnalysis) {
         setStage('results');
       } else {
         setStage('scanning');
-        onRunPipeline(parsedFiles[0]);
+        onRunPipeline(initialSelectedFile);
       }
 
     } catch (err: any) {
@@ -1286,8 +1289,9 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
                               branch: selectedBranch || repo.defaultBranch || 'main',
                               installationId: installationId || undefined,
                             });
-                            setGithubUrl(`https://github.com/${repo.fullName}`);
-                            handleIndexGithubRepo(new Event('submit') as any);
+                            const targetUrl = `https://github.com/${repo.fullName}`;
+                            setGithubUrl(targetUrl);
+                            handleIndexGithubRepo(undefined, targetUrl);
                           }
                         }}
                         className="w-full py-3 px-4 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-2xl font-bold text-sm transition-all cursor-pointer flex items-center justify-center space-x-2 shadow-lg shadow-indigo-600/30"

@@ -1139,5 +1139,143 @@ class TestAnalyzeEndpointIntegration(unittest.TestCase):
         self.assertEqual(body["exit_reason"], "route_timeout_exceeded")
 
 
+class TestTopLevelIsolationOrderingAndCleanSummary(unittest.TestCase):
+    def test_proactive_isolation_on_streamlit_sklearn_module_and_pytest_execution(self):
+        import sys
+        from src.agents.test_generation import generate_test_suite_for_file
+        from src.sandbox.backends.base import SandboxSpec
+        from src.sandbox.backends.docker_backend import _materialize_sandbox_workspace
+
+        src_code = (
+            "import pickle\n"
+            "import pandas as pd\n"
+            "import streamlit as st\n"
+            "from sklearn.feature_extraction.text import CountVectorizer\n"
+            "from sklearn.metrics.pairwise import cosine_similarity\n\n"
+            "API_KEY = st.secrets['TMDB']['API_KEY']\n"
+            "movies = pickle.load(open('movie_list.pkl', 'rb'))\n"
+            "st.selectbox('Select', movies['title'].values)\n"
+            "cv = CountVectorizer(max_features=100)\n"
+            "vec = cv.fit_transform(movies['tags']).toarray()\n"
+            "sim = cosine_similarity(vec)\n\n"
+            "def recommend(title: str) -> list:\n"
+            "    return ['Inception']\n"
+        )
+        unmocked_test = (
+            "import movie_app\n\n"
+            "def test_recommend_returns_list():\n"
+            "    assert movie_app.recommend('Matrix') == ['Inception']\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            fpath = os.path.join(td, "movie_app.py")
+            with open(fpath, "w", encoding="utf-8") as fh:
+                fh.write(src_code)
+            with patch("src.agents.test_generation.generate_tests_for_function", return_value=unmocked_test), \
+                 patch("src.agents.test_generation.generate_tests_for_module", return_value=""):
+                suite = generate_test_suite_for_file(fpath)
+
+            self.assertEqual(suite["status"], "GENERATED")
+            generated = suite["per_function"]["recommend"]
+            self.assertIn("_cg_import_isolated", generated)
+
+            with tempfile.TemporaryDirectory() as ws:
+                spec = SandboxSpec(
+                    source_filepath=fpath,
+                    sandbox_filename="movie_app.py",
+                    test_code=generated,
+                    timeout_seconds=30,
+                )
+                test_file, _ = _materialize_sandbox_workspace(ws, spec)
+                env = dict(os.environ)
+                env["PYTHONPATH"] = ws + os.pathsep + env.get("PYTHONPATH", "")
+                proc = subprocess.run(
+                    [sys.executable, "-m", "pytest", test_file, "-q"],
+                    cwd=ws,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stdout + "\n" + proc.stderr)
+
+    def test_repo_analyzer_sorts_patched_vulnerable_files_ahead_of_clean_files(self):
+        import time
+        from src.orchestrator.job_store import JobStore
+        from src.orchestrator.repo_analyzer import RepoAnalyzer
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = os.path.join(td, "repo")
+            os.makedirs(repo, exist_ok=True)
+            with open(os.path.join(repo, "compress.py"), "w", encoding="utf-8") as fh:
+                fh.write("def noop():\n    return 1\n")
+            with open(os.path.join(repo, "app.py"), "w", encoding="utf-8") as fh:
+                fh.write("import pickle\n" + "def load_m(p):\n    return pickle.load(open(p, 'rb'))\n")
+
+            def fake_runner(path, *args, **kwargs):
+                name = os.path.basename(path)
+                if name == "app.py":
+                    time.sleep(0.05)  # Finish slower than clean file to prove sort is not as_completed order
+                    return {
+                        "filepath": path,
+                        "patch_status": "applied",
+                        "fix_status": "verified",
+                        "sandbox_status": "verified",
+                        "agent_response": {"details": {"patch_status": "applied", "bug_detected": True}},
+                        "security_response": {"details": {"scorecard": {"status": "FAIL", "score": 44, "vulnerabilities": []}}},
+                        "sandbox_results": {"status": "PASSED", "passed_count": 1},
+                        "sandbox_results_original": {"status": "PASSED", "passed_count": 1},
+                        "sandbox_results_patched": {"status": "PASSED", "passed_count": 1},
+                    }
+                return {
+                    "filepath": path,
+                    "patch_status": "no_fix_proposed",
+                    "fix_status": "no_fix_proposed",
+                    "sandbox_status": "executed",
+                    "agent_response": {"details": {"patch_status": "no_fix_proposed", "bug_detected": False}},
+                    "security_response": {"details": {"scorecard": {"status": "PASS", "score": 100, "vulnerabilities": []}}},
+                    "sandbox_results": {"status": "PASSED", "passed_count": 1},
+                    "sandbox_results_original": {"status": "PASSED", "passed_count": 1},
+                    "sandbox_results_patched": {"status": "SKIPPED"},
+                }
+
+            store = JobStore(db_path=os.path.join(td, "jobs.db"))
+            try:
+                orch = RepoAnalyzer(job_store=store, pipeline_runner=fake_runner)
+                report = orch.analyze_directory(repo, repo_id="sort_test", use_cache=False)
+            finally:
+                if getattr(store, "_local_engine", None) is not None:
+                    store._local_engine.dispose()
+
+        paths = [f["path"] for f in report["files"]]
+        self.assertEqual(paths, ["app.py", "compress.py"])
+
+    def test_sandbox_event_emits_not_needed_clean_metadata_for_clean_file(self):
+        events: list[dict] = []
+        state = {
+            "patch_status": "no_fix_proposed",
+            "agent_response": {"details": {"bug_detected": False}},
+            "security_response": {"details": {"scorecard": {"vulnerabilities": []}}},
+        }
+        out = {
+            "sandbox_results_original": {"status": "PASSED", "executed_in_container": True},
+            "sandbox_results_patched": {"status": "SKIPPED", "executed_in_container": False},
+        }
+        pipeline_graph._emit_node_completion(
+            events.append,
+            "sandbox",
+            state,
+            out,
+            12.5,
+            run_id="r1",
+            job_id="j1",
+            tenant_id="t1",
+            file="compress.py",
+        )
+        self.assertEqual(len(events), 1)
+        ev = events[0]
+        self.assertEqual(ev["metadata"]["patch_status"], "no_fix_proposed")
+        self.assertFalse(ev["metadata"]["has_issues"])
+        self.assertIn("patched=not needed (clean)", ev["summary"])
+
+
 if __name__ == "__main__":
     unittest.main()

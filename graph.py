@@ -974,11 +974,22 @@ def _emit_node_completion(
         else:
             sb_status = "executed"
         sb_reason = out.get("sandbox_reason", "")
+        cur_patch_status = state.get("patch_status", "no_fix_proposed")
+        sec_vulns = (
+            (state.get("security_response") or {})
+            .get("details", {})
+            .get("scorecard", {})
+            .get("vulnerabilities", [])
+        )
+        has_bug = bool(((state.get("agent_response") or {}).get("details") or {}).get("bug_detected"))
+        has_issues = bool(has_bug or sec_vulns or cur_patch_status == "applied")
         meta = {
             "sandbox_status": sb_status,
             "sandbox_reason": sb_reason,
             "original_status": orig.get("status"),
             "patched_status": patched.get("status"),
+            "patch_status": cur_patch_status,
+            "has_issues": has_issues,
             "original_executed": bool(orig.get("executed_in_container")),
             "patched_executed": bool(patched.get("executed_in_container")),
         }
@@ -989,7 +1000,12 @@ def _emit_node_completion(
                 metadata=meta,
             ))
         else:
-            sb_summary = f"Sandbox {sb_status} (orig={orig.get('status', 'N/A')}, patched={patched.get('status', 'N/A')})"
+            patched_label = (
+                "not needed (clean)"
+                if patch_st == "SKIPPED" and cur_patch_status == "no_fix_proposed" and not has_issues
+                else patch_st
+            )
+            sb_summary = f"Sandbox {sb_status} (orig={orig.get('status', 'N/A')}, patched={patched_label})"
             if sb_status in ("failed", "unavailable") and sb_reason:
                 sb_summary = f"{sb_summary} — {str(sb_reason)[:120]}"
             emitter(_make_node_event(

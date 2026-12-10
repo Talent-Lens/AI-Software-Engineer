@@ -62,15 +62,15 @@ def reset_throttle_listener(token: contextvars.Token) -> None:
     _THROTTLE_LISTENER.reset(token)
 
 DEFAULT_GEMINI_STRONG_MODELS: Tuple[str, ...] = (
-    "gemini-3-flash-preview",
     "gemini-flash-latest",
     "gemini-flash-lite-latest",
+    "gemini-3-flash-preview",
     "gemini-pro-latest",
 )
 DEFAULT_GEMINI_FAST_MODELS: Tuple[str, ...] = (
     "gemini-flash-lite-latest",
-    "gemini-3-flash-preview",
     "gemini-flash-latest",
+    "gemini-3-flash-preview",
 )
 
 _MODELS_CACHE_LOCK = threading.Lock()

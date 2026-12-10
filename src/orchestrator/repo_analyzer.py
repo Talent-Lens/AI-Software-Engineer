@@ -862,6 +862,14 @@ class RepoAnalyzer:
                     raise
                 raise
 
+        priority_idx = {entry["relpath"]: idx for idx, entry in enumerate(selected)}
+        file_results.sort(
+            key=lambda r: (
+                0 if (r.get("patch_status") == "applied" or r.get("has_security_risk") or r.get("has_bug")) else 1,
+                priority_idx.get(str(r.get("path") or r.get("filepath") or ""), 9999),
+            )
+        )
+
         deduped = dedupe_and_sort_findings(file_results)
         analyzed_count = sum(1 for r in file_results if r.get("analysis_mode") == "langgraph" and not r.get("cached"))
         cached_count = sum(1 for r in file_results if r.get("cached"))

@@ -1911,11 +1911,10 @@ def diff_security_scorecards(
     )
     findings_patched = [_normalize_vuln_entry(v) for v in patched_vulns_raw if isinstance(v, dict)]
 
-    def _sig(v: dict[str, Any]) -> tuple[str, str, str]:
+    def _sig(v: dict[str, Any]) -> tuple[str, str]:
         return (
             normalize_vulnerability_category(str(v.get("owasp_category", ""))),
             str(v.get("title", "")).strip().lower(),
-            str(v.get("code_snippet", "")).strip(),
         )
 
     from collections import Counter
@@ -1924,7 +1923,7 @@ def diff_security_scorecards(
     patched_counts = Counter(_sig(v) for v in findings_patched)
 
     new_findings: list[dict[str, Any]] = []
-    seen_new: Counter[tuple[str, str, str]] = Counter()
+    seen_new: Counter[tuple[str, str]] = Counter()
     for v in findings_patched:
         k = _sig(v)
         extra = patched_counts[k] - orig_counts[k]
@@ -1933,7 +1932,7 @@ def diff_security_scorecards(
             seen_new[k] += 1
 
     resolved_findings: list[dict[str, Any]] = []
-    seen_res: Counter[tuple[str, str, str]] = Counter()
+    seen_res: Counter[tuple[str, str]] = Counter()
     for v in findings_original:
         k = _sig(v)
         removed = orig_counts[k] - patched_counts[k]

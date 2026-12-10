@@ -254,12 +254,33 @@ def check_is_with_literal(tree: ast.AST, filepath: str = "<unknown>") -> list[di
     return issues
 
 
+def _collect_managed_open_ids(tree: ast.AST) -> set[int]:
+    """Return AST node ids of `open(...)` calls managed by `with`/`async with`."""
+    managed: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                ctx = item.context_expr
+                if isinstance(ctx, ast.Call):
+                    call_s = ast.unparse(ctx.func) if hasattr(ast, "unparse") else ""
+                    if call_s == "open":
+                        managed.add(id(ctx))
+                    elif call_s.endswith(("closing", "enter_context")) and ctx.args:
+                        arg0 = ctx.args[0]
+                        if isinstance(arg0, ast.Call):
+                            arg_s = ast.unparse(arg0.func) if hasattr(ast, "unparse") else ""
+                            if arg_s == "open":
+                                managed.add(id(arg0))
+    return managed
+
+
 def check_open_without_context_manager(tree: ast.AST, filepath: str = "<unknown>") -> list[dict]:
     """Flag open() calls not wrapped in a 'with' context manager."""
     issues = []
+    managed_ids = _collect_managed_open_ids(tree)
     for node in ast.walk(tree):
-        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
-            call_s = ast.unparse(node.value.func) if hasattr(ast, "unparse") else ""
+        if isinstance(node, ast.Call) and id(node) not in managed_ids:
+            call_s = ast.unparse(node.func) if hasattr(ast, "unparse") else ""
             if call_s == "open":
                 issues.append({
                     "id": f"{filepath}::open[open_without_context_manager]::{node.lineno}",
@@ -267,18 +288,31 @@ def check_open_without_context_manager(tree: ast.AST, filepath: str = "<unknown>
                     "name": "open[open_without_context_manager]",
                     "start_line": node.lineno,
                     "end_line": getattr(node, "end_lineno", node.lineno),
-                    "description": "open() called as standalone expression without context manager; risk of file descriptor leak.",
+                    "description": "open() called without a 'with' context manager; risk of file descriptor leak.",
                 })
-        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
-            call_s = ast.unparse(node.value.func) if hasattr(ast, "unparse") else ""
-            if call_s == "open":
+    return issues
+
+
+def check_requests_without_timeout(tree: ast.AST, filepath: str = "<unknown>") -> list[dict]:
+    """Flag synchronous `requests.<method>(...)` HTTP calls missing a `timeout` parameter."""
+    issues = []
+    http_methods = {"get", "post", "put", "delete", "patch", "head", "request"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if (
+                isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "requests"
+                and node.func.attr in http_methods
+                and not any(kw.arg == "timeout" for kw in node.keywords)
+                and not any(kw.arg is None for kw in node.keywords)
+            ):
                 issues.append({
-                    "id": f"{filepath}::open[open_without_context_manager]::{node.lineno}",
-                    "type": "open_without_context_manager",
-                    "name": "open[open_without_context_manager]",
+                    "id": f"{filepath}::requests.{node.func.attr}[requests_without_timeout]::{node.lineno}",
+                    "type": "requests_without_timeout",
+                    "name": f"requests.{node.func.attr}[requests_without_timeout]",
                     "start_line": node.lineno,
                     "end_line": getattr(node, "end_lineno", node.lineno),
-                    "description": "open() assigned directly without a context manager ('with' statement); risk of resource leak.",
+                    "description": f"requests.{node.func.attr}() called without timeout=; may hang indefinitely on unresponsive hosts.",
                 })
     return issues
 
@@ -456,6 +490,7 @@ CHECKERS = [
     check_finally_return_raise,
     check_shelve_open,
     check_path_traversal_open,
+    check_requests_without_timeout,
 ]
 
 
@@ -559,7 +594,7 @@ STRUCTURED_FIX_SYSTEM_PROMPT = """You are a Senior Python Bug Detection & Repair
 Inspect the numbered source code lines, any static AST findings, and any feedback from prior review/test failures.
 
 Rules:
-1. Report ONLY real bugs (runtime errors, bare excepts, resource leaks, or clear logic mismatches with the function's name/docstring, e.g., `multiply` returning `a + b`).
+1. Report ONLY real bugs or concrete security/reliability defects (runtime errors, bare excepts, unclosed open() resource leaks, missing HTTP request timeouts, injection/XSS/SSRF/unsafe deserialization, or clear logic mismatches with the function's name/docstring, e.g., `multiply` returning `a + b`).
 2. If the code is clean and correct (e.g., `add(a, b)` returning `a + b`), return `"proposed_fixes": []` and `"summary": "No real issues found."`. Do NOT invent style nitpicks.
 3. Every entry in `proposed_fixes` MUST use this exact schema:
    {
@@ -571,7 +606,7 @@ Rules:
      "replacement_snippet": "<replacement code preserving exact indentation>",
      "rationale": "<concise technical explanation>"
    }
-4. Preserve all public function names and parameter signatures unless fixing a literal syntax error.
+4. Preserve all public function names, parameter signatures, return structures, and mockable library calls unless fixing a literal syntax error.
 5. Include a human-readable `summary` using `Issue N:`, `- WHY it matters:`, `- WHICH LINE(S):`, `- POSSIBLE FIX:` when bugs exist, or `"No real issues found."` when clean.
 
 Return ONLY valid JSON:
@@ -1034,21 +1069,42 @@ def _call_gemini_structured(
     )
 
 
+def _collect_static_security_findings(source_code: str, filepath: str) -> str:
+    """Run fast AST-only SAST scan so detect_node can also propose security/resource fixes."""
+    try:
+        from src.agents.security_auditor import SecurityASTScanner
+
+        scanner = SecurityASTScanner(source_code, filename=filepath)
+        vulns = scanner.scan()
+    except Exception:
+        return ""
+    if not vulns:
+        return ""
+    lines = []
+    for idx, v in enumerate(vulns[:10], start=1):
+        lines.append(
+            f"SEC {idx}: Line {v.line_number} [{v.severity}] {v.title} — {v.description} "
+            f"(Remediation: {v.remediation})"
+        )
+    return "\n".join(lines)
+
+
 def _build_deterministic_ast_fixes(source_code: str, filepath: str) -> list[dict[str, Any]]:
     """
-    Build unambiguous mechanical fixes for deterministic fallback mode when all LLMs
-    are unavailable (currently: bare `except:` -> `except Exception:`).
+    Build unambiguous mechanical fixes for deterministic fallback (or LLM omissions):
+      - bare `except:` -> `except Exception:`
+      - single-line unclosed `open(...)` inside calls -> `with open(...) as _cg_f:`
+      - single-line `requests.<method>(...)` without `timeout=` -> add `timeout=10`
     """
-    try:
-        bare_issues = find_bare_excepts(filepath)
-    except Exception:
-        return []
-    if not bare_issues:
-        return []
-
     lines = source_code.replace("\r\n", "\n").splitlines()
     fixes: list[dict[str, Any]] = []
     seen_lines: set[int] = set()
+
+    try:
+        bare_issues = find_bare_excepts(filepath)
+    except Exception:
+        bare_issues = []
+
     for iss in bare_issues:
         ln_no = int(iss.get("start_line") or 0)
         if ln_no <= 0 or ln_no > len(lines) or ln_no in seen_lines:
@@ -1069,6 +1125,71 @@ def _build_deterministic_ast_fixes(source_code: str, filepath: str) -> list[dict
             "replacement_snippet": f"{indent}except Exception:{comment}",
             "rationale": "Deterministic AST fix: replace bare 'except:' with 'except Exception:' to avoid catching SystemExit/KeyboardInterrupt.",
         })
+
+    try:
+        tree = ast.parse(source_code, filename=filepath)
+    except Exception:
+        return fixes
+
+    managed_open_ids = _collect_managed_open_ids(tree)
+    open_calls_by_line: dict[int, list[ast.Call]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and id(node) not in managed_open_ids:
+            if isinstance(node.func, ast.Name) and node.func.id == "open":
+                ln_no = int(getattr(node, "lineno", 0) or 0)
+                if ln_no and getattr(node, "end_lineno", ln_no) == ln_no:
+                    open_calls_by_line.setdefault(ln_no, []).append(node)
+
+    for ln_no, calls in sorted(open_calls_by_line.items()):
+        if ln_no in seen_lines or len(calls) != 1 or ln_no > len(lines):
+            continue
+        call_node = calls[0]
+        raw_line = lines[ln_no - 1]
+        # Skip plain `f = open(...)` assignments that already expect variable `f` to remain open below
+        if re.match(r"^\s*[A-Za-z_][A-Za-z0-9_]*\s*=\s*open\s*\(", raw_line):
+            continue
+        seg = ast.get_source_segment(source_code, call_node)
+        if not seg or "\n" in seg or raw_line.count(seg) != 1:
+            continue
+        indent = re.match(r"^(\s*)", raw_line).group(1)  # type: ignore[union-attr]
+        inner = raw_line.strip()
+        wrapped_stmt = inner.replace(seg, "_cg_f", 1)
+        replacement = f"{indent}with {seg} as _cg_f:\n{indent}    {wrapped_stmt}"
+        seen_lines.add(ln_no)
+        fixes.append({
+            "function": "<module>",
+            "file": os.path.basename(filepath),
+            "line_start": ln_no,
+            "line_end": ln_no,
+            "original_snippet": raw_line,
+            "replacement_snippet": replacement,
+            "rationale": "Wrap inline open() in a 'with' context manager so the file handle is deterministically closed.",
+        })
+
+    for req_iss in check_requests_without_timeout(tree, filepath):
+        ln_no = int(req_iss.get("start_line") or 0)
+        end_ln = int(req_iss.get("end_line") or 0)
+        if ln_no <= 0 or ln_no != end_ln or ln_no > len(lines) or ln_no in seen_lines:
+            continue
+        raw_line = lines[ln_no - 1]
+        req_m = re.search(r"\brequests\.(?:get|post|put|delete|patch|head|request)\(([^()\n]+)\)", raw_line)
+        if not req_m or "timeout=" in req_m.group(1):
+            continue
+        args_text = req_m.group(1).rstrip()
+        repl_call = req_m.group(0).replace(f"({req_m.group(1)})", f"({args_text}, timeout=10)", 1)
+        repl_line = raw_line.replace(req_m.group(0), repl_call, 1)
+        if repl_line != raw_line:
+            seen_lines.add(ln_no)
+            fixes.append({
+                "function": str(req_iss.get("name") or "<module>"),
+                "file": os.path.basename(filepath),
+                "line_start": ln_no,
+                "line_end": ln_no,
+                "original_snippet": raw_line,
+                "replacement_snippet": repl_line,
+                "rationale": "Add an explicit timeout=10 to requests call so outbound HTTP calls cannot hang indefinitely.",
+            })
+
     return fixes
 
 
@@ -1099,6 +1220,41 @@ def _call_ollama_structured(user_prompt: str, timeout: float = 15.0) -> str | No
         return None
 
 
+def _format_deterministic_summary(fixes: list[dict[str, Any]], raw_findings: str) -> str:
+    """Format deterministic fixes into the WHY / WHICH LINE(S) / POSSIBLE FIX structure expected by ReviewAgent."""
+    if not fixes and "ISSUE " not in raw_findings:
+        return f"Static AST scan completed.\n\n{raw_findings}"
+
+    blocks: list[str] = []
+    for idx, fix in enumerate(fixes, start=1):
+        blocks.append(
+            f"Issue {idx}: {fix.get('function', '<module>')}\n"
+            f"- WHY it matters: {fix.get('rationale', 'Static AST safety/reliability issue.')}\n"
+            f"- WHICH LINE(S): {fix.get('line_start', 1)}-{fix.get('line_end', 1)}\n"
+            f"- POSSIBLE FIX: {fix.get('rationale', 'Apply deterministic AST repair.')}"
+        )
+
+    expected = len(re.findall(r"ISSUE \d+:", raw_findings))
+    if expected > len(blocks):
+        for match in re.finditer(
+            r"ISSUE\s+(\d+):\s*\n\s*type:\s*(.+?)\n\s*location:\s*(.+?)\n\s*lines:\s*(\d+-\d+)",
+            raw_findings,
+        ):
+            idx_num = int(match.group(1))
+            if idx_num <= len(blocks):
+                continue
+            blocks.append(
+                f"Issue {idx_num}: {match.group(3).strip()}\n"
+                f"- WHY it matters: {match.group(2).strip()}\n"
+                f"- WHICH LINE(S): {match.group(4).strip()}\n"
+                f"- POSSIBLE FIX: Address {match.group(2).split('(')[0].strip()} safely."
+            )
+
+    if blocks:
+        return "Automated static AST analysis and repair:\n\n" + "\n\n".join(blocks)
+    return f"Static AST analysis completed.\n\n{raw_findings}"
+
+
 def _deterministic_fallback_response(
     source_code: str,
     filepath: str,
@@ -1122,9 +1278,14 @@ def _deterministic_fallback_response(
             except SyntaxError:
                 pass
     applied = det_patch["patch_status"] == "applied"
+    summary = (
+        _format_deterministic_summary(det_fixes if applied else [], raw_findings)
+        if (applied or "ISSUE " in raw_findings)
+        else f"Bug scan completed via static AST analyzer.\n\n{raw_findings}"
+    )
     return {
         "agent_name": "bug_detection",
-        "summary": f"Bug scan completed via static AST analyzer.\n\n{raw_findings}",
+        "summary": summary,
         "details": {
             "raw_findings": raw_findings,
             "filepath": filepath,
@@ -1174,6 +1335,7 @@ def analyze_and_explain(
         source_code = f.read()
 
     raw_findings = run_bug_scan(filepath)
+    sec_findings_text = _collect_static_security_findings(source_code, filepath)
     from src.llm.gateway import get_llm_gateway
 
     gateway = get_llm_gateway()
@@ -1186,6 +1348,11 @@ def analyze_and_explain(
     numbered_source = "\n".join(
         f"{idx}: {line}" for idx, line in enumerate(source_code.splitlines(), start=1)
     )
+    sec_section = (
+        f"\n--- STATIC SECURITY FINDINGS ---\n{sec_findings_text}\n"
+        if sec_findings_text
+        else ""
+    )
     feedback_section = f"\n--- PRIOR REVIEW / TEST FAILURE FEEDBACK ---\n{feedback}\n" if feedback else ""
     prefix_section = f"{context_prefix}\n\n" if context_prefix else ""
     user_prompt = (
@@ -1193,8 +1360,9 @@ def analyze_and_explain(
         f"Target File: {filepath}\n\n"
         f"--- NUMBERED SOURCE CODE ---\n```python\n{numbered_source}\n```\n\n"
         f"--- STATIC AST FINDINGS ---\n{raw_findings}\n"
+        f"{sec_section}"
         f"{feedback_section}\n"
-        "Identify any real bugs or semantic defects and output structured JSON."
+        "Identify any real bugs or semantic/security defects and output structured JSON."
     )
 
     parsed_llm: dict[str, Any] | None = None
@@ -1286,6 +1454,36 @@ def analyze_and_explain(
         with open(eff_filepath, "r", encoding="utf-8", errors="ignore") as rf:
             eff_source = rf.read()
     patch_res = apply_structured_fixes(eff_source, proposed_fixes)
+
+    # Backstop with deterministic AST fixes whenever static AST found mechanical bugs
+    # and the LLM either missed them (`proposed_fixes=[]`) or emitted non-applicable snippets.
+    if patch_res.get("patch_status") != "applied" and "ISSUE " in raw_findings:
+        det_fixes = _build_deterministic_ast_fixes(source_code, filepath)
+        if det_fixes:
+            det_res = apply_structured_fixes(source_code, det_fixes)
+            if det_res.get("patch_status") == "applied" and isinstance(det_res.get("patched_code"), str):
+                try:
+                    ast.parse(det_res["patched_code"], filename=filepath)
+                except SyntaxError:
+                    det_res = None
+                if det_res is not None:
+                    eff_filepath = filepath
+                    root_cause_rel = None
+                    resolved_rel = os.path.basename(filepath)
+                    proposed_fixes = det_fixes
+                    for pf in proposed_fixes:
+                        if isinstance(pf, dict):
+                            pf["file"] = pf.get("file") or resolved_rel
+                            pf["resolved_file"] = resolved_rel
+                    patch_res = det_res
+                    if (
+                        re.search(r"\b(clean|no issues|no real issues)\b", llm_summary, re.IGNORECASE)
+                        or not re.search(r"Issue \d+:", llm_summary, re.IGNORECASE)
+                        or "WHY" not in llm_summary.upper()
+                        or "FIX" not in llm_summary.upper()
+                    ):
+                        llm_summary = _format_deterministic_summary(det_fixes, raw_findings)
+
     applied_list = patch_res.get("applied_fixes") or []
     for af in applied_list:
         if isinstance(af, dict):

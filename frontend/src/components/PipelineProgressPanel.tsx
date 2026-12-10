@@ -103,13 +103,19 @@ function renderOutcomeBadges(nodeId: string, progress: FileNodeProgress) {
       );
     }
     if (meta.original_status || meta.patched_status) {
+      const patchedLabel =
+        meta.patched_status === 'SKIPPED' &&
+        meta.patch_status === 'no_fix_proposed' &&
+        meta.has_issues === false
+          ? 'not needed (clean)'
+          : meta.patched_status || 'N/A';
       badges.push(
         <span
           key="sb-runs"
           data-testid="badge-sandbox-runs"
           className="text-[10px] text-[#94a3b8] bg-[#0d0f17] px-2 py-0.5 rounded-md border border-[#232638]"
         >
-          original: {meta.original_status || 'N/A'} + patched: {meta.patched_status || 'N/A'}
+          original: {meta.original_status || 'N/A'} + patched: {patchedLabel}
         </span>
       );
     }

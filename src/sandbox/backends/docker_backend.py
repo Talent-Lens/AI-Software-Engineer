@@ -129,14 +129,20 @@ def _materialize_sandbox_workspace(tmpdir: str, spec: SandboxSpec) -> tuple[str,
             "except Exception:\n"
             "    pass\n"
         )
+    _dynamic_import_markers = (
+        "import_module",
+        "spec_from_file_location",
+        "runpy.run_path",
+        "runpy.run_module",
+    )
     already_imports_mod = (
         f"import {base_mod}" in spec.test_code
         or f"from {base_mod}" in spec.test_code
         or f"from {module_dotted}" in spec.test_code
-        or f"import_module({base_mod!r}" in spec.test_code
-        or f'import_module("{base_mod}"' in spec.test_code
-        or f"import_module({module_dotted!r}" in spec.test_code
-        or f'import_module("{module_dotted}"' in spec.test_code
+        or (
+            (base_mod in spec.test_code or module_dotted in spec.test_code)
+            and any(marker in spec.test_code for marker in _dynamic_import_markers)
+        )
     )
     if base_mod.isidentifier() and not already_imports_mod:
         header += f"from {module_dotted} import *\n"

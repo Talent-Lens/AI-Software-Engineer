@@ -246,8 +246,8 @@ Script `{filename}`:
 Important constraints:
 - The test runs inside an isolated sandbox container where `{filename}` exists next to the test file, but external `.pkl`/`.csv` datasets or third-party GUI frameworks may not exist.
 - Read `{filename}` source for `ast.parse` / `compile` checks BEFORE entering `unittest.mock.patch('builtins.open', ...)`, or scope file I/O patches narrowly so source file reads are never overwritten by mocks.
-- Include `import {module_name}` inside the test functions (not top-level unguarded `import {module_name}`), and ALWAYS call `sys.modules.pop({module_name!r}, None)` right before `importlib.import_module({module_name!r})` inside each test that expects top-level statements to run under fresh mocks.
-- Verify syntax/AST compilation (`ast.parse`), safe sandboxed import under mocked I/O/missing libraries, and observable module attributes or `.called` checks rather than fragile exact call counts (`assert_called_once`) or exact call args (`assert_called_with`).
+- Include `import {module_name}` inside the test functions (not top-level unguarded `import {module_name}`), and ALWAYS call `sys.modules.pop({module_name!r}, None)` right before calling `importlib.import_module({module_name!r})` (passing the literal string {module_name!r}) inside each test that expects top-level statements to run under fresh mocks.
+- Verify syntax/AST compilation (`ast.parse` and `compile` without fragile AST node count assertions like `len(with_nodes) == ...`), safe sandboxed import under mocked I/O/missing libraries, and observable module attributes or `.called` checks rather than fragile exact call counts (`assert_called_once`) or exact call args (`assert_called_with`).
 - Return only valid Python pytest code (`def test_...` functions), no explanation text."""
 
     gateway = get_llm_gateway()

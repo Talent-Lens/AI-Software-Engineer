@@ -263,3 +263,60 @@ def test_materialize_workspace_skips_star_import_for_importlib_module(tmp_path: 
     )
     assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
     assert "1 passed" in proc.stdout
+
+
+def test_materialize_workspace_skips_star_import_for_indirect_module_name_variable(tmp_path: Path):
+    script = tmp_path / "cg_target_509214f1a6ef.py"
+    script.write_text(
+        "import gzip\n"
+        "with open('similarity.pkl', 'rb') as f_in:\n"
+        "    with gzip.open('similarity.pkl.gz', 'wb') as f_out:\n"
+        "        f_out.writelines(f_in)\n",
+        encoding="utf-8",
+    )
+
+    spec = SandboxSpec(
+        source_filepath=str(script),
+        test_code=(
+            "import ast\n"
+            "import importlib\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            "from unittest import mock\n\n"
+            "MODULE_NAME = 'cg_target_509214f1a6ef'\n"
+            "MODULE_PATH = Path(__file__).with_name(f'{MODULE_NAME}.py')\n\n"
+            "def _reload_target_module():\n"
+            "    sys.modules.pop(MODULE_NAME, None)\n"
+            "    return importlib.import_module(MODULE_NAME)\n\n"
+            "def test_script_is_valid_python():\n"
+            "    source = MODULE_PATH.read_text(encoding='utf-8')\n"
+            "    tree = ast.parse(source, filename=str(MODULE_PATH))\n"
+            "    compile(tree, str(MODULE_PATH), 'exec')\n\n"
+            "def test_script_runs_under_mocked_io():\n"
+            "    mock_in = mock.MagicMock()\n"
+            "    mock_in.__iter__.return_value = [b'row1\\n']\n"
+            "    mock_out = mock.MagicMock()\n"
+            "    cm_in = mock.MagicMock()\n"
+            "    cm_in.__enter__.return_value = mock_in\n"
+            "    cm_out = mock.MagicMock()\n"
+            "    cm_out.__enter__.return_value = mock_out\n"
+            "    with mock.patch('builtins.open', return_value=cm_in), mock.patch('gzip.open', return_value=cm_out):\n"
+            "        _reload_target_module()\n"
+            "    assert mock_out.writelines.called\n"
+        ),
+    )
+    ws = tmp_path / "ws_indirect"
+    ws.mkdir()
+    test_filename, _ = _materialize_sandbox_workspace(str(ws), spec)
+    content = (ws / test_filename).read_text(encoding="utf-8")
+    assert "from cg_target_509214f1a6ef import *" not in content
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", test_filename, "-v"],
+        cwd=str(ws),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    assert "2 passed" in proc.stdout

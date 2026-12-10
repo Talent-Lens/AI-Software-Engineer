@@ -117,6 +117,17 @@ def _materialize_sandbox_workspace(tmpdir: str, spec: SandboxSpec) -> tuple[str,
         "sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n"
         "sys.path.insert(0, '/sandbox')\n"
     )
+    if (
+        "pytest." in spec.test_code
+        and "import pytest" not in spec.test_code
+        and "from pytest" not in spec.test_code
+    ):
+        header += (
+            "try:\n"
+            "    import pytest\n"
+            "except ImportError:\n"
+            "    pass\n"
+        )
     if wrap_pkg and pkg_modules:
         # Expose wrapped package siblings/target under bare names (e.g. `from checkout import ...`)
         for mod in pkg_modules:

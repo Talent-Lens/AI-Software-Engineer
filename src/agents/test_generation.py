@@ -32,9 +32,74 @@ DEFAULT_LLM_TIMEOUT = float(os.getenv("TEST_GEN_LLM_TIMEOUT", "25"))
 
 
 def get_function_chunks(filepath: str) -> list[Chunk]:
-    """Reuse chunker to get function/method chunks with real source code."""
+    """
+    Reuse chunker to extract callable top-level functions and direct class methods,
+    filtering out nested helper functions defined inside another function body.
+    """
     chunks = chunk_file(filepath)
-    return [c for c in chunks if c.type in ("function", "method")]
+    candidates = [c for c in chunks if c.type in ("function", "method")]
+    if not candidates:
+        return candidates
+    try:
+        with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+            tree = ast.parse(f.read())
+    except Exception:
+        return candidates
+
+    nested_defs: set[tuple[str, int]] = set()
+
+    def _mark_nested(node: ast.AST, inside_func: bool) -> None:
+        is_fn = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        if is_fn and inside_func:
+            nested_defs.add((node.name, node.lineno))
+        next_inside = inside_func or is_fn
+        for child in ast.iter_child_nodes(node):
+            _mark_nested(child, next_inside)
+
+    _mark_nested(tree, False)
+    if not nested_defs:
+        return candidates
+    return [c for c in candidates if (c.name, c.start_line) not in nested_defs]
+
+
+def _build_same_file_context(filepath: str, parent_name: str = "") -> str:
+    """
+    Extract concise same-file imports, module globals, helper signatures, and
+    optional enclosing class source so single-function tests have full local context.
+    """
+    if not filepath or not os.path.isfile(filepath):
+        return ""
+    try:
+        with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+            source = f.read()
+        tree = ast.parse(source)
+    except Exception:
+        return ""
+
+    lines = source.splitlines()
+    snippets: list[str] = []
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign)):
+            end_ln = getattr(node, "end_lineno", node.lineno) or node.lineno
+            seg = "\n".join(lines[node.lineno - 1 : end_ln])
+            if seg.strip():
+                snippets.append(seg)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            sig_line = lines[node.lineno - 1].strip() if node.lineno - 1 < len(lines) else f"def {node.name}(...):"
+            snippets.append(sig_line)
+        elif isinstance(node, ast.ClassDef):
+            if parent_name and node.name == parent_name.split(".")[-1]:
+                end_ln = getattr(node, "end_lineno", node.lineno) or node.lineno
+                cls_seg = "\n".join(lines[node.lineno - 1 : min(end_ln, node.lineno + 39)])
+                snippets.append(cls_seg)
+            else:
+                cls_line = lines[node.lineno - 1].strip() if node.lineno - 1 < len(lines) else f"class {node.name}:"
+                snippets.append(cls_line)
+
+    joined = "\n".join(snippets).strip()
+    if not joined:
+        return ""
+    return joined[:1800]
 
 
 def _clean_code_output(text: str) -> str:
@@ -163,6 +228,8 @@ def generate_tests_for_function(
     context_notes: str = "",
     llm_call_tracker: dict[str, int] | None = None,
     task_tier: str = "strong",
+    file_context: str = "",
+    parent_name: str = "",
 ) -> str:
     """
     Tool: sends ONE original function's code (including its docstring/comments and name)
@@ -172,6 +239,16 @@ def generate_tests_for_function(
     docstring/comments, and function name — NEVER patched_code or proposed fixes.
     """
     prefix_block = f"{context_notes}\n\n" if context_notes else ""
+    same_file_block = (
+        f"\nSame-File Imports, Globals & Enclosing Scope:\n```python\n{file_context}\n```\n"
+        if file_context
+        else ""
+    )
+    method_note = (
+        f"\n- `{func_name}` is a method on class `{parent_name}` shown above; instantiate or mock `{parent_name}` rather than calling bare `{func_name}(...)`."
+        if parent_name
+        else ""
+    )
     prompt = f"""{prefix_block}Write pytest unit test cases for this Python function to verify its intended specification/contract implied by its signature `{func_name}`, parameter types, docstring/comments, and any imported dependencies shown in the Repository Context above — NOT by copying a potentially buggy implementation body.
 Important: The existing implementation or a called dependency may contain a bug. Assert what `{func_name}` SHOULD return based strictly on its signature, docstring/comments, and Repository Context definitions.
 
@@ -179,14 +256,15 @@ Cover:
 1. A normal/expected input case matching the exact parameter signature and intended behavior of `{func_name}`
 2. Edge case inputs clearly covered by the specification (e.g. zero or boundary values)
 3. Only assert raised exceptions (`pytest.raises(...)`) if explicitly documented in the docstring/comments or obvious Python runtime errors (never invent unrequested validation ValueError rules)
-
+{same_file_block}
 Function `{func_name}`:
 ```python
 {func_code}
 ```
 
 Important constraints:
-- Do NOT write placeholder imports like `from your_module import ...` or `import target`; `{func_name}` and sibling repository modules are available automatically in scope.
+- Always include `import pytest` (if using `pytest.raises`/`pytest.approx`/`monkeypatch`) and any stdlib modules you use (e.g. `unittest.mock`, `json`, `pathlib`) directly at the top of the test code.
+- Do NOT write placeholder imports like `from your_module import ...` or `import target`; `{func_name}` and sibling symbols in this file/repo are available automatically in scope.{method_note}
 - The isolated sandbox has no internet access and external dataset files (e.g., `.pkl`, `.csv`) may not exist; use `unittest.mock.patch` / `MagicMock` when testing functions that perform HTTP calls or open external data files, unless testing missing-file/network error handling itself.
 - Keep tests concise without multi-line docstrings so output never truncates.
 - Return only valid Python test code using pytest conventions (test_ prefixed functions), no explanation text."""
@@ -282,20 +360,29 @@ def refine_failing_tests(
     error_traceback: str,
     llm_call_tracker: dict[str, int] | None = None,
     context_notes: str = "",
+    filepath: str = "",
 ) -> str:
     """
     Sends failing test code + stack trace back to LLM to fix test-infrastructure
     issues (imports, syntax, fixtures, call signatures) without altering valid assertions
     to hide implementation bugs.
     """
+    import inspect
+
     prefix_block = f"{context_notes}\n\n" if context_notes else ""
+    same_file_ctx = _build_same_file_context(filepath) if filepath else ""
+    same_file_block = (
+        f"\nSame-File Imports, Globals & Scope:\n```python\n{same_file_ctx}\n```\n"
+        if same_file_ctx
+        else ""
+    )
     module_hint = (
         "\n- This target is a top-level script module (`__module__`): pop it from `sys.modules` before `importlib.import_module(...)` inside each test, read source files BEFORE patching `builtins.open`, mock external datasets/libraries cleanly, and avoid brittle mock call-count/argument assertions."
         if func_name == "__module__"
         else ""
     )
     prompt = f"""{prefix_block}The generated pytest code for function `{func_name}` failed during Docker sandbox execution due to a test-setup, syntax, import, or call-signature error.
-
+{same_file_block}
 Original Function Source:
 ```python
 {func_code}
@@ -312,6 +399,7 @@ Actual Sandbox Pytest Output / Traceback:
 ```
 
 Fix ONLY the test setup, imports, syntax, fixtures, mock wiring, or function call signature so the test executes cleanly against the real source shown above and in the Repository Context.{module_hint}
+Always include `import pytest` / stdlib imports if used.
 Do NOT weaken or alter expected behavior assertions just to make a buggy implementation pass.
 Return ONLY valid Python test code, no explanation text."""
 
@@ -325,7 +413,16 @@ Return ONLY valid Python test code, no explanation text."""
     try:
         if llm_call_tracker is not None:
             llm_call_tracker["count"] = llm_call_tracker.get("count", 0) + 1
-        return _invoke_test_llm(prompt)
+        _se = getattr(_invoke_test_llm, "side_effect", None)
+        _inspect_fn = _se if callable(_se) else _invoke_test_llm
+        sig_params = inspect.signature(_inspect_fn).parameters
+        if "task_tier" in sig_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()):
+            refined = _invoke_test_llm(prompt, task_tier="fast")
+        else:
+            refined = _invoke_test_llm(prompt)
+        cleaned = _clean_code_output(refined)
+        is_valid, _ = validate_generated_test_code(cleaned)
+        return cleaned if is_valid else failing_test_code
     except LLMUnavailableError as err:
         gateway.record_fallback("test_generation_refine", str(err), err.category)
         return failing_test_code
@@ -661,14 +758,35 @@ def generate_test_suite_for_file(
     gateway = get_llm_gateway()
     llm_available = gateway.enabled and gateway.get_status()["status"] in ("available", "degraded")
 
+    import inspect
+
+    _se = getattr(generate_tests_for_function, "side_effect", None)
+    _inspect_fn = _se if callable(_se) else generate_tests_for_function
+    try:
+        _gen_params = inspect.signature(_inspect_fn).parameters
+        _accepts_file_ctx = "file_context" in _gen_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in _gen_params.values()
+        )
+    except Exception:
+        _accepts_file_ctx = False
+
     for func in functions:
         function_code[func.name] = func.code
+        gen_kwargs: dict[str, Any] = {
+            "context_notes": context_prefix,
+            "llm_call_tracker": llm_call_tracker,
+        }
+        if _accepts_file_ctx:
+            file_ctx = _build_same_file_context(filepath, parent_name=func.parent_name or "")
+            if file_ctx:
+                gen_kwargs["file_context"] = file_ctx
+            if func.parent_name:
+                gen_kwargs["parent_name"] = func.parent_name
         # Generate strictly from original func.code (including docstrings/comments) & func.name
         generated = generate_tests_for_function(
             func.code,
             func.name,
-            context_notes=context_prefix,
-            llm_call_tracker=llm_call_tracker,
+            **gen_kwargs,
         )
         is_valid, err_msg = validate_generated_test_code(generated)
         if not is_valid and err_msg and "syntax error" in err_msg.lower() and not os.getenv("PYTEST_CURRENT_TEST"):
@@ -676,9 +794,8 @@ def generate_test_suite_for_file(
             retry_generated = generate_tests_for_function(
                 func.code,
                 func.name,
-                context_notes=context_prefix,
-                llm_call_tracker=llm_call_tracker,
                 task_tier="fast",
+                **gen_kwargs,
             )
             retry_valid, _ = validate_generated_test_code(retry_generated)
             if retry_valid:

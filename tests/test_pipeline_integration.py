@@ -675,6 +675,51 @@ class TestClassificationTableAndRepairLoops(unittest.TestCase):
         self.assertEqual(res["test_attempts"], MAX_TEST_ATTEMPTS)
         self.assertEqual(res["sandbox_results_original"]["status"], "PASSED")
 
+    def test_nested_functions_filtered_and_same_file_context_passed(self):
+        from src.agents.test_generation import get_function_chunks, generate_test_suite_for_file
+
+        sample = (
+            "import math\n"
+            "SCALE = 2\n"
+            "class Calc:\n"
+            "    def compute(self, x):\n"
+            "        def inner(y):\n"
+            "            return y * SCALE\n"
+            "        return math.floor(inner(x))\n"
+            "def outer(n):\n"
+            "    def helper(v):\n"
+            "        return v + 1\n"
+            "    return helper(n)\n"
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
+            f.write(sample)
+            src_path = f.name
+        try:
+            chunks = get_function_chunks(src_path)
+            names = [c.name for c in chunks]
+            self.assertIn("compute", names)
+            self.assertIn("outer", names)
+            self.assertNotIn("inner", names)
+            self.assertNotIn("helper", names)
+
+            captured = {}
+
+            def _fake_gen(func_code, func_name, context_notes="", llm_call_tracker=None, task_tier="strong", file_context="", parent_name=""):
+                captured[func_name] = {
+                    "file_context": file_context,
+                    "parent_name": parent_name,
+                }
+                return "def test_ok():\n    assert True\n"
+
+            with patch("src.agents.test_generation.generate_tests_for_function", side_effect=_fake_gen):
+                gen = generate_test_suite_for_file(src_path)
+            self.assertEqual(gen["status"], "GENERATED")
+            self.assertIn("import math", captured["compute"]["file_context"])
+            self.assertIn("class Calc:", captured["compute"]["file_context"])
+            self.assertEqual(captured["compute"]["parent_name"], "Calc")
+        finally:
+            os.unlink(src_path)
+
 
 class TestAnalyzeEndpointIntegration(unittest.TestCase):
     def setUp(self):

@@ -320,3 +320,30 @@ def test_materialize_workspace_skips_star_import_for_indirect_module_name_variab
     )
     assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
     assert "2 passed" in proc.stdout
+
+
+def test_materialize_workspace_auto_imports_pytest_when_missing(tmp_path: Path):
+    src = tmp_path / "div_mod.py"
+    src.write_text("def divide(a, b):\n    return a / b\n", encoding="utf-8")
+
+    spec = SandboxSpec(
+        source_filepath=str(src),
+        test_code=(
+            "def test_divide_by_zero():\n"
+            "    with pytest.raises(ZeroDivisionError):\n"
+            "        divide(1, 0)\n"
+        ),
+    )
+    ws = tmp_path / "ws_pytest_auto"
+    ws.mkdir()
+    test_filename, _ = _materialize_sandbox_workspace(str(ws), spec)
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", test_filename, "-v"],
+        cwd=str(ws),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    assert "1 passed" in proc.stdout

@@ -427,6 +427,18 @@ def generate_tests_node(state: PipelineState) -> dict:
             refinable = list(prev_analysis.get("refinable_functions") or [])
 
             print(f"[generate_tests_node] attempt {new_attempt}: refining {len(refinable)} broken test(s)")
+            import inspect
+
+            _ref_se = getattr(test_generation.refine_failing_tests, "side_effect", None)
+            _ref_fn = _ref_se if callable(_ref_se) else test_generation.refine_failing_tests
+            try:
+                _ref_params = inspect.signature(_ref_fn).parameters
+                _ref_takes_fp = "filepath" in _ref_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in _ref_params.values()
+                )
+            except Exception:
+                _ref_takes_fp = False
+
             for func_name in refinable:
                 failing_code = per_function.get(func_name, "")
                 sres = prev_sandbox_per_func.get(func_name, {})
@@ -438,14 +450,17 @@ def generate_tests_node(state: PipelineState) -> dict:
                     str(sres.get("stdout") or "").strip()[-1200:],
                 ]
                 tb = "\n".join(p for p in tb_parts if p) or "Test setup/syntax failure"
-                refined = test_generation.refine_failing_tests(
-                    func_code=function_code.get(func_name, ""),
-                    func_name=func_name,
-                    failing_test_code=failing_code,
-                    error_traceback=tb,
-                    llm_call_tracker=tracker,
-                    context_notes=state.get("context_prefix", ""),
-                )
+                refine_kwargs: dict[str, Any] = {
+                    "func_code": function_code.get(func_name, ""),
+                    "func_name": func_name,
+                    "failing_test_code": failing_code,
+                    "error_traceback": tb,
+                    "llm_call_tracker": tracker,
+                    "context_notes": state.get("context_prefix", ""),
+                }
+                if _ref_takes_fp:
+                    refine_kwargs["filepath"] = filepath
+                refined = test_generation.refine_failing_tests(**refine_kwargs)
                 is_valid, err_msg = test_generation.validate_generated_test_code(refined)
                 per_function[func_name] = refined
                 if not is_valid:
@@ -946,10 +961,13 @@ def _emit_node_completion(
                 metadata=meta,
             ))
         else:
+            sb_summary = f"Sandbox {sb_status} (orig={orig.get('status', 'N/A')}, patched={patched.get('status', 'N/A')})"
+            if sb_status in ("failed", "unavailable") and sb_reason:
+                sb_summary = f"{sb_summary} — {str(sb_reason)[:120]}"
             emitter(_make_node_event(
                 "node_finished", run_id=run_id, job_id=job_id, tenant_id=tenant_id, file=file,
                 node="sandbox", duration_ms=duration_ms,
-                summary=f"Sandbox {sb_status} (orig={orig.get('status', 'N/A')}, patched={patched.get('status', 'N/A')})",
+                summary=sb_summary,
                 metadata=meta,
             ))
         return
@@ -959,10 +977,14 @@ def _emit_node_completion(
         classification = ta.get("classification") or ta.get("verdict") or "unknown"
         fix_status = out.get("fix_status", "no_fix_proposed")
         sb_status = out.get("sandbox_status", "skipped")
+        sb_reason = str(out.get("sandbox_reason") or "").strip()
+        an_summary = f"{classification} (fix={fix_status})"
+        if sb_reason and sb_status not in ("verified", "skipped"):
+            an_summary = f"{an_summary}: {sb_reason[:140]}"
         emitter(_make_node_event(
             "node_finished", run_id=run_id, job_id=job_id, tenant_id=tenant_id, file=file,
             node="analyze_results", duration_ms=duration_ms,
-            summary=f"{classification} (fix={fix_status})",
+            summary=an_summary,
             metadata={
                 "classification": classification,
                 "fix_status": fix_status,

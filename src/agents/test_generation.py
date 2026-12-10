@@ -442,12 +442,24 @@ _CG_ISOLATED_IMPORT_HELPER = """def _cg_import_isolated(_mod_name):
         _st.enter_context(_pt("pickle.load", return_value=_df))
         _st.enter_context(_pt("pickle.dump", return_value=None))
         _st.enter_context(_pt("gzip.open", _mo(read_data=b"{}")))
-        try:
-            import pandas as _pd  # noqa: F401
-            _st.enter_context(_pt("pandas.read_csv", return_value=_df))
-            _st.enter_context(_pt("pandas.DataFrame", return_value=_df))
-        except Exception:
-            pass
+        for _mod_p, _patches in (
+            ("pandas", (("pandas.read_csv", _df), ("pandas.DataFrame", _df))),
+            ("joblib", (("joblib.load", _df), ("joblib.dump", None))),
+            (
+                "sklearn",
+                (
+                    ("sklearn.feature_extraction.text.CountVectorizer", _MM(return_value=_df)),
+                    ("sklearn.feature_extraction.text.TfidfVectorizer", _MM(return_value=_df)),
+                    ("sklearn.metrics.pairwise.cosine_similarity", _MM(return_value=_df)),
+                ),
+            ),
+        ):
+            try:
+                _il.import_module(_mod_p)
+                for _target, _val in _patches:
+                    _st.enter_context(_pt(_target, return_value=_val) if _val is _df or _val is None else _pt(_target, _val))
+            except Exception:
+                pass
         _sys.modules.pop(_mod_name, None)
         return _il.import_module(_mod_name)
 """
@@ -456,11 +468,24 @@ _CG_ISOLATED_IMPORT_HELPER = """def _cg_import_isolated(_mod_name):
 def _needs_top_level_io_wrapper(test_code: str, error_traceback: str, filepath: str) -> bool:
     if not filepath or not os.path.isfile(filepath) or not _has_top_level_side_effects(filepath):
         return False
-    if "import_module" not in test_code or "_cg_import_isolated" in test_code:
+    if "_cg_import_isolated" in test_code:
         return False
     tb = error_traceback or ""
+    tb_lower = tb.lower()
+    src_base = os.path.basename(filepath)
+    is_mod_import_err = "import_module" in test_code or (f"{src_base}:" in tb and "in <module>" in tb)
+    if not is_mod_import_err:
+        return False
+    is_mock_downstream_err = (
+        ("MagicMock" in test_code or "patch" in test_code)
+        and f"{src_base}:" in tb
+        and "in <module>" in tb
+        and any(k in tb for k in ("ValueError:", "TypeError:", "AttributeError:", "KeyError:"))
+    )
     is_io_err = (
         ("PicklingError" in tb and "MagicMock" in tb)
+        or (("UnpicklingError" in tb or "EOFError" in tb) and f"{src_base}:" in tb)
+        or is_mock_downstream_err
         or bool(
             re.search(
                 r"FileNotFoundError:.*?\.(?:pkl|pickle|joblib|csv|tsv|parquet|feather|h5|hdf5|pt|pth|onnx|safetensors|npy|npz|db|sqlite|sqlite3|gz)['\"]",
@@ -472,18 +497,24 @@ def _needs_top_level_io_wrapper(test_code: str, error_traceback: str, filepath: 
     if not is_io_err:
         return False
     return (
-        "sys.modules['os']" in test_code
+        "import_module" not in test_code
+        or is_mock_downstream_err
+        or "sys.modules['os']" in test_code
         or 'sys.modules["os"]' in test_code
         or "builtins.open" not in test_code
         or ("PicklingError" in tb and "pickle.dump" not in test_code)
-        or (".csv" in tb.lower() and "read_csv" not in test_code)
+        or (".csv" in tb_lower and "read_csv" not in test_code)
+        or ((".pkl" in tb_lower or ".pickle" in tb_lower) and "pickle.load" not in test_code)
+        or (".gz" in tb_lower and "gzip.open" not in test_code)
+        or (".joblib" in tb_lower and "joblib.load" not in test_code)
+        or (("UnpicklingError" in tb or "EOFError" in tb) and "pickle.load" not in test_code)
     )
 
 
-def _wrap_top_level_import_io_mocks(test_code: str) -> str:
+def _wrap_top_level_import_io_mocks(test_code: str, source_stem: str = "") -> str:
     """
-    Rewrites fragile importlib.import_module(...) + unsafe sys.modules['os'/'pickle'/'gzip']
-    assignments into scoped ExitStack patches around import time when refining side-effecting scripts.
+    Rewrites fragile importlib.import_module(...), top-level module imports, and unsafe
+    sys.modules['os'/'pickle'/'gzip'] assignments into scoped ExitStack patches during import.
     """
     cleaned = re.sub(
         r"^([ \t]*)sys\.modules\[(['\"])(?:os|pickle|gzip)\2\]\s*=.*$",
@@ -491,8 +522,25 @@ def _wrap_top_level_import_io_mocks(test_code: str) -> str:
         test_code,
         flags=re.MULTILINE,
     )
-    cleaned = re.sub(r"\bimportlib\.import_module\(", "_cg_import_isolated(", cleaned)
-    wrapped = f"{_CG_ISOLATED_IMPORT_HELPER}\n{cleaned}"
+    if "import_module" in cleaned:
+        cleaned = re.sub(r"\bimportlib\.import_module\(", "_cg_import_isolated(", cleaned)
+        wrapped = f"{_CG_ISOLATED_IMPORT_HELPER}\n{cleaned}"
+    elif source_stem and source_stem.isidentifier():
+        cleaned = re.sub(
+            rf"^[ \t]*(?:from[ \t]+{re.escape(source_stem)}[ \t]+import[ \t]+.*|import[ \t]+{re.escape(source_stem)}(?:[ \t]+as[ \t]+\w+)?)[ \t]*$",
+            "",
+            cleaned,
+            flags=re.MULTILINE,
+        )
+        bind_block = (
+            f"_cg_mod = _cg_import_isolated({source_stem!r})\n"
+            f"import sys as _cg_sys\n"
+            f"_cg_sys.modules.setdefault({source_stem!r}, _cg_mod)\n"
+            f"globals().update({{k: v for k, v in vars(_cg_mod).items() if not k.startswith('__')}})\n"
+        )
+        wrapped = f"{_CG_ISOLATED_IMPORT_HELPER}\n{bind_block}\n{cleaned}"
+    else:
+        return test_code
     ok, _ = validate_generated_test_code(wrapped)
     return wrapped if ok else test_code
 
@@ -582,8 +630,9 @@ Return ONLY valid Python test code, no explanation text."""
         cleaned = _clean_code_output(refined)
         is_valid, _ = validate_generated_test_code(cleaned)
         if is_valid:
+            src_stem = os.path.splitext(os.path.basename(filepath))[0] if filepath else ""
             if _needs_top_level_io_wrapper(cleaned, error_traceback, filepath):
-                return _wrap_top_level_import_io_mocks(cleaned)
+                return _wrap_top_level_import_io_mocks(cleaned, source_stem=src_stem)
             return cleaned
     except LLMUnavailableError as err:
         gateway.record_fallback("test_generation_refine", str(err), err.category)
@@ -594,7 +643,8 @@ Return ONLY valid Python test code, no explanation text."""
     if func_name == "__module__" and func_code:
         return deterministic_test_generation_fallback(func_code, "__module__", filepath=filepath)
     if _needs_top_level_io_wrapper(failing_test_code, error_traceback, filepath):
-        return _wrap_top_level_import_io_mocks(failing_test_code)
+        src_stem = os.path.splitext(os.path.basename(filepath))[0] if filepath else ""
+        return _wrap_top_level_import_io_mocks(failing_test_code, source_stem=src_stem)
     return failing_test_code
 
 
@@ -725,14 +775,19 @@ def classify_sandbox_failure(
             or (".gz" in asset_lower and "gzip.open" not in test_code)
             or (".joblib" in asset_lower and ("builtins.open" not in test_code or "joblib.load" not in test_code))
         )
-        if has_side_effects_source and test_lacks_io_mock and ("import_module" in test_code or f"import {source_stem}" in test_code):
+        mod_import_trigger = (
+            "import_module" in test_code
+            or f"import {source_stem}" in test_code
+            or (f"{source_basename}:" in combined and "in <module>" in combined)
+        )
+        if has_side_effects_source and test_lacks_io_mock and mod_import_trigger:
             return {
                 "classification": "test_code_error",
                 "refinable": True,
                 "missing_module": missing_asset,
                 "reason": (
                     f"Generated test imported `{source_stem}` without mocking top-level load of '{missing_asset}' "
-                    "(patch pandas.read_csv / pickle.load / pickle.dump / builtins.open before importlib.import_module)."
+                    "(patch pandas.read_csv / gzip.open / pickle.load / pickle.dump / builtins.open before importlib.import_module)."
                 ),
             }
         return {
@@ -745,14 +800,39 @@ def classify_sandbox_failure(
             ),
         }
 
-    # Unmocked pickle.dump receiving a MagicMock from mocked read_csv/data loaders is a test setup issue
-    if "PicklingError" in combined and "MagicMock" in combined:
+    # Unmocked pickle.dump receiving a MagicMock or unmocked pickle.load on mock stream during import
+    if ("PicklingError" in combined and "MagicMock" in combined) or (
+        ("UnpicklingError" in combined or "EOFError" in combined)
+        and f"{source_basename}:" in combined
+        and "in <module>" in combined
+        and os.path.isfile(source_filepath)
+        and _has_top_level_side_effects(source_filepath)
+        and "pickle.load" not in test_code
+    ):
         return {
             "classification": "test_code_error",
             "refinable": True,
             "reason": (
-                "Generated test injected a MagicMock that reached an unmocked pickle/serialization call; "
-                "patch `pickle.dump` / `builtins.open` alongside `pandas.read_csv` before importing the module."
+                "Generated test injected a MagicMock or unmocked stream into top-level pickle serialization/deserialization; "
+                "patch `pickle.load` / `pickle.dump` / `builtins.open` alongside `pandas.read_csv` before importing the module."
+            ),
+        }
+
+    # Mocked data loaders feeding unmocked downstream constructors/vectorizers during module import
+    if (
+        ("MagicMock" in test_code or "patch" in test_code)
+        and f"{source_basename}:" in combined
+        and "in <module>" in combined
+        and os.path.isfile(source_filepath)
+        and _has_top_level_side_effects(source_filepath)
+        and any(k in combined for k in ("ValueError:", "TypeError:", "AttributeError:", "KeyError:"))
+    ):
+        return {
+            "classification": "test_code_error",
+            "refinable": True,
+            "reason": (
+                "Generated test partially mocked top-level module imports causing downstream constructor/vectorizer error; "
+                "isolate top-level script import mocks cleanly."
             ),
         }
 

@@ -192,6 +192,18 @@ def _materialize_sandbox_workspace(tmpdir: str, spec: SandboxSpec) -> tuple[str,
                     f"if {_sub!r} not in sys.modules and importlib.util.find_spec({_root!r}) is None:\n"
                     f"    sys.modules[{_sub!r}] = _CGDummyUI({_sub!r})\n"
                 )
+        if re.search(r"(?:^|\n)\s*(?:import|from)\s+dotenv\b", _ui_src_txt):
+            header += (
+                "if 'dotenv' not in sys.modules and importlib.util.find_spec('dotenv') is None:\n"
+                "    _cg_dotenv = types.ModuleType('dotenv')\n"
+                "    _cg_dotenv.load_dotenv = lambda *a, **kw: False\n"
+                "    _cg_dotenv.find_dotenv = lambda *a, **kw: ''\n"
+                "    _cg_dotenv.dotenv_values = lambda *a, **kw: {}\n"
+                "    _cg_dotenv.set_key = lambda *a, **kw: (True, '', '')\n"
+                "    _cg_dotenv.get_key = lambda *a, **kw: None\n"
+                "    _cg_dotenv.unset_key = lambda *a, **kw: (True, '')\n"
+                "    sys.modules['dotenv'] = _cg_dotenv\n"
+            )
     if (
         "pytest." in spec.test_code
         and "import pytest" not in spec.test_code

@@ -476,3 +476,44 @@ def test_deterministic_fallback_does_not_import_target_module_with_side_effects(
     )
     assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
     assert "2 passed" in proc.stdout
+
+
+def test_materialize_workspace_shims_missing_dotenv_loader(tmp_path: Path):
+    src = tmp_path / "env_app.py"
+    src.write_text(
+        "from dotenv import load_dotenv, find_dotenv\n"
+        "loaded = load_dotenv(find_dotenv())\n"
+        "def ping(x):\n"
+        "    return f'ok:{x}'\n",
+        encoding="utf-8",
+    )
+
+    ws = tmp_path / "ws_dotenv"
+    ws.mkdir()
+    test_filename, _ = _materialize_sandbox_workspace(
+        str(ws),
+        SandboxSpec(source_filepath=str(src), test_code="def test_ping():\n    assert ping(1) == 'ok:1'\n"),
+    )
+    materialized = (ws / test_filename).read_text(encoding="utf-8")
+    assert "_cg_dotenv" in materialized
+    assert "sys.modules['dotenv'] = _cg_dotenv" in materialized
+
+    # Append find_spec override to conftest.py so pytest simulates dotenv being absent from container
+    conftest = ws / "conftest.py"
+    conftest.write_text(
+        conftest.read_text(encoding="utf-8")
+        + "\nimport importlib.util\n"
+        + "sys.modules.pop('dotenv', None)\n"
+        + "_orig_find_spec = importlib.util.find_spec\n"
+        + "importlib.util.find_spec = lambda name, *a, **kw: None if name == 'dotenv' else _orig_find_spec(name, *a, **kw)\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", test_filename, "-v"],
+        cwd=str(ws),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    assert "1 passed" in proc.stdout

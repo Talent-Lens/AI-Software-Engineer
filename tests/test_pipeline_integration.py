@@ -502,6 +502,51 @@ class TestClassificationTableAndRepairLoops(unittest.TestCase):
                 )
             self.assertIn("Deterministic fallback test", mod_refined)
 
+            # 4. FileNotFoundError on .gz when builtins.open WAS mocked still refines & isolates gzip.open
+            gz_test = (
+                "import importlib, sys\n"
+                "from unittest.mock import MagicMock, patch\n"
+                "def test_gz():\n"
+                "    with patch('builtins.open', MagicMock()), patch('pickle.load', return_value={}):\n"
+                "        sys.modules.pop('app_sample', None)\n"
+                "        mod = importlib.import_module('app_sample')\n"
+                "        assert mod.fetch_poster_and_url(3) == (['p/3'], 'u/3')\n"
+            )
+            gz_tb = "app_sample.py:3: in <module>\nFileNotFoundError: [Errno 2] No such file or directory: 'similarity.pkl.gz'"
+            cls_gz = classify_sandbox_failure(
+                "fetch_poster_and_url",
+                app_path,
+                gz_test,
+                {"status": "FAILED", "exit_code": 1, "passed_count": 0, "failed_count": 1, "executed_in_container": True, "error_traceback": gz_tb},
+            )
+            self.assertEqual(cls_gz["classification"], "test_code_error")
+            with patch("src.agents.test_generation._invoke_test_llm", side_effect=RuntimeError("rate limit")):
+                refined_gz = refine_failing_tests("def fetch_poster_and_url(movie_id): ...", "fetch_poster_and_url", gz_test, gz_tb, filepath=app_path)
+            gz_path = os.path.join(tmpdir, "test_gz_sample.py")
+            with open(gz_path, "w", encoding="utf-8") as fh:
+                fh.write(refined_gz)
+            proc_gz = subprocess.run([sys.executable, "-m", "pytest", gz_path, "-v"], cwd=tmpdir, capture_output=True, text=True, timeout=20)
+            self.assertEqual(proc_gz.returncode, 0, proc_gz.stdout + "\n" + proc_gz.stderr)
+            self.assertIn("1 passed", proc_gz.stdout)
+
+            # 5. Bare test without importlib.import_module crashing at `<module>` load rescues cleanly too
+            bare_test = "def test_bare():\n    assert fetch_poster_and_url(5) == (['p/5'], 'u/5')\n"
+            cls_bare = classify_sandbox_failure(
+                "fetch_poster_and_url",
+                app_path,
+                bare_test,
+                {"status": "ERROR", "exit_code": 2, "passed_count": 0, "failed_count": 0, "executed_in_container": True, "error_traceback": pkl_tb},
+            )
+            self.assertEqual(cls_bare["classification"], "test_code_error")
+            with patch("src.agents.test_generation._invoke_test_llm", side_effect=RuntimeError("rate limit")):
+                refined_bare = refine_failing_tests("def fetch_poster_and_url(movie_id): ...", "fetch_poster_and_url", bare_test, pkl_tb, filepath=app_path)
+            bare_path = os.path.join(tmpdir, "test_bare_sample.py")
+            with open(bare_path, "w", encoding="utf-8") as fh:
+                fh.write(refined_bare)
+            proc_bare = subprocess.run([sys.executable, "-m", "pytest", bare_path, "-v"], cwd=tmpdir, capture_output=True, text=True, timeout=20)
+            self.assertEqual(proc_bare.returncode, 0, proc_bare.stdout + "\n" + proc_bare.stderr)
+            self.assertIn("1 passed", proc_bare.stdout)
+
     @patch("graph.analyze_and_explain")
     @patch("src.agents.test_generation.execute_tests_in_sandbox")
     @patch("src.agents.test_generation.generate_tests_for_function")

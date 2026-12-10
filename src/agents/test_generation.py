@@ -397,8 +397,9 @@ Important constraints:
 - The test runs inside an isolated sandbox container where `{filename}` exists next to the test file, but external `.pkl`/`.csv` datasets or third-party GUI frameworks may not exist.
 - Read `{filename}` source for `ast.parse` / `compile` checks BEFORE entering `unittest.mock.patch('builtins.open', ...)`, or scope file I/O patches narrowly so source file reads are never overwritten by mocks. NEVER overwrite `sys.modules['os']`.
 - Include `import {module_name}` inside the test functions (not top-level unguarded `import {module_name}`), and ALWAYS call `sys.modules.pop({module_name!r}, None)` right before calling `importlib.import_module({module_name!r})` (passing the literal string {module_name!r}) inside each test that expects top-level statements to run under fresh mocks.
-- When testing `f_out.writelines(f_in)`, set `mock_f_in.__iter__.return_value = [b'row1\n']` so iterating `mock_f_in` yields lines cleanly.
-- Verify syntax/AST compilation (`ast.parse` and `compile` without fragile AST node count assertions like `len(with_nodes) == ...`), safe sandboxed import under mocked I/O/missing libraries, and observable module attributes or `.called` checks rather than fragile exact call counts (`assert_called_once`) or exact call args (`assert_called_with`).
+- Verify ONLY `ast.parse(src)` and `compile(src, filename, 'exec')` in syntax checks — NEVER call `exec(code, ...)` directly on unmocked compiled script code (that runs top-level file I/O without mocks and crashes with `FileNotFoundError`).
+- Prefer `tmp_path` + `monkeypatch.chdir(tmp_path)` (creating small dummy input files like `(tmp_path / 'input.pkl').write_bytes(b'x')`, then `sys.modules.pop({module_name!r}, None); importlib.import_module({module_name!r})`, and asserting output file existence) OR assert mock calls on `mock_f_out.__enter__.return_value.writelines` — NEVER assert `mock_f_in.__iter__.called` when `f_out` is a `MagicMock`.
+- Verify safe sandboxed import and observable module behavior/attributes rather than fragile exact call counts (`assert_called_once`), exact call args (`assert_called_with`), or AST node counts.
 - Keep tests SHORT: write at most 3 small test_* functions (<= 45 lines total, zero docstrings) so output never truncates.
 - Return only valid Python pytest code (`def test_...` functions), no explanation text."""
 
@@ -465,7 +466,11 @@ _CG_ISOLATED_IMPORT_HELPER = """def _cg_import_isolated(_mod_name):
 """
 
 
-def _needs_top_level_io_wrapper(test_code: str, error_traceback: str, filepath: str) -> bool:
+def _needs_top_level_io_wrapper(
+    test_code: str, error_traceback: str, filepath: str, func_name: str = ""
+) -> bool:
+    if func_name == "__module__":
+        return False
     if not filepath or not os.path.isfile(filepath) or not _has_top_level_side_effects(filepath):
         return False
     if "_cg_import_isolated" in test_code:
@@ -579,7 +584,7 @@ def refine_failing_tests(
         io_extra = " NOTE: A MagicMock reached unmocked `pickle.dump`; patch `pickle.dump` and `builtins.open` alongside `pandas.read_csv`."
 
     module_hint = (
-        "\n- This target is a top-level script module (`__module__`): pop it from `sys.modules` before `importlib.import_module(...)` inside each test, read source files BEFORE patching `builtins.open`, set `mock_f_in.__iter__.return_value = [b'x']` when testing `writelines(f_in)`, NEVER assign `sys.modules['os']`, and keep <= 45 lines (<= 3 tests, zero docstrings) so output never truncates."
+        "\n- This target is a top-level script module (`__module__`): pop it from `sys.modules` before `importlib.import_module(...)` inside each test, verify syntax ONLY via `ast.parse` + `compile` (NEVER call `exec(...)` directly on unmocked script code), prefer `tmp_path` + `monkeypatch.chdir(tmp_path)` with tiny dummy input files or assert `.writelines` on `mock_f_out.__enter__.return_value`, NEVER assert `mock_f_in.__iter__.called`, NEVER assign `sys.modules['os']`, and keep <= 45 lines (<= 3 tests, zero docstrings)."
         if func_name == "__module__"
         else (
             f"\n- `{os.path.basename(filepath)}` executes top-level data/UI statements on import: patch ALL of `builtins.open` (`mock_open(read_data=b'{{}}')`), `gzip.open`, `pandas.read_csv`, `pickle.load` (returning `MagicMock()`), `pickle.dump`, `joblib.dump`, and `requests.get` BEFORE importing `{os.path.splitext(os.path.basename(filepath))[0]}` via `sys.modules.pop(..., None); mod = importlib.import_module(...)`, set synthetic module globals if needed, and call `mod.{func_name}(...)`.{io_extra}"
@@ -630,8 +635,14 @@ Return ONLY valid Python test code, no explanation text."""
         cleaned = _clean_code_output(refined)
         is_valid, _ = validate_generated_test_code(cleaned)
         if is_valid:
+            if func_name == "__module__":
+                still_repeats_exec = "exec(" in cleaned and "FileNotFoundError" in (error_traceback or "")
+                still_repeats_iter_mock = ".__iter__.called" in cleaned and ".__iter__.called" in (error_traceback or "")
+                if (cleaned.strip() == failing_test_code.strip() or still_repeats_exec or still_repeats_iter_mock) and func_code:
+                    return deterministic_test_generation_fallback(func_code, "__module__", filepath=filepath)
+                return cleaned
             src_stem = os.path.splitext(os.path.basename(filepath))[0] if filepath else ""
-            if _needs_top_level_io_wrapper(cleaned, error_traceback, filepath):
+            if _needs_top_level_io_wrapper(cleaned, error_traceback, filepath, func_name=func_name):
                 return _wrap_top_level_import_io_mocks(cleaned, source_stem=src_stem)
             return cleaned
     except LLMUnavailableError as err:
@@ -642,7 +653,7 @@ Return ONLY valid Python test code, no explanation text."""
 
     if func_name == "__module__" and func_code:
         return deterministic_test_generation_fallback(func_code, "__module__", filepath=filepath)
-    if _needs_top_level_io_wrapper(failing_test_code, error_traceback, filepath):
+    if _needs_top_level_io_wrapper(failing_test_code, error_traceback, filepath, func_name=func_name):
         src_stem = os.path.splitext(os.path.basename(filepath))[0] if filepath else ""
         return _wrap_top_level_import_io_mocks(failing_test_code, source_stem=src_stem)
     return failing_test_code

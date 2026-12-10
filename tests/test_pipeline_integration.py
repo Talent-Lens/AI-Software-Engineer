@@ -547,6 +547,47 @@ class TestClassificationTableAndRepairLoops(unittest.TestCase):
             self.assertEqual(proc_bare.returncode, 0, proc_bare.stdout + "\n" + proc_bare.stderr)
             self.assertIn("1 passed", proc_bare.stdout)
 
+            # 6. __module__ script tests preserve explicit mocks without _cg_import_isolated hijacking
+            compress_path = os.path.join(tmpdir, "compress_sample.py")
+            with open(compress_path, "w", encoding="utf-8") as fh:
+                fh.write("import gzip\nwith open('similarity.pkl', 'rb') as f_in:\n    with gzip.open('similarity.pkl.gz', 'wb') as f_out:\n        f_out.writelines(f_in)\n")
+            good_mod_test = (
+                "import ast, importlib, sys\n"
+                "def test_comp(tmp_path, monkeypatch):\n"
+                "    (tmp_path / 'similarity.pkl').write_bytes(b'abc')\n"
+                "    monkeypatch.chdir(tmp_path)\n"
+                "    sys.modules.pop('compress_sample', None)\n"
+                "    importlib.import_module('compress_sample')\n"
+                "    assert (tmp_path / 'similarity.pkl.gz').exists()\n"
+            )
+            with patch("src.agents.test_generation._invoke_test_llm", return_value=good_mod_test):
+                kept = refine_failing_tests(
+                    open(compress_path, encoding="utf-8").read(),
+                    "__module__",
+                    "def test_old(): assert False\n",
+                    "FileNotFoundError: 'similarity.pkl'\nAssertionError: mock_f_in.__iter__.called",
+                    filepath=compress_path,
+                )
+            self.assertNotIn("_cg_import_isolated", kept)
+            comp_test_path = os.path.join(tmpdir, "test_compress_sample.py")
+            with open(comp_test_path, "w", encoding="utf-8") as fh:
+                fh.write(kept)
+            proc_comp = subprocess.run([sys.executable, "-m", "pytest", comp_test_path, "-v"], cwd=tmpdir, capture_output=True, text=True, timeout=20)
+            self.assertEqual(proc_comp.returncode, 0, proc_comp.stdout + "\n" + proc_comp.stderr)
+            self.assertIn("1 passed", proc_comp.stdout)
+
+            # 7. __module__ refinement still repeating unmocked exec() / .__iter__.called falls back cleanly
+            repeated_bad = "def test_bad():\n    exec(compile('pass', 'compress_sample.py', 'exec'), {})\n    assert mock_f_in.__iter__.called\n"
+            with patch("src.agents.test_generation._invoke_test_llm", return_value=repeated_bad):
+                fb = refine_failing_tests(
+                    open(compress_path, encoding="utf-8").read(),
+                    "__module__",
+                    "def test_prev(): assert False\n",
+                    "FileNotFoundError: 'similarity.pkl'\nAssertionError: assert False\n + where False = mock.__iter__.called",
+                    filepath=compress_path,
+                )
+            self.assertIn("Deterministic fallback test", fb)
+
     @patch("graph.analyze_and_explain")
     @patch("src.agents.test_generation.execute_tests_in_sandbox")
     @patch("src.agents.test_generation.generate_tests_for_function")

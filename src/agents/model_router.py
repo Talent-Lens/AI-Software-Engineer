@@ -185,13 +185,13 @@ class ModelProviderChain:
         if preferred_model:
             pref = preferred_model.lower()
             if "gemini" in pref and gemini_key:
-                chain.append(("gemini", "gemini-3.7-flash"))
-                chain.append(("gemini", "gemini-3.5-flash"))
+                chain.append(("gemini", "gemini-3-flash-preview"))
+                chain.append(("gemini", "gemini-flash-lite-latest"))
             elif "deepseek" in pref or "reason" in pref or "r1" in pref:
                 if groq_key:
                     chain.append(("groq", "openai/gpt-oss-120b"))
                 elif gemini_key:
-                    chain.append(("gemini", "gemini-3.7-flash"))
+                    chain.append(("gemini", "gemini-3-flash-preview"))
                 chain.append(("ollama", "llama3.1:8b"))
             elif "qwen" in pref or "coder" in pref:
                 if groq_key:
@@ -216,8 +216,8 @@ class ModelProviderChain:
                 chain.append(("groq", "qwen/qwen3.8-27b"))
 
         if gemini_key:
-            chain.append(("gemini", "gemini-3.7-flash"))
-            chain.append(("gemini", "gemini-3.5-flash"))
+            chain.append(("gemini", "gemini-3-flash-preview"))
+            chain.append(("gemini", "gemini-flash-lite-latest"))
 
         # 3. Local offline Ollama fallbacks (fastest first)
         chain.append(("ollama", "llama3.2:1b"))
@@ -318,7 +318,7 @@ class ModelProviderChain:
             return None, model, "Gemini: GEMINI_API_KEY is empty or missing"
 
         norm_model = model.replace("models/", "")
-        candidate_models = ["gemini-3.7-flash", "gemini-3.5-flash", "gemini-flash-latest", "gemini-2.5-pro"]
+        candidate_models = ["gemini-3-flash-preview", "gemini-flash-lite-latest", "gemini-flash-latest"]
         if norm_model not in candidate_models:
             candidate_models.insert(0, norm_model)
 

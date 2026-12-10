@@ -583,7 +583,7 @@ class LLMReviewVerifier:
 
     def _call_groq_api(self, user_prompt: str) -> str | None:
         """Invokes Groq Cloud chat completions API using unified rate-limit-aware client (fast tier)."""
-        from src.agents.llm_client import call_groq_chat_with_meta
+        from src.agents.llm_client import call_groq_chat_with_meta, get_default_groq_retry_wait_budget
 
         content, model_used = call_groq_chat_with_meta(
             messages=[
@@ -595,11 +595,32 @@ class LLMReviewVerifier:
             temperature=0.1,
             json_mode=True,
             timeout=self.groq_timeout,
+            max_wait_seconds=get_default_groq_retry_wait_budget(10.0),
             task_tier="fast",
         )
         if content and model_used:
             self.last_model = model_used
             self.last_provider = "groq"
+        return content
+
+    def _call_gemini_api(self, user_prompt: str) -> str | None:
+        """Invokes Gemini generateContent API as fallback when Groq is unavailable."""
+        from src.agents.llm_client import call_gemini_chat_with_meta
+
+        content, model_used = call_gemini_chat_with_meta(
+            messages=[
+                {"role": "system", "content": REVIEW_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            requested_max_tokens=1500,
+            temperature=0.1,
+            json_mode=True,
+            timeout=max(float(self.groq_timeout), 15.0),
+            task_tier="fast",
+        )
+        if content and model_used:
+            self.last_model = model_used
+            self.last_provider = "gemini"
         return content
 
     def _call_ollama_api_sync(self, user_prompt: str) -> str | None:
@@ -708,12 +729,27 @@ class LLMReviewVerifier:
                 parsed = self._parse_llm_json(res)
                 if parsed:
                     used_model = self.last_model or self.DEFAULT_GROQ_MODEL
+                    gateway._record_success("groq")
                     parsed["_review_provider"] = "groq"
                     parsed["_review_model"] = used_model
                     logger.info("Semantic review verified via Groq model=%s.", used_model)
                     return parsed
 
-        # 2. Fallback: Ollama local API
+        # 2. Cloud fallback: Gemini API
+        gemini_key = (os.getenv("GEMINI_API_KEY") or "").strip().strip("'\"")
+        if gemini_key and (not ollama_mocked or ollama_returned_none) and gateway._can_attempt("gemini"):
+            res = self._call_gemini_api(user_prompt)
+            if res:
+                parsed = self._parse_llm_json(res)
+                if parsed:
+                    used_model = self.last_model or "gemini-flash-lite-latest"
+                    gateway._record_success("gemini")
+                    parsed["_review_provider"] = "gemini"
+                    parsed["_review_model"] = used_model
+                    logger.info("Semantic review verified via Gemini fallback model=%s.", used_model)
+                    return parsed
+
+        # 3. Fallback: Ollama local API
         if not ollama_mocked and gateway._can_attempt("ollama"):
             res = self._call_ollama_api(user_prompt)
             if res:

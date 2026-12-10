@@ -30,7 +30,7 @@ import {
 } from 'lucide-react';
 import { CodeFile, PipelineExecutionState } from '../types';
 import { analyzeCodeFile } from '../utils/codeAnalyzer';
-import { getSandboxDisplayInfo, formatContainerRunSummary } from '../utils/sandboxDisplay';
+import { getSandboxDisplayInfo, formatContainerRunSummary, formatPatchedContainerSummary } from '../utils/sandboxDisplay';
 
 interface SimpleUserWizardProps {
   selectedFile?: CodeFile;
@@ -1267,10 +1267,7 @@ if st.button("Predict"):
                       (() => {
                         const sandboxInfo = getSandboxDisplayInfo(fileItem);
                         const origText = formatContainerRunSummary(fileItem.sandboxResultsOriginal || fileItem.sandboxResults);
-                        const patchText =
-                          fileItem.patchStatus === 'applied'
-                            ? formatContainerRunSummary(fileItem.sandboxResultsPatched)
-                            : `Skipped (${fileItem.patchStatus || 'no_fix_proposed'})`;
+                        const patchText = formatPatchedContainerSummary(fileItem);
                         return `Pytest Docker Sandbox for ${fileItem.name} [${sandboxInfo.fixStatusLabel} | Repair attempt ${fileItem.repairAttempts ?? 0} of 2]: Original=${origText}; Patched=${patchText}. ${sandboxInfo.detailText}`;
                       })()
                     ) : (

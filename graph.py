@@ -279,6 +279,14 @@ def detect_node(state: PipelineState) -> dict:
             _cleanup_temp_patch_dir(temp_dir)
             temp_dir = None
 
+        det_mode = result.get("mode") or details.get("mode") or "llm"
+        det_provider = details.get("llm_provider") or ("static" if det_mode == "deterministic_fallback" else "unknown")
+        det_model = details.get("llm_model") or "none"
+        print(
+            f"[detect_node] patch_status={patch_status} mode={det_mode} "
+            f"provider={det_provider} model={det_model} file={filepath}"
+        )
+
         prompt_len = len(filepath) * 4
         comp_len = len(str(result)) // 3
         span.record_tokens(prompt_tokens=max(prompt_len, 100), completion_tokens=max(comp_len, 50), model="qwen2.5-coder:7b")
@@ -879,13 +887,22 @@ def _emit_node_completion(
     if node_id == "detect":
         att = out.get("attempts", state.get("attempts", 0) + 1)
         patch_st = out.get("patch_status", "no_fix_proposed")
-        bug_det = bool((out.get("agent_response") or {}).get("details", {}).get("bug_detected"))
-        summary = (out.get("agent_response") or {}).get("summary") or f"Detect attempt {att}/{MAX_ATTEMPTS} ({patch_st})"
+        agent_resp = out.get("agent_response") or {}
+        det_details = agent_resp.get("details") or {}
+        bug_det = bool(det_details.get("bug_detected"))
+        det_mode = agent_resp.get("mode") or det_details.get("mode") or "llm"
+        summary = agent_resp.get("summary") or f"Detect attempt {att}/{MAX_ATTEMPTS} ({patch_st})"
         emitter(_make_node_event(
             "node_finished", run_id=run_id, job_id=job_id, tenant_id=tenant_id, file=file,
             node="detect", duration_ms=duration_ms, summary=str(summary)[:200],
             attempt=att, max_attempts=MAX_ATTEMPTS,
-            metadata={"patch_status": patch_st, "bug_detected": bug_det, "repair_attempt": state.get("repair_attempts", 0)},
+            metadata={
+                "patch_status": patch_st,
+                "bug_detected": bug_det,
+                "repair_attempt": state.get("repair_attempts", 0),
+                "mode": det_mode,
+                "llm_provider": det_details.get("llm_provider"),
+            },
         ))
         return
 

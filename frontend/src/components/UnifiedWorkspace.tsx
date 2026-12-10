@@ -54,7 +54,7 @@ import { DiffEditor } from '@monaco-editor/react';
 import { CodeFile, FileProgressState, PipelineEvent, PipelineExecutionState, UserPublic } from '../types';
 import { analyzeCodeFile } from '../utils/codeAnalyzer';
 import { reducePipelineEvents } from '../utils/pipelineProgress';
-import { getSandboxDisplayInfo, formatContainerRunSummary } from '../utils/sandboxDisplay';
+import { getSandboxDisplayInfo, formatContainerRunSummary, formatPatchedContainerSummary } from '../utils/sandboxDisplay';
 import { 
   submitUserFeedback, 
   analyzeGithubRepository,
@@ -650,8 +650,10 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
               contextReason: f.context_reason,
               sandboxStatus: f.sandbox_status,
               sandboxReason: f.sandbox_reason,
-              analysisMode: f.analysis_mode,
-              staticOnlyReason: f.static_only_reason,
+              analysisMode: f.agent_response?.mode === 'deterministic_fallback'
+                ? 'deterministic_fallback'
+                : (f.analysis_mode || f.mode),
+              staticOnlyReason: f.static_only_reason || f.agent_response?.degraded_reason || f.degraded_reason,
               repoId: backendResult.repo_id || f.repo_id,
             };
           });
@@ -2087,9 +2089,7 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
                               <div className="p-2 rounded-lg bg-[#11131c] border border-[#232638] text-[10px] font-mono">
                                 <div className="text-[#64748b] mb-0.5">Patched Code (Container 2)</div>
                                 <div className="text-white">
-                                  {currentFile.patchStatus === 'applied'
-                                    ? formatContainerRunSummary(srPatch)
-                                    : `Skipped (patch_status=${currentFile.patchStatus || 'no_fix_proposed'})`}
+                                  {formatPatchedContainerSummary(currentFile)}
                                 </div>
                               </div>
                             </div>

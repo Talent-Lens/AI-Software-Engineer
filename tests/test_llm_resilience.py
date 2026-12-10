@@ -384,3 +384,131 @@ def test_call_groq_for_tests_caps_retry_wait_budget_when_unset(monkeypatch):
     captured.clear()
     tg._call_groq_for_tests("write tests")
     assert captured["max_wait_seconds"] is None
+
+
+def test_groq_429_fails_over_to_gemini_across_detect_review_and_test_gen(monkeypatch, tmp_path):
+    import json
+    import src.agents.llm_client as llm_client
+    from src.agents.bug_detection import analyze_and_explain
+    from src.agents.review_agent import review_bug_detection_output
+    from src.agents.test_generation import generate_test_suite_for_file
+    from src.config.settings import get_settings
+
+    get_settings.cache_clear()
+    llm_client.reset_models_cache()
+    llm_client.reset_throttle_stats()
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_dummy")
+    monkeypatch.setenv("GEMINI_API_KEY", "gem_dummy")
+    monkeypatch.setenv("GROQ_MODELS_DISCOVERY_ENABLED", "false")
+    monkeypatch.setenv("GROQ_MAX_RETRY_WAIT_SECONDS", "0")
+    monkeypatch.setattr("src.agents.test_generation.ollama", None)
+
+    sample = tmp_path / "calc.py"
+    sample.write_text(
+        "def divide(a, b):\n"
+        "    try:\n"
+        "        return a / b\n"
+        "    except:\n"
+        "        return 0\n",
+        encoding="utf-8",
+    )
+
+    seen_urls: list[str] = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        seen_urls.append(str(url))
+        if "api.groq.com" in str(url):
+            return MagicMock(status_code=429, text="Rate limit: try again in 400s", headers={})
+        prompt_text = str(((json or {}).get("contents") or [{}])[0].get("parts", [{}])[0].get("text", ""))
+        resp = MagicMock(status_code=200, headers={})
+        if "proposed_fixes" in prompt_text or "Senior Python Bug Detection" in prompt_text:
+            body = (
+                '{"summary": "Issue 1: Bare except on line 4\\n'
+                '- WHY it matters: catches SystemExit\\n'
+                '- WHICH LINE(S): 4-4\\n'
+                '- POSSIBLE FIX: catch ZeroDivisionError", '
+                '"proposed_fixes": [{"function": "divide", "line_start": 4, "line_end": 4, '
+                '"original_snippet": "    except:", '
+                '"replacement_snippet": "    except ZeroDivisionError:", '
+                '"rationale": "Catch specific exception"}]}'
+            )
+        elif "overall_verdict" in prompt_text or "Evaluate each issue" in prompt_text:
+            body = '{"overall_verdict": "approve", "comments": "Verified safe fix."}'
+        else:
+            body = "def test_divide_zero_from_gemini():\n    assert divide(4, 2) == 2\n"
+        resp.json.return_value = {"candidates": [{"content": {"parts": [{"text": body}]}}]}
+        return resp
+
+    monkeypatch.setattr(llm_client.requests, "post", fake_post)
+    monkeypatch.setattr("src.agents.review_agent.LLMReviewVerifier._call_ollama_api", lambda self, p: None)
+
+    det = analyze_and_explain(str(sample))
+    det_details = det["details"]
+    assert det["mode"] == "llm"
+    assert det_details["llm_provider"] == "gemini"
+    assert det_details["patch_status"] == "applied"
+    assert "except ZeroDivisionError:" in (det_details["patched_code"] or "")
+
+    rev = review_bug_detection_output(
+        det,
+        filepath=str(sample),
+        patched_code=det_details["patched_code"],
+        patch_status=det_details["patch_status"],
+    )
+    assert rev["approved"] is True
+    assert rev["llm_review"]["_review_provider"] == "gemini"
+
+    tgen = generate_test_suite_for_file(str(sample))
+    assert tgen["status"] == "GENERATED"
+    assert "test_divide_zero_from_gemini" in tgen["per_function"]["divide"]
+    assert any("generativelanguage.googleapis.com" in u for u in seen_urls)
+    assert all("gemini-2.5" not in u for u in seen_urls)
+
+    llm_client.reset_models_cache()
+    get_settings.cache_clear()
+
+
+def test_deterministic_fallback_fixes_bare_except_and_leaves_clean_files_skipped(monkeypatch, tmp_path):
+    from src.agents.bug_detection import analyze_and_explain
+
+    monkeypatch.setenv("LLM_ENABLED", "false")
+
+    buggy = tmp_path / "buggy.py"
+    buggy.write_text(
+        "def f(x):\n"
+        "    try:\n"
+        "        return int(x)\n"
+        "    except:\n"
+        "        return 0\n",
+        encoding="utf-8",
+    )
+    res_buggy = analyze_and_explain(str(buggy))
+    assert res_buggy["mode"] == "deterministic_fallback"
+    assert res_buggy["details"]["patch_status"] == "applied"
+    assert "except Exception:" in (res_buggy["details"]["patched_code"] or "")
+
+    clean = tmp_path / "clean.py"
+    clean.write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    res_clean = analyze_and_explain(str(clean))
+    assert res_clean["mode"] == "deterministic_fallback"
+    assert res_clean["details"]["patch_status"] == "no_fix_proposed"
+    assert res_clean["details"]["patched_code"] is None
+
+
+def test_llm_client_cooldown_and_retry_budget_helpers(monkeypatch):
+    import src.agents.llm_client as llm_client
+    from src.config.settings import get_settings
+
+    get_settings.cache_clear()
+    llm_client.reset_models_cache()
+    monkeypatch.delenv("GROQ_MAX_RETRY_WAIT_SECONDS", raising=False)
+    assert llm_client.get_default_groq_retry_wait_budget(10.0) == 10.0
+
+    monkeypatch.setenv("GROQ_MAX_RETRY_WAIT_SECONDS", "45")
+    assert llm_client.get_default_groq_retry_wait_budget(10.0) is None
+
+    llm_client._set_model_cooldown("openai/gpt-oss-120b", 30.0)
+    assert llm_client._is_model_in_cooldown("openai/gpt-oss-120b") is not None
+    llm_client.reset_models_cache()
+    assert llm_client._is_model_in_cooldown("openai/gpt-oss-120b") is None
+    get_settings.cache_clear()

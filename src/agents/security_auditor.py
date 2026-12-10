@@ -1312,9 +1312,18 @@ If no vulnerabilities are found, return {"vulnerabilities": []}."""
         if self.groq_api_key and not ollama_mocked and gateway._can_attempt("groq"):
             llm_res = self._call_groq_api(prompt)
             if llm_res:
+                gateway._record_success("groq")
                 return self._parse_llm_json(llm_res, code_text, filename=filename)
 
-        # Attempt 2: Fallback to local Ollama API with configurable timeout and graceful degradation
+        # Attempt 2: Fallback to Gemini API
+        gemini_key = (os.getenv("GEMINI_API_KEY") or "").strip().strip("'\"")
+        if gemini_key and not ollama_mocked and gateway._can_attempt("gemini"):
+            gem_res = self._call_gemini_api(prompt)
+            if gem_res:
+                gateway._record_success("gemini")
+                return self._parse_llm_json(gem_res, code_text, filename=filename)
+
+        # Attempt 3: Fallback to local Ollama API with configurable timeout and graceful degradation
         if not ollama_mocked and gateway._can_attempt("ollama"):
             ollama_res = self._call_ollama_api(prompt, timeout=timeout)
             if ollama_res:
@@ -1345,7 +1354,15 @@ If no vulnerabilities are found, return {"vulnerabilities": []}."""
         if self.groq_api_key and gateway._can_attempt("groq"):
             llm_res = await asyncio.to_thread(self._call_groq_api, prompt)
             if llm_res:
+                gateway._record_success("groq")
                 return self._parse_llm_json(llm_res, code_text, filename=filename)
+
+        gemini_key = (os.getenv("GEMINI_API_KEY") or "").strip().strip("'\"")
+        if gemini_key and gateway._can_attempt("gemini"):
+            gem_res = await asyncio.to_thread(self._call_gemini_api, prompt)
+            if gem_res:
+                gateway._record_success("gemini")
+                return self._parse_llm_json(gem_res, code_text, filename=filename)
 
         if gateway._can_attempt("ollama"):
             ollama_res = await self._call_ollama_api_async(prompt, timeout=timeout)
@@ -1355,7 +1372,7 @@ If no vulnerabilities are found, return {"vulnerabilities": []}."""
         return []
 
     def _call_groq_api(self, user_prompt: str) -> str | None:
-        from src.agents.llm_client import call_groq_chat
+        from src.agents.llm_client import call_groq_chat, get_default_groq_retry_wait_budget
         from src.llm.gateway import get_llm_gateway
 
         gateway = get_llm_gateway()
@@ -1372,8 +1389,30 @@ If no vulnerabilities are found, return {"vulnerabilities": []}."""
             temperature=0.1,
             json_mode=True,
             timeout=min(20.0, gateway.timeout_seconds),
+            max_wait_seconds=get_default_groq_retry_wait_budget(10.0),
             task_tier="fast",
         )
+
+    def _call_gemini_api(self, user_prompt: str) -> str | None:
+        from src.agents.llm_client import call_gemini_chat_with_meta
+        from src.llm.gateway import get_llm_gateway
+
+        gateway = get_llm_gateway()
+        if not gateway.enabled or not gateway._can_attempt("gemini"):
+            return None
+
+        content, _ = call_gemini_chat_with_meta(
+            messages=[
+                {"role": "system", "content": self.SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            requested_max_tokens=1500,
+            temperature=0.1,
+            json_mode=True,
+            timeout=max(20.0, gateway.timeout_seconds),
+            task_tier="fast",
+        )
+        return content
 
     def _call_ollama_api_sync(self, user_prompt: str) -> str | None:
         try:

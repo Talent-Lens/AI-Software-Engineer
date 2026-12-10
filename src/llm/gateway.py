@@ -323,7 +323,8 @@ class LLMGateway:
 
         if pref:
             if "gemini" in pref and gemini_key and "gemini" in allowed:
-                chain.append(("gemini", "gemini-2.5-flash"))
+                chain.append(("gemini", os.getenv("GEMINI_MODEL", "gemini-3-flash-preview")))
+                chain.append(("gemini", "gemini-flash-lite-latest"))
             elif ("qwen" in pref or "coder" in pref) and groq_key and "groq" in allowed:
                 chain.append(("groq", groq_coder))
             elif ("deepseek" in pref or "reason" in pref) and groq_key and "groq" in allowed:
@@ -332,7 +333,8 @@ class LLMGateway:
         if groq_key and "groq" in allowed:
             chain.append(("groq", groq_default))
         if gemini_key and "gemini" in allowed:
-            chain.append(("gemini", "gemini-2.5-flash"))
+            chain.append(("gemini", os.getenv("GEMINI_MODEL", "gemini-3-flash-preview")))
+            chain.append(("gemini", "gemini-flash-lite-latest"))
         ollama_url = (os.getenv("OLLAMA_BASE_URL") or "").strip()
         is_render = (os.getenv("RENDER") or "").strip().lower() in ("1", "true", "yes")
         is_local_ollama = "localhost" in ollama_url or "127.0.0.1" in ollama_url
@@ -405,9 +407,10 @@ class LLMGateway:
             norm_model = model.replace("models/", "")
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{norm_model}:generateContent?key={gemini_key}"
             combined_prompt = f"{system_prompt}\n\n{prompt}" if system_prompt else prompt
-            payload = {"contents": [{"parts": [{"text": combined_prompt}]}]}
+            gen_cfg: dict[str, Any] = {"maxOutputTokens": 8192}
             if json_mode:
-                payload["generationConfig"] = {"responseMimeType": "application/json"}
+                gen_cfg["responseMimeType"] = "application/json"
+            payload = {"contents": [{"parts": [{"text": combined_prompt}]}], "generationConfig": gen_cfg}
             try:
                 resp = requests.post(url, json=payload, timeout=timeout)
             except requests.Timeout as exc:
@@ -425,7 +428,13 @@ class LLMGateway:
                 )
             try:
                 data = resp.json()
-                text = data["candidates"][0]["content"]["parts"][0]["text"]
+                parts = data["candidates"][0]["content"]["parts"]
+                non_thought = [
+                    str(p.get("text") or "")
+                    for p in parts
+                    if isinstance(p, dict) and not p.get("thought") and isinstance(p.get("text"), str)
+                ]
+                text = "".join(t for t in non_thought if t).strip() or str(parts[0]["text"])
             except Exception as exc:
                 raise LLMUnavailableError(
                     "Malformed Gemini JSON payload",

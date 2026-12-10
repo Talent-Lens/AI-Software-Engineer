@@ -216,7 +216,7 @@ class DocstringAgent:
 
         if (self.provider in ("groq", "auto")) and self.groq_api_key and gateway._can_attempt("groq"):
             try:
-                from src.agents.llm_client import call_groq_chat
+                from src.agents.llm_client import call_groq_chat, get_default_groq_retry_wait_budget
 
                 content = call_groq_chat(
                     messages=[{"role": "user", "content": prompt}],
@@ -224,6 +224,7 @@ class DocstringAgent:
                     requested_max_tokens=700,
                     temperature=0.2,
                     timeout=min(float(self.timeout), gateway.timeout_seconds),
+                    max_wait_seconds=get_default_groq_retry_wait_budget(10.0),
                     task_tier="fast",
                 )
                 if content:
@@ -231,7 +232,27 @@ class DocstringAgent:
                     return content
             except Exception as err:
                 gateway._record_failure("groq", LLMErrorCategory.PROVIDER_OUTAGE, type(err).__name__)
-                logger.warning("Groq API call failed: %s. Falling back to Ollama.", err)
+                logger.warning("Groq API call failed: %s. Falling back to Gemini/Ollama.", err)
+
+        gemini_key = (os.getenv("GEMINI_API_KEY") or "").strip().strip("'\"")
+        if (self.provider in ("gemini", "auto")) and gemini_key and gateway._can_attempt("gemini"):
+            try:
+                from src.agents.llm_client import call_gemini_chat_with_meta
+
+                gem_content, _ = call_gemini_chat_with_meta(
+                    messages=[{"role": "user", "content": prompt}],
+                    gemini_api_key=gemini_key,
+                    requested_max_tokens=1200,
+                    temperature=0.2,
+                    timeout=max(float(self.timeout), gateway.timeout_seconds),
+                    task_tier="fast",
+                )
+                if gem_content:
+                    gateway._record_success("gemini")
+                    return gem_content
+            except Exception as err:
+                gateway._record_failure("gemini", LLMErrorCategory.PROVIDER_OUTAGE, type(err).__name__)
+                logger.warning("Gemini API call failed: %s. Falling back to Ollama.", err)
 
         if self.provider == "groq" or not gateway._can_attempt("ollama"):
             raise LLMUnavailableError("Configured LLM provider unavailable", LLMErrorCategory.PROVIDER_OUTAGE, "groq")

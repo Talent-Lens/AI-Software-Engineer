@@ -29,7 +29,7 @@ import {
 } from 'lucide-react';
 import { CodeFile, PipelineExecutionState, GraphNode } from '../types';
 import { submitUserFeedback } from '../services/api';
-import { getSandboxDisplayInfo, formatContainerRunSummary } from '../utils/sandboxDisplay';
+import { getSandboxDisplayInfo, formatContainerRunSummary, formatPatchedContainerSummary } from '../utils/sandboxDisplay';
 
 interface CodeDiffEditorProps {
   selectedFile: CodeFile;
@@ -460,9 +460,7 @@ export const CodeDiffEditor: React.FC<CodeDiffEditorProps> = ({
                     <div className="text-[#65657d] flex items-center justify-between">
                       <span>Patched:</span>
                       <span className="text-teal-300 font-bold">
-                        {selectedFile.patchStatus === 'applied'
-                          ? formatContainerRunSummary(selectedFile.sandboxResultsPatched)
-                          : `Skipped (${selectedFile.patchStatus || 'no_fix_proposed'})`}
+                        {formatPatchedContainerSummary(selectedFile)}
                       </span>
                     </div>
                   </div>

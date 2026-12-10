@@ -995,10 +995,10 @@ def _call_groq_structured(
     user_prompt: str,
     timeout: float = 15.0,
     preferred_model: str | None = None,
-) -> str | None:
-    from src.agents.llm_client import call_groq_chat
+) -> tuple[str | None, str | None]:
+    from src.agents.llm_client import call_groq_chat_with_meta, get_default_groq_retry_wait_budget
 
-    return call_groq_chat(
+    return call_groq_chat_with_meta(
         messages=[
             {"role": "system", "content": STRUCTURED_FIX_SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
@@ -1007,9 +1007,69 @@ def _call_groq_structured(
         temperature=0.1,
         json_mode=True,
         timeout=timeout,
+        max_wait_seconds=get_default_groq_retry_wait_budget(10.0),
         task_tier="strong",
         preferred_model=preferred_model,
     )
+
+
+def _call_gemini_structured(
+    user_prompt: str,
+    timeout: float = 20.0,
+    preferred_model: str | None = None,
+) -> tuple[str | None, str | None]:
+    from src.agents.llm_client import call_gemini_chat_with_meta
+
+    return call_gemini_chat_with_meta(
+        messages=[
+            {"role": "system", "content": STRUCTURED_FIX_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+        requested_max_tokens=2048,
+        temperature=0.1,
+        json_mode=True,
+        timeout=timeout,
+        task_tier="strong",
+        preferred_model=preferred_model,
+    )
+
+
+def _build_deterministic_ast_fixes(source_code: str, filepath: str) -> list[dict[str, Any]]:
+    """
+    Build unambiguous mechanical fixes for deterministic fallback mode when all LLMs
+    are unavailable (currently: bare `except:` -> `except Exception:`).
+    """
+    try:
+        bare_issues = find_bare_excepts(filepath)
+    except Exception:
+        return []
+    if not bare_issues:
+        return []
+
+    lines = source_code.replace("\r\n", "\n").splitlines()
+    fixes: list[dict[str, Any]] = []
+    seen_lines: set[int] = set()
+    for iss in bare_issues:
+        ln_no = int(iss.get("start_line") or 0)
+        if ln_no <= 0 or ln_no > len(lines) or ln_no in seen_lines:
+            continue
+        raw_line = lines[ln_no - 1]
+        m = re.match(r"^(\s*)except\s*:\s*(#.*)?$", raw_line)
+        if not m:
+            continue
+        seen_lines.add(ln_no)
+        indent = m.group(1) or ""
+        comment = f"  {m.group(2)}" if m.group(2) else ""
+        fixes.append({
+            "function": str(iss.get("name") or "<module>"),
+            "file": os.path.basename(filepath),
+            "line_start": ln_no,
+            "line_end": ln_no,
+            "original_snippet": raw_line,
+            "replacement_snippet": f"{indent}except Exception:{comment}",
+            "rationale": "Deterministic AST fix: replace bare 'except:' with 'except Exception:' to avoid catching SystemExit/KeyboardInterrupt.",
+        })
+    return fixes
 
 
 def _call_ollama_structured(user_prompt: str, timeout: float = 15.0) -> str | None:
@@ -1037,6 +1097,50 @@ def _call_ollama_structured(user_prompt: str, timeout: float = 15.0) -> str | No
     except Exception as err:
         logger.debug("Ollama structured bug_detection error: %s", err)
         return None
+
+
+def _deterministic_fallback_response(
+    source_code: str,
+    filepath: str,
+    raw_findings: str,
+    degraded_reason: str,
+) -> dict[str, Any]:
+    """Build deterministic fallback response with safe mechanical AST fixes when valid."""
+    det_fixes = _build_deterministic_ast_fixes(source_code, filepath)
+    det_patch: dict[str, Any] = {
+        "patch_status": "no_fix_proposed",
+        "patched_code": None,
+        "applied_fixes": [],
+        "patch_error": None,
+    }
+    if det_fixes:
+        cand = apply_structured_fixes(source_code, det_fixes)
+        if cand.get("patch_status") == "applied" and isinstance(cand.get("patched_code"), str):
+            try:
+                ast.parse(cand["patched_code"], filename=filepath)
+                det_patch = cand
+            except SyntaxError:
+                pass
+    applied = det_patch["patch_status"] == "applied"
+    return {
+        "agent_name": "bug_detection",
+        "summary": f"Bug scan completed via static AST analyzer.\n\n{raw_findings}",
+        "details": {
+            "raw_findings": raw_findings,
+            "filepath": filepath,
+            "proposed_fixes": det_fixes if applied else [],
+            "applied_fixes": det_patch["applied_fixes"] if applied else [],
+            "patched_code": det_patch["patched_code"],
+            "patch_status": det_patch["patch_status"],
+            "patch_error": det_patch["patch_error"],
+            "bug_detected": "ISSUE " in raw_findings,
+            "mode": "deterministic_fallback",
+            "degraded_reason": degraded_reason,
+        },
+        "confidence": 1.0,
+        "mode": "deterministic_fallback",
+        "degraded_reason": degraded_reason,
+    }
 
 
 def analyze_and_explain(
@@ -1075,24 +1179,9 @@ def analyze_and_explain(
     gateway = get_llm_gateway()
     if not gateway.enabled:
         gateway.record_fallback("bug_detection", "LLM disabled via LLM_ENABLED=false", "disabled")
-        return {
-            "agent_name": "bug_detection",
-            "summary": f"Bug scan completed via static AST analyzer.\n\n{raw_findings}",
-            "details": {
-                "raw_findings": raw_findings,
-                "filepath": filepath,
-                "proposed_fixes": [],
-                "patched_code": None,
-                "patch_status": "no_fix_proposed",
-                "patch_error": None,
-                "bug_detected": "ISSUE " in raw_findings,
-                "mode": "deterministic_fallback",
-                "degraded_reason": "LLM disabled via LLM_ENABLED=false",
-            },
-            "confidence": 1.0,
-            "mode": "deterministic_fallback",
-            "degraded_reason": "LLM disabled via LLM_ENABLED=false",
-        }
+        return _deterministic_fallback_response(
+            source_code, filepath, raw_findings, "LLM disabled via LLM_ENABLED=false"
+        )
 
     numbered_source = "\n".join(
         f"{idx}: {line}" for idx, line in enumerate(source_code.splitlines(), start=1)
@@ -1121,6 +1210,9 @@ def analyze_and_explain(
         )
     )
     groq_key = (os.getenv("GROQ_API_KEY") or "").strip()
+    gemini_key = (os.getenv("GEMINI_API_KEY") or "").strip().strip("'\"")
+    llm_provider_used: str | None = None
+    llm_model_used: str | None = None
 
     if ollama_mocked and _is_ollama_available_or_mocked():
         if llm_call_tracker is not None:
@@ -1130,13 +1222,35 @@ def analyze_and_explain(
             parsed_llm = _parse_structured_fix_json(raw_ollama)
             if parsed_llm is None and raw_ollama.strip():
                 parsed_llm = {"summary": raw_ollama.strip(), "proposed_fixes": []}
+            if parsed_llm is not None:
+                llm_provider_used = "ollama"
 
     if parsed_llm is None and groq_key and not ollama_mocked and gateway._can_attempt("groq"):
         if llm_call_tracker is not None:
             llm_call_tracker["count"] = llm_call_tracker.get("count", 0) + 1
-        raw_llm = _call_groq_structured(user_prompt, preferred_model=preferred_model)
+        groq_out = _call_groq_structured(user_prompt, preferred_model=preferred_model)
+        if isinstance(groq_out, tuple):
+            raw_llm, used_mod = groq_out
+        else:
+            raw_llm, used_mod = groq_out, None
         if raw_llm:
             parsed_llm = _parse_structured_fix_json(raw_llm)
+            if parsed_llm is not None:
+                llm_provider_used = "groq"
+                llm_model_used = used_mod
+                gateway._record_success("groq")
+
+    if parsed_llm is None and gemini_key and not ollama_mocked and gateway._can_attempt("gemini"):
+        if llm_call_tracker is not None:
+            llm_call_tracker["count"] = llm_call_tracker.get("count", 0) + 1
+        raw_gem, gem_mod = _call_gemini_structured(user_prompt, preferred_model=preferred_model)
+        if raw_gem:
+            parsed_llm = _parse_structured_fix_json(raw_gem)
+            if parsed_llm is not None:
+                llm_provider_used = "gemini"
+                llm_model_used = gem_mod
+                gateway._record_success("gemini")
+                logger.info("Bug detection succeeded via Gemini fallback model=%s", gem_mod)
 
     if parsed_llm is None and not ollama_mocked and gateway._can_attempt("ollama") and _is_ollama_available_or_mocked():
         if llm_call_tracker is not None:
@@ -1147,27 +1261,14 @@ def analyze_and_explain(
             if parsed_llm is None and raw_ollama.strip():
                 # Support legacy mocked ollama responses returning plain text (e.g. TestGraphPipeline)
                 parsed_llm = {"summary": raw_ollama.strip(), "proposed_fixes": []}
+            if parsed_llm is not None:
+                llm_provider_used = "ollama"
 
     if parsed_llm is None:
         gateway.record_fallback("bug_detection", "LLM provider unavailable", "provider_outage")
-        return {
-            "agent_name": "bug_detection",
-            "summary": f"Bug scan completed via static AST analyzer.\n\n{raw_findings}",
-            "details": {
-                "raw_findings": raw_findings,
-                "filepath": filepath,
-                "proposed_fixes": [],
-                "patched_code": None,
-                "patch_status": "no_fix_proposed",
-                "patch_error": None,
-                "bug_detected": "ISSUE " in raw_findings,
-                "mode": "deterministic_fallback",
-                "degraded_reason": "LLM provider unavailable",
-            },
-            "confidence": 1.0,
-            "mode": "deterministic_fallback",
-            "degraded_reason": "LLM provider unavailable",
-        }
+        return _deterministic_fallback_response(
+            source_code, filepath, raw_findings, "LLM provider unavailable"
+        )
 
     proposed_fixes = parsed_llm.get("proposed_fixes") or []
     if not isinstance(proposed_fixes, list):
@@ -1237,7 +1338,11 @@ def analyze_and_explain(
             "patch_status": patch_res["patch_status"],
             "patch_error": patch_res["patch_error"],
             "bug_detected": bug_detected,
+            "mode": "llm",
+            "llm_provider": llm_provider_used,
+            "llm_model": llm_model_used,
         },
+        "mode": "llm",
         "confidence": None if proposed_fixes else 1.0,
     }
 

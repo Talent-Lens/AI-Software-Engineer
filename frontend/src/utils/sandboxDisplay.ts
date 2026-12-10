@@ -82,6 +82,23 @@ export function formatContainerRunSummary(sr?: SandboxExecutionResult | null): s
   return `${sr.status} (exit ${sr.exit_code}, ${sr.duration ?? 0}s)`;
 }
 
+export function formatPatchedContainerSummary(file?: CodeFile | null): string {
+  if (!file) return 'Not run';
+  if (file.patchStatus === 'applied') {
+    return formatContainerRunSummary(file.sandboxResultsPatched);
+  }
+  if (file.analysisMode === 'deterministic_fallback' || file.staticOnlyReason) {
+    return 'Skipped (LLM degraded fallback — no automated fix proposed)';
+  }
+  if (file.patchStatus === 'no_fix_proposed' || !file.patchStatus) {
+    if (!file.hasBug && !file.hasSecurityRisk) {
+      return 'Skipped (no bugs found — patch not needed)';
+    }
+    return `Skipped (patch_status=${file.patchStatus || 'no_fix_proposed'})`;
+  }
+  return `Skipped (patch_status=${file.patchStatus})`;
+}
+
 export function getSandboxDisplayInfo(file?: CodeFile | null): SandboxDisplayInfo {
   const sr = file?.sandboxResults;
   const ta = file?.testAnalysis;

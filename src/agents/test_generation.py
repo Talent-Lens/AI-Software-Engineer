@@ -274,6 +274,32 @@ def _invoke_test_llm(prompt: str, timeout: float = DEFAULT_LLM_TIMEOUT, task_tie
                 raise
             errors.append(f"Groq fallback error: {err}")
 
+    gemini_key = (os.getenv("GEMINI_API_KEY") or "").strip().strip("'\"")
+    if gemini_key:
+        try:
+            from src.agents.llm_client import call_gemini_chat_with_meta
+            from src.llm.gateway import get_llm_gateway
+
+            gw = get_llm_gateway()
+            if gw.enabled and gw._can_attempt("gemini"):
+                raw_gem, gem_mod = call_gemini_chat_with_meta(
+                    messages=[{"role": "user", "content": prompt}],
+                    gemini_api_key=gemini_key,
+                    requested_max_tokens=3000,
+                    temperature=0.1,
+                    json_mode=False,
+                    timeout=timeout,
+                    task_tier=task_tier,
+                )
+                if raw_gem:
+                    gw._record_success("gemini")
+                    cleaned = _clean_code_output(raw_gem)
+                    if cleaned:
+                        logger.info("Test generation succeeded via Gemini fallback model=%s", gem_mod)
+                        return cleaned
+        except Exception as err:
+            errors.append(f"Gemini fallback error: {err}")
+
     raise RuntimeError("; ".join(errors) if errors else "No LLM provider available for test generation.")
 
 
@@ -415,6 +441,9 @@ Important constraints:
         if not out or out.startswith("# Test generation failed:"):
             raise RuntimeError(out or "Empty LLM module test output")
         is_valid, _ = validate_generated_test_code(out)
+        if not is_valid and task_tier == "fast" and not os.getenv("PYTEST_CURRENT_TEST"):
+            out = _invoke_test_llm(prompt, task_tier="strong")
+            is_valid, _ = validate_generated_test_code(out)
         if not is_valid:
             raise RuntimeError("Generated module test code failed validation")
         return out

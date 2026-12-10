@@ -395,7 +395,7 @@ Script `{filename}`:
 
 Important constraints:
 - The test runs inside an isolated sandbox container where `{filename}` exists next to the test file, but external `.pkl`/`.csv` datasets or third-party GUI frameworks may not exist.
-- Read `{filename}` source for `ast.parse` / `compile` checks BEFORE entering `unittest.mock.patch('builtins.open', ...)`, or scope file I/O patches narrowly so source file reads are never overwritten by mocks. NEVER overwrite `sys.modules['os']`.
+- `{filename}` lives next to the test file (NOT inside `tmp_path`, which is empty!). Read `{filename}` for `ast.parse`/`compile` using `pathlib.Path(__file__).resolve().with_name({filename!r}).read_text(encoding='utf-8')` BEFORE entering `monkeypatch.chdir(tmp_path)` or `patch('builtins.open', ...)`. NEVER read `tmp_path / {filename!r}` and NEVER overwrite `sys.modules['os']`.
 - Include `import {module_name}` inside the test functions (not top-level unguarded `import {module_name}`), and ALWAYS call `sys.modules.pop({module_name!r}, None)` right before calling `importlib.import_module({module_name!r})` (passing the literal string {module_name!r}) inside each test that expects top-level statements to run under fresh mocks.
 - Verify ONLY `ast.parse(src)` and `compile(src, filename, 'exec')` in syntax checks — NEVER call `exec(code, ...)` directly on unmocked compiled script code (that runs top-level file I/O without mocks and crashes with `FileNotFoundError`).
 - Prefer `tmp_path` + `monkeypatch.chdir(tmp_path)` (creating small dummy input files like `(tmp_path / 'input.pkl').write_bytes(b'x')`, then `sys.modules.pop({module_name!r}, None); importlib.import_module({module_name!r})`, and asserting output file existence) OR assert mock calls on `mock_f_out.__enter__.return_value.writelines` — NEVER assert `mock_f_in.__iter__.called` when `f_out` is a `MagicMock`.
@@ -584,7 +584,7 @@ def refine_failing_tests(
         io_extra = " NOTE: A MagicMock reached unmocked `pickle.dump`; patch `pickle.dump` and `builtins.open` alongside `pandas.read_csv`."
 
     module_hint = (
-        "\n- This target is a top-level script module (`__module__`): pop it from `sys.modules` before `importlib.import_module(...)` inside each test, verify syntax ONLY via `ast.parse` + `compile` (NEVER call `exec(...)` directly on unmocked script code), prefer `tmp_path` + `monkeypatch.chdir(tmp_path)` with tiny dummy input files or assert `.writelines` on `mock_f_out.__enter__.return_value`, NEVER assert `mock_f_in.__iter__.called`, NEVER assign `sys.modules['os']`, and keep <= 45 lines (<= 3 tests, zero docstrings)."
+        f"\n- This target is a top-level script module (`__module__`): pop it from `sys.modules` before `importlib.import_module(...)` inside each test, read `{os.path.basename(filepath)}` using `pathlib.Path(__file__).resolve().with_name({os.path.basename(filepath)!r}).read_text()` (NEVER `tmp_path / {os.path.basename(filepath)!r}` — `tmp_path` is empty!), verify syntax ONLY via `ast.parse` + `compile` (NEVER call `exec(...)` directly on unmocked script code), prefer `tmp_path` + `monkeypatch.chdir(tmp_path)` with tiny dummy input files or assert `.writelines` on `mock_f_out.__enter__.return_value`, NEVER assert `mock_f_in.__iter__.called`, NEVER assign `sys.modules['os']`, and keep <= 45 lines (<= 3 tests, zero docstrings)."
         if func_name == "__module__"
         else (
             f"\n- `{os.path.basename(filepath)}` executes top-level data/UI statements on import: patch ALL of `builtins.open` (`mock_open(read_data=b'{{}}')`), `gzip.open`, `pandas.read_csv`, `pickle.load` (returning `MagicMock()`), `pickle.dump`, `joblib.dump`, and `requests.get` BEFORE importing `{os.path.splitext(os.path.basename(filepath))[0]}` via `sys.modules.pop(..., None); mod = importlib.import_module(...)`, set synthetic module globals if needed, and call `mod.{func_name}(...)`.{io_extra}"
@@ -636,9 +636,18 @@ Return ONLY valid Python test code, no explanation text."""
         is_valid, _ = validate_generated_test_code(cleaned)
         if is_valid:
             if func_name == "__module__":
+                src_base = os.path.basename(filepath) if filepath else ""
+                still_reads_tmp_src = bool(
+                    src_base and re.search(rf"\btmp_path\s*/\s*['\"]{re.escape(src_base)}['\"]", cleaned)
+                )
                 still_repeats_exec = "exec(" in cleaned and "FileNotFoundError" in (error_traceback or "")
                 still_repeats_iter_mock = ".__iter__.called" in cleaned and ".__iter__.called" in (error_traceback or "")
-                if (cleaned.strip() == failing_test_code.strip() or still_repeats_exec or still_repeats_iter_mock) and func_code:
+                if (
+                    cleaned.strip() == failing_test_code.strip()
+                    or still_reads_tmp_src
+                    or still_repeats_exec
+                    or still_repeats_iter_mock
+                ) and func_code:
                     return deterministic_test_generation_fallback(func_code, "__module__", filepath=filepath)
                 return cleaned
             src_stem = os.path.splitext(os.path.basename(filepath))[0] if filepath else ""
@@ -901,6 +910,17 @@ def classify_sandbox_failure(
         bool(re.search(rf"(?:^|[\s/\\]){re.escape(source_basename)}:\d+:", combined, re.MULTILINE))
         and not is_assertion_failure
     )
+    has_test_file_exception = (
+        bool(re.search(rf"(?:^|[\s/\\]){re.escape(test_filename)}:\d+:", combined, re.MULTILINE))
+        and not is_assertion_failure
+        and not source_exception
+    )
+    if has_test_file_exception:
+        return {
+            "classification": "test_code_error",
+            "refinable": True,
+            "reason": "Generated test raised a setup/IO error inside the test file before exercising target source code.",
+        }
     has_static_bug_evidence = False
     if bug_context:
         raw_findings = str((bug_context.get("details") or {}).get("raw_findings") or "")

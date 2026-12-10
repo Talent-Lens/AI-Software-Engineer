@@ -588,6 +588,33 @@ class TestClassificationTableAndRepairLoops(unittest.TestCase):
                 )
             self.assertIn("Deterministic fallback test", fb)
 
+            # 8. Test-file FileNotFoundError reading tmp_path/<source.py> is test_code_error, not impl bug
+            tmp_src_tb = (
+                "test_compress_sample.py:14: in test_syntax\n"
+                "    src = (tmp_path / 'compress_sample.py').read_text()\n"
+                "E   FileNotFoundError: [Errno 2] No such file or directory: '/tmp/pytest-0/compress_sample.py'"
+            )
+            cls_tmp = classify_sandbox_failure(
+                "__module__",
+                compress_path,
+                "def test_syntax(tmp_path): src = (tmp_path / 'compress_sample.py').read_text()\n",
+                {"status": "FAILED", "exit_code": 1, "passed_count": 2, "failed_count": 1, "executed_in_container": True, "error_traceback": tmp_src_tb},
+                security_context={"details": {"scorecard": {"vulnerabilities": [{"id": "V1"}]}}},
+            )
+            self.assertEqual(cls_tmp["classification"], "test_code_error")
+            self.assertTrue(cls_tmp["refinable"])
+
+            still_tmp = "def test_syntax(tmp_path):\n    assert (tmp_path / 'compress_sample.py').read_text()\n"
+            with patch("src.agents.test_generation._invoke_test_llm", return_value=still_tmp):
+                fb_tmp = refine_failing_tests(
+                    open(compress_path, encoding="utf-8").read(),
+                    "__module__",
+                    still_tmp,
+                    tmp_src_tb,
+                    filepath=compress_path,
+                )
+            self.assertIn("Deterministic fallback test", fb_tmp)
+
     @patch("graph.analyze_and_explain")
     @patch("src.agents.test_generation.execute_tests_in_sandbox")
     @patch("src.agents.test_generation.generate_tests_for_function")

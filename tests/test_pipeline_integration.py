@@ -615,6 +615,29 @@ class TestClassificationTableAndRepairLoops(unittest.TestCase):
                 )
             self.assertIn("Deterministic fallback test", fb_tmp)
 
+            # 9. Mocked top-level import leaving mod.new/similarity unset -> test_code_error, not impl bug
+            rec_test = (
+                "def _cg_import_isolated(_m): pass\n"
+                "def test_rec():\n"
+                "    mod = _cg_import_isolated('app_sample')\n"
+                "    assert len(['']) == 5\n"
+            )
+            rec_tb = (
+                "test_app_sample.py:10: in test_rec\n"
+                "E   AssertionError: assert 1 == 5\n"
+                "E    +  where 1 = len([''])\n"
+                "E   Failed: DID NOT RAISE <class 'IndexError'>"
+            )
+            cls_rec = classify_sandbox_failure(
+                "recommend",
+                app_path,
+                rec_test,
+                {"status": "FAILED", "exit_code": 1, "passed_count": 1, "failed_count": 2, "executed_in_container": True, "error_traceback": rec_tb},
+                security_context={"details": {"scorecard": {"vulnerabilities": [{"id": "V1"}]}}},
+            )
+            self.assertEqual(cls_rec["classification"], "test_code_error")
+            self.assertTrue(cls_rec["refinable"])
+
     @patch("graph.analyze_and_explain")
     @patch("src.agents.test_generation.execute_tests_in_sandbox")
     @patch("src.agents.test_generation.generate_tests_for_function")

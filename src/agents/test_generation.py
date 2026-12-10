@@ -311,9 +311,9 @@ def generate_tests_for_function(
             f"- IMPORTANT: `{module_name}.py` executes top-level data loading or UI code on import. "
             f"Do NOT rely on implicit top-level import and NEVER assign `sys.modules['os'] = MagicMock()` or `sys.modules['pickle'] = MagicMock()` directly "
             f"(in `pickle.load(open(...))`, `open(...)` runs BEFORE `pickle.load`). Inside each test function, use `unittest.mock.patch` context managers to patch ALL external I/O "
-            f"(`builtins.open` via `unittest.mock.mock_open(read_data=b'{{}}')`, `gzip.open`, `pandas.read_csv`, `pickle.load` returning `MagicMock()`, `pickle.dump`, `joblib.dump`, and `requests.get`) "
-            f"BEFORE importing `{module_name}` via `sys.modules.pop({module_name!r}, None); mod = importlib.import_module({module_name!r})`, "
-            f"set any needed module globals (e.g. `mod.movies`, `mod.similarity`) to small synthetic test fixtures, and call `mod.{func_name}(...)`. "
+            f"(`builtins.open` via `unittest.mock.mock_open(read_data=b'{{}}')`, `gzip.open`, `pandas.read_csv`, `pickle.load` returning `MagicMock()`, `pickle.dump`, `joblib.dump`, `requests.get`, `sklearn.feature_extraction.text.CountVectorizer`, `sklearn.metrics.pairwise.cosine_similarity`) "
+            f"BEFORE importing `{module_name}` via `sys.modules.pop({module_name!r}, None); mod = importlib.import_module({module_name!r})`. "
+            f"CRITICAL: Because top-level loaders are mocked, module globals like `mod.new`, `mod.movies`, `mod.similarity` become `MagicMock`s on import — NEVER rely on mocked `pd.read_csv` to construct real `mod.new`/`mod.similarity`! Always explicitly assign any module globals used by `{func_name}` on `mod` (e.g., `mod.new = pd.DataFrame(...)`, `mod.similarity = np.array(...)` with at least 6 rows if slicing top 5!) AFTER `importlib.import_module(...)` and BEFORE calling `mod.{func_name}(...)`. "
             f"Never leave `pickle.dump` or `builtins.open` unmocked when `pandas.read_csv` returns a `MagicMock` (that raises `PicklingError: Can't pickle MagicMock`)."
         )
     else:
@@ -587,7 +587,7 @@ def refine_failing_tests(
         f"\n- This target is a top-level script module (`__module__`): pop it from `sys.modules` before `importlib.import_module(...)` inside each test, read `{os.path.basename(filepath)}` using `pathlib.Path(__file__).resolve().with_name({os.path.basename(filepath)!r}).read_text()` (NEVER `tmp_path / {os.path.basename(filepath)!r}` — `tmp_path` is empty!), verify syntax ONLY via `ast.parse` + `compile` (NEVER call `exec(...)` directly on unmocked script code), prefer `tmp_path` + `monkeypatch.chdir(tmp_path)` with tiny dummy input files or assert `.writelines` on `mock_f_out.__enter__.return_value`, NEVER assert `mock_f_in.__iter__.called`, NEVER assign `sys.modules['os']`, and keep <= 45 lines (<= 3 tests, zero docstrings)."
         if func_name == "__module__"
         else (
-            f"\n- `{os.path.basename(filepath)}` executes top-level data/UI statements on import: patch ALL of `builtins.open` (`mock_open(read_data=b'{{}}')`), `gzip.open`, `pandas.read_csv`, `pickle.load` (returning `MagicMock()`), `pickle.dump`, `joblib.dump`, and `requests.get` BEFORE importing `{os.path.splitext(os.path.basename(filepath))[0]}` via `sys.modules.pop(..., None); mod = importlib.import_module(...)`, set synthetic module globals if needed, and call `mod.{func_name}(...)`.{io_extra}"
+            f"\n- `{os.path.basename(filepath)}` executes top-level data/UI statements on import: patch ALL of `builtins.open` (`mock_open(read_data=b'{{}}')`), `gzip.open`, `pandas.read_csv`, `pickle.load` (returning `MagicMock()`), `pickle.dump`, `joblib.dump`, and `requests.get` BEFORE importing `{os.path.splitext(os.path.basename(filepath))[0]}` via `sys.modules.pop(..., None); mod = importlib.import_module(...)`. CRITICAL: top-level globals (like `mod.new`, `mod.movies`, `mod.similarity`) will be `MagicMock`s after mocked import, so you MUST explicitly assign concrete synthetic fixtures (with >= N+1 rows if testing top-N output) onto `mod.<global>` AFTER import and BEFORE calling `mod.{func_name}(...)`.{io_extra}"
             if filepath and _has_top_level_side_effects(filepath)
             else ""
         )
@@ -920,6 +920,23 @@ def classify_sandbox_failure(
             "classification": "test_code_error",
             "refinable": True,
             "reason": "Generated test raised a setup/IO error inside the test file before exercising target source code.",
+        }
+    if (
+        os.path.isfile(source_filepath)
+        and _has_top_level_side_effects(source_filepath)
+        and (
+            "_cg_import_isolated" in test_code
+            or ("MagicMock" in test_code and ("read_csv" in test_code or "pickle.load" in test_code))
+        )
+        and ("DID NOT RAISE" in combined or "len([''])" in combined or "MagicMock" in combined)
+    ):
+        return {
+            "classification": "test_code_error",
+            "refinable": True,
+            "reason": (
+                "Generated test left module-level globals as MagicMock after mocking top-level import; "
+                "assign concrete synthetic module globals (e.g. `mod.new`, `mod.similarity`) after importing `mod`."
+            ),
         }
     has_static_bug_evidence = False
     if bug_context:

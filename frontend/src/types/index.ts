@@ -91,6 +91,8 @@ export interface BackendAnalysisResult {
   context_reason?: string;
   sandbox_status?: string;
   sandbox_reason?: string;
+  mode?: string;
+  degraded_reason?: string | null;
   repo_id?: string;
 }
 

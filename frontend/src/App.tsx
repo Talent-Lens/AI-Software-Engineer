@@ -256,7 +256,7 @@ export const App: React.FC = () => {
       sandboxStatus: res.sandbox_status,
       sandboxReason: res.sandbox_reason,
       analysisMode: res.mode || res.agent_response?.mode,
-      staticOnlyReason: res.degraded_reason || res.agent_response?.degraded_reason,
+      staticOnlyReason: res.degraded_reason || res.agent_response?.degraded_reason || undefined,
     };
   };
 

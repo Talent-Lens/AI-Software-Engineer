@@ -102,6 +102,42 @@ def _build_same_file_context(filepath: str, parent_name: str = "") -> str:
     return joined[:1800]
 
 
+def _has_top_level_side_effects(filepath: str) -> bool:
+    """
+    Return True when `filepath` executes external file/data loads or UI framework calls
+    at module import time outside functions, classes, and `if __name__ == "__main__":`.
+    """
+    if not filepath or not os.path.isfile(filepath):
+        return False
+    try:
+        with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+            source = f.read()
+        tree = ast.parse(source)
+    except Exception:
+        return False
+
+    io_callees = {"open", "load", "loads", "read_csv", "read_pickle", "read_json", "read_parquet", "read_excel"}
+    ui_roots = {"st", "streamlit", "gr", "gradio"}
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom)):
+            continue
+        if isinstance(stmt, ast.If):
+            test_src = ast.unparse(stmt.test) if hasattr(ast, "unparse") else ""
+            if "__name__" in test_src and "__main__" in test_src:
+                continue
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Call):
+                fn = node.func
+                if isinstance(fn, ast.Name) and fn.id in io_callees:
+                    return True
+                if isinstance(fn, ast.Attribute):
+                    if fn.attr in io_callees:
+                        return True
+                    if isinstance(fn.value, ast.Name) and fn.value.id in ui_roots:
+                        return True
+    return False
+
+
 def _clean_code_output(text: str) -> str:
     """Extracts raw python code from markdown fenced code blocks if present."""
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
@@ -230,6 +266,8 @@ def generate_tests_for_function(
     task_tier: str = "strong",
     file_context: str = "",
     parent_name: str = "",
+    top_level_side_effects: bool = False,
+    module_name: str = "",
 ) -> str:
     """
     Tool: sends ONE original function's code (including its docstring/comments and name)
@@ -249,6 +287,19 @@ def generate_tests_for_function(
         if parent_name
         else ""
     )
+    if top_level_side_effects and module_name:
+        import_constraint = (
+            f"- IMPORTANT: `{module_name}.py` executes top-level data loading or UI code on import. "
+            f"Do NOT rely on implicit top-level import; inside each test function, patch external file/data/HTTP calls "
+            f"(e.g. `builtins.open`, `pickle.load` returning `MagicMock()`, `requests.get`) BEFORE importing `{module_name}` via "
+            f"`sys.modules.pop({module_name!r}, None); mod = importlib.import_module({module_name!r})`, "
+            f"set any needed module globals (e.g. `mod.movies`, `mod.similarity`) to small synthetic test fixtures, and call `mod.{func_name}(...)`."
+        )
+    else:
+        import_constraint = (
+            f"- Do NOT write placeholder imports like `from your_module import ...` or `import target`; "
+            f"`{func_name}` and sibling symbols in this file/repo are available automatically in scope."
+        )
     prompt = f"""{prefix_block}Write pytest unit test cases for this Python function to verify its intended specification/contract implied by its signature `{func_name}`, parameter types, docstring/comments, and any imported dependencies shown in the Repository Context above — NOT by copying a potentially buggy implementation body.
 Important: The existing implementation or a called dependency may contain a bug. Assert what `{func_name}` SHOULD return based strictly on its signature, docstring/comments, and Repository Context definitions.
 
@@ -263,8 +314,8 @@ Function `{func_name}`:
 ```
 
 Important constraints:
-- Always include `import pytest` (if using `pytest.raises`/`pytest.approx`/`monkeypatch`) and any stdlib modules you use (e.g. `unittest.mock`, `json`, `pathlib`) directly at the top of the test code.
-- Do NOT write placeholder imports like `from your_module import ...` or `import target`; `{func_name}` and sibling symbols in this file/repo are available automatically in scope.{method_note}
+- Always include `import pytest` (if using `pytest.raises`/`pytest.approx`/`monkeypatch`) and any stdlib modules you use (e.g. `unittest.mock`, `json`, `pathlib`, `importlib`, `sys`) directly at the top of the test code.
+{import_constraint}{method_note}
 - The isolated sandbox has no internet access and external dataset files (e.g., `.pkl`, `.csv`) may not exist; use `unittest.mock.patch` / `MagicMock` when testing functions that perform HTTP calls or open external data files, unless testing missing-file/network error handling itself.
 - Keep tests concise without multi-line docstrings so output never truncates.
 - Return only valid Python test code using pytest conventions (test_ prefixed functions), no explanation text."""
@@ -379,7 +430,11 @@ def refine_failing_tests(
     module_hint = (
         "\n- This target is a top-level script module (`__module__`): pop it from `sys.modules` before `importlib.import_module(...)` inside each test, read source files BEFORE patching `builtins.open`, mock external datasets/libraries cleanly, and avoid brittle mock call-count/argument assertions."
         if func_name == "__module__"
-        else ""
+        else (
+            f"\n- `{os.path.basename(filepath)}` executes top-level data/UI statements on import: patch `builtins.open` / `pickle.load` (returning `MagicMock()`) BEFORE importing `{os.path.splitext(os.path.basename(filepath))[0]}` via `sys.modules.pop(..., None); mod = importlib.import_module(...)`, set synthetic module globals if needed, and call `mod.{func_name}(...)`."
+            if filepath and _has_top_level_side_effects(filepath)
+            else ""
+        )
     )
     prompt = f"""{prefix_block}The generated pytest code for function `{func_name}` failed during Docker sandbox execution due to a test-setup, syntax, import, or call-signature error.
 {same_file_block}
@@ -764,11 +819,15 @@ def generate_test_suite_for_file(
     _inspect_fn = _se if callable(_se) else generate_tests_for_function
     try:
         _gen_params = inspect.signature(_inspect_fn).parameters
-        _accepts_file_ctx = "file_context" in _gen_params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in _gen_params.values()
-        )
+        _has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _gen_params.values())
+        _accepts_file_ctx = "file_context" in _gen_params or _has_varkw
+        _accepts_side_effects = "top_level_side_effects" in _gen_params or _has_varkw
     except Exception:
         _accepts_file_ctx = False
+        _accepts_side_effects = False
+
+    has_side_effects = _has_top_level_side_effects(filepath)
+    mod_stem = os.path.splitext(os.path.basename(filepath))[0]
 
     for func in functions:
         function_code[func.name] = func.code
@@ -782,6 +841,9 @@ def generate_test_suite_for_file(
                 gen_kwargs["file_context"] = file_ctx
             if func.parent_name:
                 gen_kwargs["parent_name"] = func.parent_name
+        if _accepts_side_effects and has_side_effects and mod_stem.isidentifier():
+            gen_kwargs["top_level_side_effects"] = True
+            gen_kwargs["module_name"] = mod_stem
         # Generate strictly from original func.code (including docstrings/comments) & func.name
         generated = generate_tests_for_function(
             func.code,

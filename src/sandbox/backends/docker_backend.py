@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -15,6 +16,20 @@ from src.config.settings import get_settings
 from src.sandbox.backends.base import SandboxBackend, SandboxResult, SandboxSpec
 
 logger = logging.getLogger("ai_engineer.sandbox.docker")
+
+_HEADLESS_UI_PACKAGES: tuple[str, ...] = (
+    "streamlit",
+    "gradio",
+    "dash",
+    "nicegui",
+    "panel",
+    "customtkinter",
+    "tkinter",
+    "PyQt5",
+    "PyQt6",
+    "PySide2",
+    "PySide6",
+)
 
 
 def _materialize_sandbox_workspace(tmpdir: str, spec: SandboxSpec) -> tuple[str, str]:
@@ -113,10 +128,70 @@ def _materialize_sandbox_workspace(tmpdir: str, spec: SandboxSpec) -> tuple[str,
     sandbox_test_path = root_dir / test_filename
 
     header = (
-        "import sys\nimport os\nimport importlib\n"
+        "import sys\nimport os\nimport importlib\nimport importlib.util\nimport types\n"
         "sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n"
         "sys.path.insert(0, '/sandbox')\n"
     )
+    if spec.sandbox_filename != "__REPO_PYTEST__":
+        try:
+            _ui_src_txt = Path(spec.source_filepath).read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            _ui_src_txt = ""
+        _ui_roots: list[str] = []
+        _ui_submods: list[str] = []
+        for _pkg in _HEADLESS_UI_PACKAGES:
+            if re.search(rf"(?:^|\n)\s*(?:import|from)\s+{re.escape(_pkg)}\b", _ui_src_txt):
+                _ui_roots.append(_pkg)
+                for _sub in re.findall(rf"\b{re.escape(_pkg)}(?:\.[A-Za-z_][A-Za-z0-9_]*)+\b", _ui_src_txt):
+                    if _sub not in _ui_submods:
+                        _ui_submods.append(_sub)
+        if _ui_roots:
+            header += (
+                "class _CGDummyUI(types.ModuleType):\n"
+                "    def __init__(self, name='ui_stub'):\n"
+                "        super().__init__(name)\n"
+                "        self.__path__ = []\n"
+                "        self.__file__ = '<sandbox-ui-stub>'\n"
+                "        self.session_state = {}\n"
+                "        self.secrets = {}\n"
+                "    def __bool__(self):\n"
+                "        return False\n"
+                "    def __len__(self):\n"
+                "        return 0\n"
+                "    def __iter__(self):\n"
+                "        return iter(())\n"
+                "    def __enter__(self):\n"
+                "        return self\n"
+                "    def __exit__(self, *args):\n"
+                "        return False\n"
+                "    def __call__(self, *args, **kwargs):\n"
+                "        if len(args) == 1 and callable(args[0]) and not kwargs:\n"
+                "            return args[0]\n"
+                "        if args and isinstance(args[0], int) and 0 < args[0] <= 20:\n"
+                "            return [_CGDummyUI(self.__name__) for _ in range(args[0])]\n"
+                "        if args and isinstance(args[0], (list, tuple)) and args[0] and all(isinstance(x, (int, float)) for x in args[0]):\n"
+                "            return [_CGDummyUI(self.__name__) for _ in range(len(args[0]))]\n"
+                "        return _CGDummyUI(self.__name__)\n"
+                "    def __getattr__(self, item):\n"
+                "        if item.startswith('__') and item.endswith('__'):\n"
+                "            raise AttributeError(item)\n"
+                "        if item in ('cache_data', 'cache_resource', 'cache', 'experimental_memo', 'experimental_singleton'):\n"
+                "            def _dec(fn=None, *d_args, **d_kwargs):\n"
+                "                return fn if callable(fn) else (lambda f: f)\n"
+                "            return _dec\n"
+                "        return _CGDummyUI(f'{self.__name__}.{item}')\n"
+            )
+            for _pkg in _ui_roots:
+                header += (
+                    f"if {_pkg!r} not in sys.modules and importlib.util.find_spec({_pkg!r}) is None:\n"
+                    f"    sys.modules[{_pkg!r}] = _CGDummyUI({_pkg!r})\n"
+                )
+            for _sub in _ui_submods:
+                _root = _sub.split(".")[0]
+                header += (
+                    f"if {_sub!r} not in sys.modules and importlib.util.find_spec({_root!r}) is None:\n"
+                    f"    sys.modules[{_sub!r}] = _CGDummyUI({_sub!r})\n"
+                )
     if (
         "pytest." in spec.test_code
         and "import pytest" not in spec.test_code
@@ -128,11 +203,18 @@ def _materialize_sandbox_workspace(tmpdir: str, spec: SandboxSpec) -> tuple[str,
             "except ImportError:\n"
             "    pass\n"
         )
+    _dynamic_import_markers = (
+        "import_module",
+        "spec_from_file_location",
+        "runpy.run_path",
+        "runpy.run_module",
+    )
+    _has_dynamic_import = any(marker in spec.test_code for marker in _dynamic_import_markers)
     if wrap_pkg and pkg_modules:
         # Expose wrapped package siblings/target under bare names (e.g. `from checkout import ...`)
         for mod in pkg_modules:
             header += f"sys.modules.setdefault({mod!r}, importlib.import_module('_pkg.{mod}'))\n"
-    elif "." in module_dotted and base_mod.isidentifier():
+    elif "." in module_dotted and base_mod.isidentifier() and not _has_dynamic_import:
         # Expose nested module under its bare stem so relative imports (`from .pricing`) keep parent package
         header += (
             "try:\n"
@@ -140,19 +222,13 @@ def _materialize_sandbox_workspace(tmpdir: str, spec: SandboxSpec) -> tuple[str,
             "except Exception:\n"
             "    pass\n"
         )
-    _dynamic_import_markers = (
-        "import_module",
-        "spec_from_file_location",
-        "runpy.run_path",
-        "runpy.run_module",
-    )
     already_imports_mod = (
         f"import {base_mod}" in spec.test_code
         or f"from {base_mod}" in spec.test_code
         or f"from {module_dotted}" in spec.test_code
         or (
             (base_mod in spec.test_code or module_dotted in spec.test_code)
-            and any(marker in spec.test_code for marker in _dynamic_import_markers)
+            and _has_dynamic_import
         )
     )
     if base_mod.isidentifier() and not already_imports_mod:

@@ -347,3 +347,70 @@ def test_materialize_workspace_auto_imports_pytest_when_missing(tmp_path: Path):
     )
     assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
     assert "1 passed" in proc.stdout
+
+
+def test_materialize_workspace_shims_missing_streamlit_but_not_data_packages(tmp_path: Path):
+    app_file = tmp_path / "streamlit_movie_app.py"
+    app_file.write_text(
+        "import pickle\n"
+        "import streamlit as st\n\n"
+        "@st.cache_data\n"
+        "def fetch_poster_and_url(movie_id):\n"
+        "    return f'https://poster/{movie_id}', f'https://movie/{movie_id}'\n\n"
+        "def recommend(title):\n"
+        "    return [t for t in movies if t != title]\n\n"
+        "st.header('Movie Recommender')\n"
+        "movies = pickle.load(open('movie_list.pkl', 'rb'))\n"
+        "if st.button('Show Recommendation'):\n"
+        "    c1, c2 = st.columns(2)\n",
+        encoding="utf-8",
+    )
+
+    spec = SandboxSpec(
+        source_filepath=str(app_file),
+        test_code=(
+            "import importlib, sys\n"
+            "from unittest import mock\n\n"
+            "def test_fetch_poster_and_recommend_with_mocked_pkl():\n"
+            "    with mock.patch('builtins.open', mock.mock_open(read_data=b'data')), "
+            "mock.patch('pickle.load', return_value=['Avatar', 'Inception']):\n"
+            "        sys.modules.pop('streamlit_movie_app', None)\n"
+            "        mod = importlib.import_module('streamlit_movie_app')\n"
+            "    poster, url = mod.fetch_poster_and_url(42)\n"
+            "    assert poster == 'https://poster/42'\n"
+            "    assert url == 'https://movie/42'\n"
+            "    assert mod.recommend('Avatar') == ['Inception']\n"
+        ),
+    )
+    ws = tmp_path / "ws_streamlit"
+    ws.mkdir()
+    test_filename, _ = _materialize_sandbox_workspace(str(ws), spec)
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", test_filename, "-v"],
+        cwd=str(ws),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    assert "1 passed" in proc.stdout
+
+    # Non-UI missing packages must STILL fail loudly as ModuleNotFoundError (no silent stubbing)
+    data_mod = tmp_path / "needs_data_pkg.py"
+    data_mod.write_text("import _cg_nonexistent_data_pkg\ndef fn(): return 1\n", encoding="utf-8")
+    ws2 = tmp_path / "ws_data_pkg"
+    ws2.mkdir()
+    test_filename2, _ = _materialize_sandbox_workspace(
+        str(ws2),
+        SandboxSpec(source_filepath=str(data_mod), test_code="def test_fn():\n    assert fn() == 1\n"),
+    )
+    proc2 = subprocess.run(
+        [sys.executable, "-m", "pytest", test_filename2, "-v"],
+        cwd=str(ws2),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc2.returncode != 0
+    assert "_cg_nonexistent_data_pkg" in (proc2.stdout + proc2.stderr)

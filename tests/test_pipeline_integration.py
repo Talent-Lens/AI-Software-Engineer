@@ -720,6 +720,37 @@ class TestClassificationTableAndRepairLoops(unittest.TestCase):
         finally:
             os.unlink(src_path)
 
+    def test_top_level_side_effects_pass_module_isolation_flags(self):
+        from src.agents.test_generation import generate_test_suite_for_file
+
+        sample = (
+            "import pickle\n"
+            "import streamlit as st\n"
+            "def fetch_poster_and_url(movie_id):\n"
+            "    return f'p/{movie_id}'\n"
+            "movies = pickle.load(open('movie_list.pkl', 'rb'))\n"
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
+            f.write(sample)
+            src_path = f.name
+        try:
+            captured = {}
+
+            def _fake_gen(func_code, func_name, **kwargs):
+                captured[func_name] = kwargs
+                return "def test_ok():\n    assert True\n"
+
+            with patch("src.agents.test_generation.generate_tests_for_function", side_effect=_fake_gen):
+                gen = generate_test_suite_for_file(src_path)
+            self.assertEqual(gen["status"], "GENERATED")
+            self.assertTrue(captured["fetch_poster_and_url"]["top_level_side_effects"])
+            self.assertEqual(
+                captured["fetch_poster_and_url"]["module_name"],
+                os.path.splitext(os.path.basename(src_path))[0],
+            )
+        finally:
+            os.unlink(src_path)
+
 
 class TestAnalyzeEndpointIntegration(unittest.TestCase):
     def setUp(self):

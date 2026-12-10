@@ -203,6 +203,14 @@ def _materialize_sandbox_workspace(tmpdir: str, spec: SandboxSpec) -> tuple[str,
             "except ImportError:\n"
             "    pass\n"
         )
+    _target_parent = os.path.dirname(eff_target_rel)
+    _pkg_dotted_valid = bool(module_dotted) and all(p.isidentifier() for p in module_dotted.split("."))
+    if _target_parent and not wrap_pkg:
+        header += (
+            f"_target_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), {_target_parent!r})\n"
+            "if _target_dir not in sys.path:\n"
+            "    sys.path.append(_target_dir)\n"
+        )
     _dynamic_import_markers = (
         "import_module",
         "spec_from_file_location",
@@ -214,7 +222,7 @@ def _materialize_sandbox_workspace(tmpdir: str, spec: SandboxSpec) -> tuple[str,
         # Expose wrapped package siblings/target under bare names (e.g. `from checkout import ...`)
         for mod in pkg_modules:
             header += f"sys.modules.setdefault({mod!r}, importlib.import_module('_pkg.{mod}'))\n"
-    elif "." in module_dotted and base_mod.isidentifier() and not _has_dynamic_import:
+    elif "." in module_dotted and base_mod.isidentifier() and _pkg_dotted_valid and not _has_dynamic_import:
         # Expose nested module under its bare stem so relative imports (`from .pricing`) keep parent package
         header += (
             "try:\n"
@@ -232,7 +240,8 @@ def _materialize_sandbox_workspace(tmpdir: str, spec: SandboxSpec) -> tuple[str,
         )
     )
     if base_mod.isidentifier() and not already_imports_mod:
-        header += f"from {module_dotted} import *\n"
+        target_mod = module_dotted if (_pkg_dotted_valid or not _target_parent or wrap_pkg) else base_mod
+        header += f"from {target_mod} import *\n"
 
     footer = (
         "\n\nif __name__ == '__main__':\n"

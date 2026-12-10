@@ -414,3 +414,31 @@ def test_materialize_workspace_shims_missing_streamlit_but_not_data_packages(tmp
     )
     assert proc2.returncode != 0
     assert "_cg_nonexistent_data_pkg" in (proc2.stdout + proc2.stderr)
+
+
+def test_materialize_workspace_resolves_nested_space_dir_imports(tmp_path: Path):
+    repo = tmp_path / "repo"
+    sub = repo / "100 days of ml"
+    sub.mkdir(parents=True)
+    target = sub / "day25.py"
+    target.write_text("def clean(v):\n    return v.strip().lower()\n", encoding="utf-8")
+
+    spec = SandboxSpec(
+        source_filepath=str(target),
+        test_code="def test_clean():\n    assert clean(' HI ') == 'hi'\n",
+        repo_root=str(repo),
+        target_relpath="100 days of ml/day25.py",
+    )
+    ws = tmp_path / "ws_space"
+    ws.mkdir()
+    test_filename, _ = _materialize_sandbox_workspace(str(ws), spec)
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", test_filename, "-v"],
+        cwd=str(ws),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    assert "1 passed" in proc.stdout

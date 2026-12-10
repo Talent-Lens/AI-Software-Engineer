@@ -575,6 +575,7 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
     try {
       // 2. Attempt Backend Analysis Endpoint
       let parsedFiles: CodeFile[] = [];
+      let usedBackendRepoAnalysis = false;
 
       try {
         let backendResult: any = await analyzeGithubRepository(cleanUrl, repoToken || undefined, 10, true);
@@ -612,6 +613,7 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
           }
         }
         if (backendResult && Array.isArray(backendResult.files) && backendResult.files.length > 0) {
+          usedBackendRepoAnalysis = true;
           parsedFiles = backendResult.files.map((f: any, idx: number) => {
             const securityIssues = Array.isArray(f.security_issues) ? f.security_issues : [];
             const proposedFix = f.proposed_fix || f.patched_code || f.original_code || '';
@@ -791,8 +793,12 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
       onSelectFile(parsedFiles[0]);
       setPrRepoUrl(`https://github.com/${owner}/${repo}`);
       setGithubUrl('');
-      setStage('scanning');
-      onRunPipeline(parsedFiles[0]);
+      if (usedBackendRepoAnalysis) {
+        setStage('results');
+      } else {
+        setStage('scanning');
+        onRunPipeline(parsedFiles[0]);
+      }
 
     } catch (err: any) {
       setIndexError(err.message || 'Failed to analyze repository');

@@ -990,7 +990,7 @@ def _emit_node_completion(
         sb_status = out.get("sandbox_status", "skipped")
         sb_reason = str(out.get("sandbox_reason") or "").strip()
         an_summary = f"{classification} (fix={fix_status})"
-        if sb_reason and sb_status not in ("verified", "skipped"):
+        if sb_reason and sb_status not in ("verified", "passed", "skipped"):
             an_summary = f"{an_summary}: {sb_reason[:140]}"
         emitter(_make_node_event(
             "node_finished", run_id=run_id, job_id=job_id, tenant_id=tenant_id, file=file,

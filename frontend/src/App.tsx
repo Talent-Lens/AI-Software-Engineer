@@ -473,6 +473,8 @@ export const App: React.FC = () => {
         sandboxStatus: 'unavailable',
         sandboxReason: errMsg,
         sandboxResults: errorSandbox,
+        sandboxResultsOriginal: errorSandbox,
+        sandboxResultsPatched: undefined,
         testAnalysis: errorAnalysis,
         pipelineStatus: 'failed',
         backendErrors: [errMsg],

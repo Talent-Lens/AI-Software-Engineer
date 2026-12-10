@@ -442,3 +442,37 @@ def test_materialize_workspace_resolves_nested_space_dir_imports(tmp_path: Path)
     )
     assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
     assert "1 passed" in proc.stdout
+
+
+def test_deterministic_fallback_does_not_import_target_module_with_side_effects(tmp_path: Path):
+    from src.llm.fallbacks import deterministic_test_generation_fallback
+
+    movie = tmp_path / "movie.py"
+    movie.write_text(
+        "with open('tmdb_5000_movies.csv', 'rb') as f:\n"
+        "    data = f.read()\n\n"
+        "def convert(text):\n"
+        "    return []\n",
+        encoding="utf-8",
+    )
+
+    fallback_code = deterministic_test_generation_fallback("def convert(text):\n    return []\n", "convert")
+    ws = tmp_path / "ws_fallback"
+    ws.mkdir()
+    test_filename, _ = _materialize_sandbox_workspace(
+        str(ws),
+        SandboxSpec(source_filepath=str(movie), test_code=fallback_code),
+    )
+
+    materialized = (ws / test_filename).read_text(encoding="utf-8")
+    assert "from movie import *" not in materialized
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", test_filename, "-v"],
+        cwd=str(ws),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    assert "2 passed" in proc.stdout

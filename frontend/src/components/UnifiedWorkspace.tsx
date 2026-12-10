@@ -47,7 +47,8 @@ import {
   Search,
   FileArchive,
   FileCode2,
-  RotateCw
+  RotateCw,
+  XCircle
 } from 'lucide-react';
 import { DiffEditor } from '@monaco-editor/react';
 import { CodeFile, FileProgressState, PipelineEvent, PipelineExecutionState, UserPublic } from '../types';
@@ -1970,17 +1971,17 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
                         const info = getSandboxDisplayInfo(currentFile);
                         return (
                           <>
-                            <CheckCircle2
-                              className={`w-3.5 h-3.5 ${
-                                info.tone === 'emerald'
-                                  ? 'text-emerald-400'
-                                  : info.tone === 'rose'
-                                  ? 'text-rose-400'
-                                  : info.tone === 'amber'
-                                  ? 'text-amber-400'
-                                  : 'text-slate-400'
-                              }`}
-                            />
+                            {info.tone === 'rose' ? (
+                              <XCircle className="w-3.5 h-3.5 text-rose-400" />
+                            ) : info.tone === 'amber' ? (
+                              <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+                            ) : (
+                              <CheckCircle2
+                                className={`w-3.5 h-3.5 ${
+                                  info.tone === 'emerald' ? 'text-emerald-400' : 'text-slate-400'
+                                }`}
+                              />
+                            )}
                             <span>Docker Pytest Sandbox ({info.badgeText})</span>
                           </>
                         );

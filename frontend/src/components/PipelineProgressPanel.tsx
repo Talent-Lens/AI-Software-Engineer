@@ -87,9 +87,9 @@ function renderOutcomeBadges(nodeId: string, progress: FileNodeProgress) {
       const tone =
         sbStatus === 'verified'
           ? 'emerald'
-          : sbStatus === 'unverified'
+          : sbStatus === 'unverified' || sbStatus === 'unavailable'
             ? 'amber'
-            : sbStatus === 'unavailable'
+            : sbStatus === 'failed'
               ? 'rose'
               : 'slate';
       badges.push(

@@ -362,3 +362,25 @@ def test_top_level_script_without_functions_generates_module_tests_instead_of_sk
     assert res_llm["status"] == "GENERATED"
     assert tracker["count"] == 1
     assert "__module__" in res_llm["per_function"]
+
+
+def test_call_groq_for_tests_caps_retry_wait_budget_when_unset(monkeypatch):
+    import src.agents.llm_client as llm_client
+    import src.agents.test_generation as tg
+
+    monkeypatch.delenv("GROQ_MAX_RETRY_WAIT_SECONDS", raising=False)
+    captured = {}
+
+    def fake_call_groq_chat(**kwargs):
+        captured.update(kwargs)
+        return "def test_ok():\n    assert True\n"
+
+    monkeypatch.setattr(llm_client, "call_groq_chat", fake_call_groq_chat)
+    out = tg._call_groq_for_tests("write tests")
+    assert "def test_ok" in out
+    assert captured["max_wait_seconds"] == 10.0
+
+    monkeypatch.setenv("GROQ_MAX_RETRY_WAIT_SECONDS", "25")
+    captured.clear()
+    tg._call_groq_for_tests("write tests")
+    assert captured["max_wait_seconds"] is None

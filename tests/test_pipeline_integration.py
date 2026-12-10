@@ -353,6 +353,64 @@ class TestClassificationTableAndRepairLoops(unittest.TestCase):
         self.assertEqual(to["classification"], "timeout")
         self.assertIsNone(to["loop_target"])
 
+    def test_pickling_error_magicmock_and_unmocked_csv_classify_as_test_code_error(self):
+        import tempfile
+        from src.agents.test_generation import classify_sandbox_failure
+
+        # 1. _pickle.PicklingError caused by MagicMock reaching unmocked pickle.dump
+        res_pickle = classify_sandbox_failure(
+            "convert",
+            "movie.py",
+            "from unittest import mock\ndef test_c(): pass\n",
+            {
+                "status": "FAILED",
+                "exit_code": 1,
+                "passed_count": 0,
+                "failed_count": 1,
+                "executed_in_container": True,
+                "error_traceback": (
+                    "movie.py:167: in <module>\n"
+                    "    pickle.dump(new, open('movie_list.pkl', 'wb'))\n"
+                    "E   _pickle.PicklingError: Can't pickle <class 'unittest.mock.MagicMock'>"
+                ),
+            },
+        )
+        self.assertEqual(res_pickle["classification"], "test_code_error")
+        self.assertTrue(res_pickle["refinable"])
+
+        # 2. Top-level pd.read_csv side effect unmocked in test calling import_module -> refinable test_code_error
+        with tempfile.TemporaryDirectory() as tmpdir:
+            movie_path = os.path.join(tmpdir, "movie.py")
+            with open(movie_path, "w", encoding="utf-8") as fh:
+                fh.write("import pandas as pd\nmovies = pd.read_csv('tmdb_5000_movies.csv')\ndef recommend(m): return []\n")
+
+            csv_err = {
+                "status": "ERROR",
+                "exit_code": 2,
+                "passed_count": 0,
+                "failed_count": 0,
+                "executed_in_container": True,
+                "error_traceback": "FileNotFoundError: [Errno 2] No such file or directory: 'tmdb_5000_movies.csv'",
+            }
+            unmocked = classify_sandbox_failure(
+                "recommend",
+                movie_path,
+                "import importlib\ndef test_r(): importlib.import_module('movie')\n",
+                csv_err,
+            )
+            self.assertEqual(unmocked["classification"], "test_code_error")
+            self.assertTrue(unmocked["refinable"])
+
+            # Once test patches read_csv, a remaining external asset miss stays dependency_unavailable
+            mocked = classify_sandbox_failure(
+                "recommend",
+                movie_path,
+                "import importlib\nfrom unittest import mock\ndef test_r():\n    with mock.patch('pandas.read_csv'):\n        importlib.import_module('movie')\n",
+                csv_err,
+            )
+            self.assertEqual(mocked["classification"], "dependency_unavailable")
+            self.assertFalse(mocked["refinable"])
+
     @patch("graph.analyze_and_explain")
     @patch("src.agents.test_generation.execute_tests_in_sandbox")
     @patch("src.agents.test_generation.generate_tests_for_function")

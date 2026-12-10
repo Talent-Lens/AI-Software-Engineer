@@ -210,13 +210,21 @@ def _call_ollama_with_timeout(prompt: str, timeout: float = DEFAULT_LLM_TIMEOUT)
 
 def _call_groq_for_tests(prompt: str, timeout: float = DEFAULT_LLM_TIMEOUT, task_tier: str = "strong") -> str | None:
     from src.agents.llm_client import call_groq_chat
+    from src.config import get_settings
 
+    # Cap per-call 429 retry sleep so multi-function files fail over quickly instead of timing out.
+    max_wait = (
+        None
+        if os.getenv("GROQ_MAX_RETRY_WAIT_SECONDS")
+        else min(float(get_settings().groq_max_retry_wait_seconds), 10.0)
+    )
     res = call_groq_chat(
         messages=[{"role": "user", "content": prompt}],
         requested_max_tokens=3000,
         temperature=0.1,
         json_mode=False,
         timeout=timeout,
+        max_wait_seconds=max_wait,
         task_tier=task_tier,
     )
     if res is None:
@@ -290,10 +298,11 @@ def generate_tests_for_function(
     if top_level_side_effects and module_name:
         import_constraint = (
             f"- IMPORTANT: `{module_name}.py` executes top-level data loading or UI code on import. "
-            f"Do NOT rely on implicit top-level import; inside each test function, patch external file/data/HTTP calls "
-            f"(e.g. `builtins.open`, `pickle.load` returning `MagicMock()`, `requests.get`) BEFORE importing `{module_name}` via "
-            f"`sys.modules.pop({module_name!r}, None); mod = importlib.import_module({module_name!r})`, "
-            f"set any needed module globals (e.g. `mod.movies`, `mod.similarity`) to small synthetic test fixtures, and call `mod.{func_name}(...)`."
+            f"Do NOT rely on implicit top-level import; inside each test function, patch ALL external file/data/HTTP/serialization calls "
+            f"(e.g. `pandas.read_csv`, `pickle.load` returning `MagicMock()`, `pickle.dump`, `joblib.dump`, `builtins.open` using `unittest.mock.mock_open()`, and `requests.get`) "
+            f"BEFORE importing `{module_name}` via `sys.modules.pop({module_name!r}, None); mod = importlib.import_module({module_name!r})`, "
+            f"set any needed module globals (e.g. `mod.movies`, `mod.similarity`) to small synthetic test fixtures, and call `mod.{func_name}(...)`. "
+            f"Never leave `pickle.dump` or `builtins.open` unmocked when `pandas.read_csv` returns a `MagicMock` (that raises `PicklingError: Can't pickle MagicMock`)."
         )
     else:
         import_constraint = (
@@ -431,7 +440,7 @@ def refine_failing_tests(
         "\n- This target is a top-level script module (`__module__`): pop it from `sys.modules` before `importlib.import_module(...)` inside each test, read source files BEFORE patching `builtins.open`, mock external datasets/libraries cleanly, and avoid brittle mock call-count/argument assertions."
         if func_name == "__module__"
         else (
-            f"\n- `{os.path.basename(filepath)}` executes top-level data/UI statements on import: patch `builtins.open` / `pickle.load` (returning `MagicMock()`) BEFORE importing `{os.path.splitext(os.path.basename(filepath))[0]}` via `sys.modules.pop(..., None); mod = importlib.import_module(...)`, set synthetic module globals if needed, and call `mod.{func_name}(...)`."
+            f"\n- `{os.path.basename(filepath)}` executes top-level data/UI statements on import: patch ALL of `pandas.read_csv`, `pickle.load` (returning `MagicMock()`), `pickle.dump`, `joblib.dump`, `builtins.open` (`mock_open`), and `requests.get` BEFORE importing `{os.path.splitext(os.path.basename(filepath))[0]}` via `sys.modules.pop(..., None); mod = importlib.import_module(...)`, set synthetic module globals if needed, and call `mod.{func_name}(...)` (never let a `MagicMock` reach an unmocked `pickle.dump`)."
             if filepath and _has_top_level_side_effects(filepath)
             else ""
         )
@@ -600,6 +609,24 @@ def classify_sandbox_failure(
     )
     if missing_asset_match:
         missing_asset = os.path.basename(missing_asset_match.group(1))
+        has_side_effects_source = os.path.isfile(source_filepath) and _has_top_level_side_effects(source_filepath)
+        asset_lower = missing_asset.lower()
+        test_lacks_io_mock = (
+            "patch" not in test_code
+            or (".csv" in asset_lower and "read_csv" not in test_code)
+            or ((".pkl" in asset_lower or ".pickle" in asset_lower) and "pickle.load" not in test_code and "builtins.open" not in test_code)
+            or (".joblib" in asset_lower and "joblib.load" not in test_code and "builtins.open" not in test_code)
+        )
+        if has_side_effects_source and test_lacks_io_mock and ("import_module" in test_code or f"import {source_stem}" in test_code):
+            return {
+                "classification": "test_code_error",
+                "refinable": True,
+                "missing_module": missing_asset,
+                "reason": (
+                    f"Generated test imported `{source_stem}` without mocking top-level load of '{missing_asset}' "
+                    "(patch pandas.read_csv / pickle.load / pickle.dump / builtins.open before importlib.import_module)."
+                ),
+            }
         return {
             "classification": "dependency_unavailable",
             "refinable": False,
@@ -607,6 +634,17 @@ def classify_sandbox_failure(
             "reason": (
                 f"External data file not available in isolated sandbox: '{missing_asset}'. "
                 "Binary datasets are excluded from sandbox execution."
+            ),
+        }
+
+    # Unmocked pickle.dump receiving a MagicMock from mocked read_csv/data loaders is a test setup issue
+    if "PicklingError" in combined and "MagicMock" in combined:
+        return {
+            "classification": "test_code_error",
+            "refinable": True,
+            "reason": (
+                "Generated test injected a MagicMock that reached an unmocked pickle/serialization call; "
+                "patch `pickle.dump` / `builtins.open` alongside `pandas.read_csv` before importing the module."
             ),
         }
 

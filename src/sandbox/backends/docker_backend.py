@@ -230,6 +230,10 @@ def _materialize_sandbox_workspace(tmpdir: str, spec: SandboxSpec) -> tuple[str,
             "except Exception:\n"
             "    pass\n"
         )
+    is_deterministic_fallback = (
+        "Deterministic fallback test verifying" in spec.test_code
+        or "Safe AST/compile verification" in spec.test_code
+    )
     already_imports_mod = (
         f"import {base_mod}" in spec.test_code
         or f"from {base_mod}" in spec.test_code
@@ -239,7 +243,7 @@ def _materialize_sandbox_workspace(tmpdir: str, spec: SandboxSpec) -> tuple[str,
             and _has_dynamic_import
         )
     )
-    if base_mod.isidentifier() and not already_imports_mod:
+    if base_mod.isidentifier() and not already_imports_mod and not is_deterministic_fallback:
         target_mod = module_dotted if (_pkg_dotted_valid or not _target_parent or wrap_pkg) else base_mod
         header += f"from {target_mod} import *\n"
 

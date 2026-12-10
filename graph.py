@@ -682,6 +682,17 @@ def analyze_test_results_node(state: PipelineState) -> dict:
         elif orig_sandbox.get("status") == "PASSED" and patch_status != "applied" and orig_sandbox.get("executed_in_container"):
             sandbox_status = "verified"
             sandbox_reason = "Original tests executed and passed in sandbox."
+        elif (
+            both_executed
+            and orig_sandbox.get("status") == "PASSED"
+            and patch_sandbox.get("status") == "PASSED"
+            and (orig_sandbox.get("passed_count", 0) or 0) > 0
+            and (patch_sandbox.get("passed_count", 0) or 0) > 0
+            and fix_status != "rejected"
+            and classification != "fix_security_regression"
+        ):
+            sandbox_status = "passed"
+            sandbox_reason = analysis.get("summary") or "Both original and patched tests executed and passed in sandbox (no regression detected)."
         else:
             sandbox_status = "failed"
             sandbox_reason = analysis.get("summary") or "Sandbox verification did not pass."

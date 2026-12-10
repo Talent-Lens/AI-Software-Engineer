@@ -932,6 +932,32 @@ class TestClassificationTableAndRepairLoops(unittest.TestCase):
         self.assertIsNone(func_ambig["loop_target"])
         self.assertIn("AssertionError: assert 3 == 4", func_ambig["summary"])
 
+    def test_sandbox_status_is_passed_on_no_regression_and_failed_on_security_rejection(self):
+        import time
+        import graph as g_mod
+
+        pass_payload = {**_sandbox_pass(), "per_function": {"f": _sandbox_pass()}}
+        base_state = {
+            "filepath": "movie.py",
+            "test_generation": {"status": "GENERATED", "per_function": {"f": "def test_f(): assert True\n"}, "generation_errors": {}},
+            "sandbox_results_original": pass_payload,
+            "sandbox_results_patched": pass_payload,
+            "patch_status": "applied",
+            "review": {"approved": False},
+            "attempts": 3,
+            "test_attempts": 1,
+            "repair_attempts": 0,
+            "pipeline_start_time": time.time(),
+            "throttle_wait_base": 0.0,
+        }
+        res_pass = g_mod.analyze_test_results_node({**base_state, "security_diff": {"has_new_high_or_critical": False}})
+        self.assertEqual(res_pass["fix_status"], "no_regression")
+        self.assertEqual(res_pass["sandbox_status"], "passed")
+
+        res_rej = g_mod.analyze_test_results_node({**base_state, "security_diff": {"has_new_high_or_critical": True}})
+        self.assertEqual(res_rej["fix_status"], "rejected")
+        self.assertEqual(res_rej["sandbox_status"], "failed")
+
     @patch("src.agents.test_generation.execute_tests_in_sandbox")
     @patch("src.agents.test_generation.refine_failing_tests")
     @patch("src.agents.test_generation.generate_tests_for_function")

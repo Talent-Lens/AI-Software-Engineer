@@ -1772,10 +1772,14 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
                     <span
                       title={currentFile.sandboxReason || 'Sandbox verification status'}
                       className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
-                        currentFile.sandboxStatus === 'verified' || currentFile.fixStatus === 'verified'
+                        currentFile.sandboxStatus === 'verified' ||
+                        currentFile.sandboxStatus === 'passed' ||
+                        currentFile.fixStatus === 'verified'
                           ? 'bg-emerald-950/60 border-emerald-500/30 text-emerald-300'
                           : currentFile.sandboxStatus === 'unavailable' || currentFile.fixStatus === 'unverified'
                           ? 'bg-amber-950/60 border-amber-500/30 text-amber-300'
+                          : currentFile.sandboxStatus === 'failed'
+                          ? 'bg-rose-950/60 border-rose-500/30 text-rose-300'
                           : 'bg-slate-800/80 border-slate-600/40 text-slate-300'
                       }`}
                     >

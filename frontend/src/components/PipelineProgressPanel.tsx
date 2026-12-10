@@ -85,7 +85,7 @@ function renderOutcomeBadges(nodeId: string, progress: FileNodeProgress) {
     const sbStatus = meta.sandbox_status ? String(meta.sandbox_status) : undefined;
     if (sbStatus) {
       const tone =
-        sbStatus === 'verified'
+        sbStatus === 'verified' || sbStatus === 'passed'
           ? 'emerald'
           : sbStatus === 'unverified' || sbStatus === 'unavailable'
             ? 'amber'
@@ -271,13 +271,28 @@ const NodeList: React.FC<{
               {(() => {
                 const detailReason =
                   prog.reason ||
-                  (step.id === 'sandbox' && prog.metadata?.sandbox_status && prog.metadata.sandbox_status !== 'verified'
+                  (step.id === 'sandbox' &&
+                  prog.metadata?.sandbox_status &&
+                  prog.metadata.sandbox_status !== 'verified' &&
+                  prog.metadata.sandbox_status !== 'passed'
                     ? String(prog.metadata.sandbox_reason || '')
                     : '') ||
                   (step.id === 'context' && prog.metadata?.context_status === 'unavailable'
                     ? String(prog.metadata.context_reason || '')
                     : '');
-                if (!detailReason || (!isSkipped && !isFailed && !isRetrying && !(step.id === 'sandbox' && prog.metadata?.sandbox_status && prog.metadata.sandbox_status !== 'verified') && !(step.id === 'context' && prog.metadata?.context_status === 'unavailable'))) {
+                if (
+                  !detailReason ||
+                  (!isSkipped &&
+                    !isFailed &&
+                    !isRetrying &&
+                    !(
+                      step.id === 'sandbox' &&
+                      prog.metadata?.sandbox_status &&
+                      prog.metadata.sandbox_status !== 'verified' &&
+                      prog.metadata.sandbox_status !== 'passed'
+                    ) &&
+                    !(step.id === 'context' && prog.metadata?.context_status === 'unavailable'))
+                ) {
                   return null;
                 }
                 return (

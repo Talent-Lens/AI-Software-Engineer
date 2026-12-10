@@ -531,6 +531,9 @@ async def fetch_and_analyze_repository(
                             max_files=eff_max_files,
                             job_id=job_id,
                         )
+                    except Exception as bg_err:
+                        logger.error("Background repo analysis failed for job=%s: %s", job_id, bg_err, exc_info=True)
+                        orchestrator.job_store.update_job_status(job_id, "failed", error=str(bg_err))
                     finally:
                         shutil.rmtree(workdir, ignore_errors=True)
 

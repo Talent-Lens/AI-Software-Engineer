@@ -589,10 +589,23 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
             errorMessage: null,
           });
           const pollController = new AbortController();
-          const maxPollMs = 300_000;
+          const maxPollMs = 480_000;
           const pollStart = Date.now();
+          let consecutivePollErrors = 0;
+          let completedJob = false;
           while (!pollController.signal.aborted && Date.now() - pollStart < maxPollMs) {
-            const job = await fetchJobStatus(backendResult.job_id, pollController.signal);
+            let job: any;
+            try {
+              job = await fetchJobStatus(backendResult.job_id, pollController.signal);
+              consecutivePollErrors = 0;
+            } catch (pollErr: any) {
+              consecutivePollErrors += 1;
+              if (consecutivePollErrors >= 4) {
+                throw pollErr;
+              }
+              await new Promise(resolve => setTimeout(resolve, 1500));
+              continue;
+            }
             const evs: PipelineEvent[] = Array.isArray(job.events) ? job.events : [];
             const fpMap = reducePipelineEvents(pipelineState.spec || null, evs);
             setRepoJobProgress({
@@ -604,12 +617,16 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
             });
             if (job.status === 'completed') {
               backendResult = job.final_report || { files: job.partial_results || [], repo_id: job.repo_id };
+              completedJob = true;
               break;
             }
             if (job.status === 'failed' || job.status === 'cancelled') {
               throw new Error(job.error || `Repository analysis job ${job.status}.`);
             }
-            await new Promise(resolve => setTimeout(resolve, 750));
+            await new Promise(resolve => setTimeout(resolve, 1000));
+          }
+          if (!completedJob) {
+            throw new Error('Backend repository analysis timed out waiting for completion.');
           }
         }
         if (backendResult && Array.isArray(backendResult.files) && backendResult.files.length > 0) {
@@ -617,8 +634,17 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
           parsedFiles = backendResult.files.map((f: any, idx: number) => {
             const securityIssues = Array.isArray(f.security_issues) ? f.security_issues : [];
             const proposedFix = f.proposed_fix || f.patched_code || f.original_code || '';
-            const sandboxOrig = f.sandbox_results_original || f.sandbox_results;
-            const sandboxRes = f.sandbox_results || sandboxOrig;
+            const rawOrig = f.sandbox_results_original && f.sandbox_results_original.status
+              ? f.sandbox_results_original
+              : undefined;
+            const rawPrimary = f.sandbox_results && f.sandbox_results.status
+              ? f.sandbox_results
+              : undefined;
+            const rawPatched = f.sandbox_results_patched && f.sandbox_results_patched.status
+              ? f.sandbox_results_patched
+              : undefined;
+            const sandboxOrig = rawOrig || rawPrimary;
+            const sandboxRes = rawPrimary || sandboxOrig;
             return {
               id: f.id || `${f.path || f.name}-${idx}`,
               name: f.name,
@@ -634,7 +660,7 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
               testGeneration: f.test_generation,
               sandboxResults: sandboxRes,
               sandboxResultsOriginal: sandboxOrig,
-              sandboxResultsPatched: f.sandbox_results_patched,
+              sandboxResultsPatched: rawPatched,
               testAnalysis: f.test_analysis,
               securityDiff: f.security_diff,
               proposedFixEntries: f.proposed_fixes || (Array.isArray(f.proposed_fix) ? f.proposed_fix : []),
@@ -660,6 +686,9 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
         }
       } catch (backendErr: any) {
         console.warn('Backend analyze-repo notice:', backendErr.message);
+        setRepoNoticeMsg(
+          `Backend repo job did not complete (${backendErr.message}). Falling back to per-file client scan — click "Run Sandbox Analysis" on other files if needed.`
+        );
         // If backend returned a specific client error (like 404 repo not found or 403), show friendly prompt
         if (backendErr.message.includes('not found') || backendErr.message.includes('access denied')) {
           throw new Error(`This looks private. Connect it via GitHub to scan it.`);
@@ -2073,9 +2102,19 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
                       return (
                         <div className="space-y-3">
                           <div className="p-3 rounded-xl bg-[#0a0b10] border border-[#232638] space-y-2">
-                            <div className="flex items-center justify-between text-xs gap-2">
+                            <div className="flex items-center justify-between text-xs gap-2 flex-wrap">
                               <span className="font-semibold text-white">{info.headline}</span>
                               <div className="flex items-center gap-2">
+                                {!srOrig && !sr && !pipelineState.isExecuting && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onRunPipeline(currentFile)}
+                                    data-testid="run-sandbox-analysis-btn"
+                                    className="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-[10px] transition-colors cursor-pointer"
+                                  >
+                                    Run Sandbox Analysis
+                                  </button>
+                                )}
                                 <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-[#151722] border border-[#232638] text-slate-300">
                                   Repair attempt {repairAttempts} of 2
                                 </span>

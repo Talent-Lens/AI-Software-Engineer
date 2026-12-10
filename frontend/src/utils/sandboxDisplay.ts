@@ -90,6 +90,14 @@ export function formatPatchedContainerSummary(file?: CodeFile | null): string {
   if (file.analysisMode === 'deterministic_fallback' || file.staticOnlyReason) {
     return 'Skipped (LLM degraded fallback — no automated fix proposed)';
   }
+  if (
+    !file.patchStatus &&
+    !file.sandboxResults &&
+    !file.sandboxResultsOriginal &&
+    !file.sandboxResultsPatched
+  ) {
+    return 'Not run';
+  }
   if (file.patchStatus === 'no_fix_proposed' || !file.patchStatus) {
     if (!file.hasBug && !file.hasSecurityRisk) {
       return 'Skipped (no bugs found — patch not needed)';

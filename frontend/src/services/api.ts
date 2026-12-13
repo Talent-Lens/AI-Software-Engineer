@@ -277,7 +277,8 @@ export async function analyzeGithubRepository(
   repoUrl: string,
   token?: string,
   maxFiles: number = 10,
-  asyncMode: boolean = false
+  asyncMode: boolean = false,
+  branch?: string
 ): Promise<{
   status: string;
   job_id?: string;
@@ -294,6 +295,7 @@ export async function analyzeGithubRepository(
     body: JSON.stringify({
       repo_url: repoUrl,
       token: token || undefined,
+      branch: branch || undefined,
       max_files: maxFiles,
       async_mode: asyncMode,
     }),
@@ -793,7 +795,9 @@ export function logoutUser(): void {
 // ==========================================
 
 export async function fetchGitHubConnectUrl(): Promise<string> {
-  const res = await authFetch(`${API_BASE_URL}/api/v1/github/app/connect`, {
+  const redirectOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+  const query = redirectOrigin ? `?redirect_origin=${encodeURIComponent(redirectOrigin)}` : '';
+  const res = await authFetch(`${API_BASE_URL}/api/v1/github/app/connect${query}`, {
     headers: {
       'Content-Type': 'application/json',
     },

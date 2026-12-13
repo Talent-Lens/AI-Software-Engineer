@@ -357,6 +357,7 @@ async def fetch_and_analyze_repository(
     db: Optional[Session] = None,
     async_mode: bool = False,
     tenant_id: str = "default",
+    branch: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Fetch repository files from GitHub, materialize them into an isolated workspace,
@@ -398,7 +399,7 @@ async def fetch_and_analyze_repository(
             raise ValueError(f"GitHub API returned error {repo_res.status_code}: {repo_res.text}")
 
         repo_data = repo_res.json()
-        default_branch = repo_data.get("default_branch", "main")
+        default_branch = (branch.strip() if branch and branch.strip() else repo_data.get("default_branch", "main"))
 
         # 2. Fetch Git Tree recursively
         tree_url = f"https://api.github.com/repos/{owner}/{repo}/git/trees/{default_branch}?recursive=1"

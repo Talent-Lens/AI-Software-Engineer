@@ -18,13 +18,13 @@ interface QuickTourModalProps {
 
 const DEMO_CHAPTERS = [
   { id: 'intro', label: 'Intro & Overview', time: 0, display: '0:00' },
-  { id: 'github', label: 'GitHub Connect & Inputs', time: 6, display: '0:06' },
-  { id: 'graphrag', label: 'AST + Hybrid GraphRAG', time: 11.5, display: '0:11' },
-  { id: 'nodes', label: '8-Node LangGraph Loop', time: 16.5, display: '0:16' },
-  { id: 'diff', label: 'Diff, OWASP & Sandbox', time: 24.5, display: '0:24' },
-  { id: 'chat', label: 'Code Q&A Chat', time: 30.5, display: '0:30' },
-  { id: 'pr', label: 'Sandbox PR & MCP', time: 36, display: '0:36' },
-  { id: 'benchmarks', label: 'Benchmarks & Triage', time: 41, display: '0:41' },
+  { id: 'github', label: 'GitHub Connect & Inputs', time: 2, display: '0:02' },
+  { id: 'graphrag', label: 'AST + Hybrid GraphRAG', time: 6, display: '0:06' },
+  { id: 'nodes', label: '8-Node LangGraph Loop', time: 8, display: '0:08' },
+  { id: 'diff', label: 'Diff, OWASP & Sandbox', time: 18, display: '0:18' },
+  { id: 'chat', label: 'Code Q&A Chat', time: 33, display: '0:33' },
+  { id: 'pr', label: 'Sandbox PR & MCP', time: 37, display: '0:37' },
+  { id: 'benchmarks', label: 'Benchmarks & Triage', time: 44, display: '0:44' },
 ];
 
 const PIPELINE_STEPS = [
@@ -128,11 +128,11 @@ export const QuickTourModal: React.FC<QuickTourModalProps> = ({
                   How CodeGuardian Works
                 </h3>
                 <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 font-semibold">
-                  Silent Flow Walkthrough
+                  Movie Recommender Technical Demo
                 </span>
               </div>
               <p className="text-xs text-[#94a3b8]">
-                Interactive product walkthrough covering GitHub Connect, GraphRAG, 8-Node LangGraph, Sandbox, Q&amp;A, PRs &amp; Benchmarks.
+                Full technical walkthrough on a Movie Recommender System: GitHub App, GraphRAG, 8-Node LangGraph, Dual Sandbox, PRs &amp; 15-Repo Benchmarks.
               </p>
             </div>
           </div>
@@ -201,7 +201,7 @@ export const QuickTourModal: React.FC<QuickTourModalProps> = ({
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-semibold uppercase tracking-wider text-[#94a3b8]">
-                    Jump to Workflow Chapter (0:52 Silent Tour)
+                    Jump to Workflow Chapter (0:56 Live UI Tour)
                   </span>
                   <span className="text-[10px] text-indigo-300">
                     Click any step to seek directly

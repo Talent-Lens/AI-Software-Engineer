@@ -151,6 +151,7 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
 
   // Real GitHub App Integration States
   const [realRepos, setRealRepos] = useState<any[]>([]);
+  const realReposRef = useRef<any[]>([]);
   const [isLoadingGithub, setIsLoadingGithub] = useState<boolean>(false);
   const [isRefreshingRepos, setIsRefreshingRepos] = useState<boolean>(false);
   const [repoNoticeMsg, setRepoNoticeMsg] = useState<string | null>(null);
@@ -187,7 +188,27 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
           avatarUrl: res.installation.account_avatar_url || '',
         });
         const fetchedRepos = res.repos || [];
+        realReposRef.current = fetchedRepos;
         setRealRepos(fetchedRepos);
+
+        // Auto-upgrade an active public URL scan if the user just authorized that repo on GitHub
+        const currentSource = scanSourceRef.current;
+        if (currentSource?.type === 'public_url' && currentSource.owner && currentSource.repo) {
+          const targetFull = `${currentSource.owner}/${currentSource.repo}`.toLowerCase();
+          const authorizedMatch = fetchedRepos.find(
+            (r: any) => (r.fullName || '').toLowerCase() === targetFull
+          );
+          if (authorizedMatch) {
+            updateScanSource({
+              type: 'connected_repo',
+              repoFullName: authorizedMatch.fullName,
+              repoId: authorizedMatch.id,
+              branch: authorizedMatch.defaultBranch || 'main',
+              installationId: res.installation.installation_id || installationId || undefined,
+            });
+            setIsReadOnlyScan(false);
+          }
+        }
 
         // Preserve current selection if it still exists in the refreshed list
         const targetId = preserveSelectedId !== undefined ? preserveSelectedId : selectedRepoId;
@@ -207,6 +228,7 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
       } else {
         setIsGithubConnected(false);
         setGithubUser(null);
+        realReposRef.current = [];
         setRealRepos([]);
         setSelectedRepoId('');
       }
@@ -340,9 +362,12 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
   const [prStatusMsg, setPrStatusMsg] = useState<string | null>(null);
   const [prLoading, setPrLoading] = useState<boolean>(false);
   const [createdPrUrl, setCreatedPrUrl] = useState<string>('');
+  const [manualTargetRepoFullName, setManualTargetRepoFullName] = useState<string>('');
+  const [manualTargetBranch, setManualTargetBranch] = useState<string>('main');
+  const [manualTargetFilePath, setManualTargetFilePath] = useState<string>('');
 
   // Structured Scan Source Context
-  const [scanSource, setScanSource] = useState<{
+  type ScanSourceState = {
     type: 'connected_repo' | 'public_url' | 'upload' | 'snippet';
     repoFullName?: string;
     repoId?: string;
@@ -351,10 +376,54 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
     owner?: string;
     repo?: string;
     url?: string;
-  } | null>(null);
+  } | null;
+
+  const [scanSource, setScanSource] = useState<ScanSourceState>(null);
+  const scanSourceRef = useRef<ScanSourceState>(null);
+  const updateScanSource = (next: ScanSourceState) => {
+    scanSourceRef.current = next;
+    setScanSource(next);
+  };
 
   // Active workspace file
   const currentFile = selectedFile || (files.length > 0 ? files[0] : null);
+  const activeFileIdRef = useRef<string | undefined>(undefined);
+  activeFileIdRef.current = currentFile?.id;
+
+  // Editable Proposed Fix tracking (keeps DiffEditor modified pane editable without cursor reset)
+  const [editedFixes, setEditedFixes] = useState<Record<string, string>>({});
+  const editedFixesRef = useRef<Record<string, string>>({});
+  const [diffSeedByFile, setDiffSeedByFile] = useState<Record<string, string>>({});
+  const lastPropFixRef = useRef<Record<string, string>>({});
+  const [diffMountedTick, setDiffMountedTick] = useState<number>(0);
+
+  const getEffectiveProposedFix = (file?: CodeFile | null): string => {
+    if (!file) return '';
+    return editedFixes[file.id] ?? file.proposedFix;
+  };
+
+  useEffect(() => {
+    if (!currentFile) return;
+    const prevPropFix = lastPropFixRef.current[currentFile.id];
+    if (prevPropFix !== currentFile.proposedFix) {
+      lastPropFixRef.current[currentFile.id] = currentFile.proposedFix;
+      if (editedFixesRef.current[currentFile.id] !== undefined) {
+        const nextEdits = { ...editedFixesRef.current };
+        delete nextEdits[currentFile.id];
+        editedFixesRef.current = nextEdits;
+        setEditedFixes(nextEdits);
+      }
+      setDiffSeedByFile((prev) => ({
+        ...prev,
+        [currentFile.id]: currentFile.proposedFix,
+      }));
+    } else {
+      const seedValue = editedFixesRef.current[currentFile.id] ?? currentFile.proposedFix;
+      setDiffSeedByFile((prev) =>
+        prev[currentFile.id] === seedValue ? prev : { ...prev, [currentFile.id]: seedValue }
+      );
+    }
+  }, [currentFile?.id, currentFile?.proposedFix]);
 
   // Monaco Editor References for decorations & jump-to-line
   const diffEditorRef = useRef<any>(null);
@@ -382,6 +451,42 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
       setStage('results');
     }
   }, [pipelineState.isExecuting]);
+
+  const openPrModal = () => {
+    setPrStatusMsg(null);
+    setCreatedPrUrl('');
+    if (scanSource?.type !== 'connected_repo' && realRepos.length > 0) {
+      const preferred =
+        realRepos.find((r) => r.id === selectedRepoId) || realRepos[0];
+      if (preferred) {
+        setManualTargetRepoFullName(preferred.fullName);
+        setManualTargetBranch(preferred.defaultBranch || 'main');
+      }
+    }
+    setManualTargetFilePath(currentFile?.path || currentFile?.name || '');
+    setShowPrModal(true);
+  };
+
+  // Sync user edits from Monaco's modified (Proposed Fix) editor pane
+  useEffect(() => {
+    if (stage !== 'results' || !diffEditorRef.current || !currentFile) return;
+    const modifiedEditor = diffEditorRef.current.getModifiedEditor?.();
+    if (!modifiedEditor) return;
+
+    const activeFileId = currentFile.id;
+    const disposable = modifiedEditor.onDidChangeModelContent?.(() => {
+      if (activeFileIdRef.current !== activeFileId) return;
+      const nextVal = modifiedEditor.getValue?.();
+      if (typeof nextVal === 'string') {
+        editedFixesRef.current = { ...editedFixesRef.current, [activeFileId]: nextVal };
+        setEditedFixes((prev) => (prev[activeFileId] === nextVal ? prev : { ...prev, [activeFileId]: nextVal }));
+      }
+    });
+
+    return () => {
+      disposable?.dispose?.();
+    };
+  }, [stage, currentFile?.id, diffMountedTick]);
 
   // Update Monaco decorations on vulnerable lines when file or issues change
   useEffect(() => {
@@ -486,7 +591,7 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
         readCount++;
 
         if (readCount === uploadedFiles.length) {
-          setScanSource({ type: 'upload' });
+          updateScanSource({ type: 'upload' });
           setIsReadOnlyScan(true);
           if (onUploadMultipleFiles) {
             onUploadMultipleFiles(parsedList);
@@ -520,7 +625,7 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
         readCount++;
 
         if (readCount === droppedFiles.length) {
-          setScanSource({ type: 'upload' });
+          updateScanSource({ type: 'upload' });
           setIsReadOnlyScan(true);
           if (onUploadMultipleFiles) {
             onUploadMultipleFiles(parsedList);
@@ -536,7 +641,15 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
     });
   };
 
-  const handleIndexGithubRepo = async (e?: React.FormEvent, overrideUrl?: string) => {
+  const handleIndexGithubRepo = async (
+    e?: React.FormEvent,
+    overrideUrl?: string,
+    options?: {
+      mode?: 'connected_repo' | 'public_url';
+      repoMeta?: any;
+      branch?: string;
+    }
+  ) => {
     e?.preventDefault();
     if (isIndexing) return;
 
@@ -569,6 +682,35 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
       return;
     }
 
+    const fullSlugLower = `${owner}/${repo}`.toLowerCase();
+    const matchedConnectedRepo =
+      (options?.mode === 'connected_repo' && options.repoMeta) ||
+      realReposRef.current.find((r) => (r.fullName || '').toLowerCase() === fullSlugLower) ||
+      null;
+    const resolvedBranch =
+      options?.branch ||
+      matchedConnectedRepo?.defaultBranch ||
+      undefined;
+
+    if (matchedConnectedRepo) {
+      updateScanSource({
+        type: 'connected_repo',
+        repoFullName: matchedConnectedRepo.fullName,
+        repoId: matchedConnectedRepo.id,
+        branch: resolvedBranch || 'main',
+        installationId: installationId || undefined,
+      });
+      setIsReadOnlyScan(false);
+    } else {
+      updateScanSource({
+        type: 'public_url',
+        url: cleanUrl,
+        owner,
+        repo,
+      });
+      setIsReadOnlyScan(true);
+    }
+
     setIsIndexing(true);
     setIndexError(null);
 
@@ -578,7 +720,13 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
       let usedBackendRepoAnalysis = false;
 
       try {
-        let backendResult: any = await analyzeGithubRepository(cleanUrl, repoToken || undefined, 10, true);
+        let backendResult: any = await analyzeGithubRepository(
+          cleanUrl,
+          repoToken || undefined,
+          10,
+          true,
+          resolvedBranch
+        );
         if (backendResult && backendResult.job_id && !Array.isArray(backendResult.files)) {
           setStage('scanning');
           setRepoJobProgress({
@@ -719,7 +867,7 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
         }
 
         const repoData = await repoRes.json();
-        const defaultBranch = repoData.default_branch || 'main';
+        const defaultBranch = resolvedBranch || repoData.default_branch || 'main';
         // Fetch Tree recursively
         const treeRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/git/trees/${defaultBranch}?recursive=1`, { headers });
         let blobs: any[] = [];
@@ -807,8 +955,17 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
       }
 
       // 4. Update Workspace State & Navigate to Scanning Stage
-      if (!scanSource || scanSource.type !== 'connected_repo') {
-        setScanSource({
+      if (matchedConnectedRepo) {
+        updateScanSource({
+          type: 'connected_repo',
+          repoFullName: matchedConnectedRepo.fullName,
+          repoId: matchedConnectedRepo.id,
+          branch: resolvedBranch || 'main',
+          installationId: installationId || undefined,
+        });
+        setIsReadOnlyScan(false);
+      } else {
+        updateScanSource({
           type: 'public_url',
           url: cleanUrl,
           owner: owner,
@@ -855,16 +1012,34 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
     const ext = extMap[effectiveLang] || 'py';
     const fileName = `snippet.${ext}`;
     const parsedFile = analyzeCodeFile(fileName, snippetText, `src/${fileName}`);
-    setScanSource({ type: 'snippet' });
+    updateScanSource({ type: 'snippet' });
     setIsReadOnlyScan(true);
     handleStartScanForFile(parsedFile);
   };
 
   // PR submission handler using secure server-side installation token
-  const handleExecuteGitHubPR = async () => {
+  const handleExecuteGitHubPR = async (overrideTarget?: {
+    repoFullName: string;
+    filePath: string;
+    baseBranch: string;
+  }) => {
     if (!currentFile) return;
-    if (!scanSource || scanSource.type !== 'connected_repo' || !scanSource.repoFullName) {
+    const effectivePatchContent = getEffectiveProposedFix(currentFile);
+    if (!effectivePatchContent || effectivePatchContent === currentFile.originalCode) {
+      setPrStatusMsg('No code changes detected between Original Code and Proposed Fix. Edit the fix in the right pane or scan another file first.');
+      return;
+    }
+
+    const targetRepoFullName = overrideTarget?.repoFullName || scanSource?.repoFullName;
+    const targetFilePath = overrideTarget?.filePath || currentFile.path || currentFile.name;
+    const targetBaseBranch = overrideTarget?.baseBranch || scanSource?.branch || 'main';
+
+    if (!overrideTarget && (!scanSource || scanSource.type !== 'connected_repo' || !targetRepoFullName)) {
       setPrStatusMsg('Pull Requests can only be created for repositories connected via GitHub App.');
+      return;
+    }
+    if (!targetRepoFullName) {
+      setPrStatusMsg('Please select an authorized target repository.');
       return;
     }
 
@@ -874,13 +1049,13 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
     try {
       setPrStatusMsg('Minting installation token & submitting Pull Request on GitHub...');
       const res = await createGitHubPullRequest({
-        repo_full_name: scanSource.repoFullName,
-        file_path: currentFile.path || currentFile.name,
-        patch_content: currentFile.proposedFix,
-        base_branch: scanSource.branch || 'main',
+        repo_full_name: targetRepoFullName,
+        file_path: targetFilePath,
+        patch_content: effectivePatchContent,
+        base_branch: targetBaseBranch,
         commit_message: `fix(security): CodeGuardian verified patch for ${currentFile.name}`,
         pr_title: `🛡️ CodeGuardian Security Patch: ${currentFile.name}`,
-        pr_body: `## 🛡️ CodeGuardian Automated Security Patch\n\n- **Target File:** \`${currentFile.path || currentFile.name}\`\n- **Status:** Verified in Pytest Sandbox\n\n*Created securely via CodeGuardian GitHub App.*`,
+        pr_body: `## 🛡️ CodeGuardian Automated Security Patch\n\n- **Target File:** \`${targetFilePath}\`\n- **Status:** Verified in Pytest Sandbox\n\n*Created securely via CodeGuardian GitHub App.*`,
       });
 
       setCreatedPrUrl(res.pr_url);
@@ -895,7 +1070,7 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
   const handleDownloadPatch = () => {
     if (!currentFile) return;
     const element = document.createElement('a');
-    const file = new Blob([currentFile.proposedFix], { type: 'text/plain' });
+    const file = new Blob([getEffectiveProposedFix(currentFile)], { type: 'text/plain' });
     element.href = URL.createObjectURL(file);
     element.download = currentFile.name;
     document.body.appendChild(element);
@@ -1310,17 +1485,14 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
                         onClick={() => {
                           const repo = realRepos.find((r) => r.id === selectedRepoId);
                           if (repo) {
-                            setIsReadOnlyScan(false);
-                            setScanSource({
-                              type: 'connected_repo',
-                              repoFullName: repo.fullName,
-                              repoId: repo.id,
-                              branch: selectedBranch || repo.defaultBranch || 'main',
-                              installationId: installationId || undefined,
-                            });
+                            const branchToUse = selectedBranch || repo.defaultBranch || 'main';
                             const targetUrl = `https://github.com/${repo.fullName}`;
                             setGithubUrl(targetUrl);
-                            handleIndexGithubRepo(undefined, targetUrl);
+                            handleIndexGithubRepo(undefined, targetUrl, {
+                              mode: 'connected_repo',
+                              repoMeta: repo,
+                              branch: branchToUse,
+                            });
                           }
                         }}
                         className="w-full py-3 px-4 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-2xl font-bold text-sm transition-all cursor-pointer flex items-center justify-center space-x-2 shadow-lg shadow-indigo-600/30"
@@ -1347,7 +1519,6 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
                           <div className="mt-3 space-y-3 animate-fadeIn">
                             <form
                               onSubmit={(e) => {
-                                setIsReadOnlyScan(true);
                                 handleIndexGithubRepo(e);
                               }}
                               className="space-y-2"
@@ -1650,30 +1821,39 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
                 <span>Download Fix</span>
               </button>
 
-              {/* Secondary Action 1: Create PR (Hidden for read-only public URL scans) */}
+              {/* Secondary Action 1: Create PR (Directly enabled for connected repos; opens Connect/Target flow otherwise) */}
               {!isReadOnlyScan ? (
                 <button
-                  onClick={() => setShowPrModal(true)}
+                  onClick={openPrModal}
                   className="flex items-center space-x-1.5 px-3.5 py-2 bg-[#1c2030] hover:bg-[#252a40] border border-[#2d334d] text-white font-medium rounded-xl cursor-pointer transition-all shadow-sm"
                 >
                   <GitPullRequest className="w-3.5 h-3.5 text-indigo-400" />
                   <span>Create PR</span>
                 </button>
               ) : (
-                <span
-                  className="flex items-center space-x-1.5 px-3 py-1.5 text-[11px] text-[#64748b] bg-[#11131c] border border-[#232638] rounded-xl"
-                  title="Pull request creation is disabled for read-only public URL scans. Connect your repo via GitHub App to create PRs."
+                <button
+                  type="button"
+                  onClick={openPrModal}
+                  className="flex items-center space-x-1.5 px-3.5 py-2 bg-[#1c2030] hover:bg-[#252a40] border border-[#2d334d] text-[#cbd5e1] hover:text-white font-medium rounded-xl cursor-pointer transition-all shadow-sm"
+                  title={
+                    scanSource?.type === 'public_url'
+                      ? 'Grant GitHub App access to this repository or download patch'
+                      : isGithubConnected && realRepos.length > 0
+                      ? 'Select a connected repository to open a Pull Request'
+                      : 'Connect your GitHub App to open Pull Requests directly'
+                  }
                 >
-                  <Lock className="w-3 h-3 text-[#64748b]" />
-                  <span>PR Disabled (Read-only)</span>
-                </span>
+                  <GitPullRequest className="w-3.5 h-3.5 text-amber-400" />
+                  <span>{isGithubConnected && realRepos.length > 0 && scanSource?.type !== 'public_url' ? 'Create PR' : 'Connect to Create PR'}</span>
+                </button>
               )}
 
               {/* Secondary Action 2: Copy Code */}
               <button
                 onClick={() => {
-                  if (currentFile?.proposedFix) {
-                    navigator.clipboard.writeText(currentFile.proposedFix);
+                  const textToCopy = getEffectiveProposedFix(currentFile);
+                  if (textToCopy) {
+                    navigator.clipboard.writeText(textToCopy);
                     setCopiedCode(true);
                     setTimeout(() => setCopiedCode(false), 2000);
                   }
@@ -1836,7 +2016,8 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
                     </span>
                   )}
                   {(() => {
-                    const diffStats = computeDiffStats(currentFile.originalCode, currentFile.proposedFix);
+                    const effectiveFix = getEffectiveProposedFix(currentFile);
+                    const diffStats = computeDiffStats(currentFile.originalCode, effectiveFix);
                     if (!diffStats.hasChanges) {
                       return (
                         <span className="inline-flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-950/60 border border-emerald-500/30 text-emerald-300">
@@ -1879,7 +2060,7 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
                       className={`w-2.5 h-2.5 rounded-full ring-2 ${
                         currentFile.fixStatus === 'verified'
                           ? 'bg-emerald-500/80 ring-emerald-500/20'
-                          : currentFile.patchStatus === 'applied' || currentFile.proposedFix !== currentFile.originalCode
+                          : currentFile.patchStatus === 'applied' || getEffectiveProposedFix(currentFile) !== currentFile.originalCode
                           ? 'bg-amber-400/80 ring-amber-400/20'
                           : 'bg-slate-500/80 ring-slate-500/20'
                       }`}
@@ -1888,16 +2069,16 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
                       className={`font-semibold ${
                         currentFile.fixStatus === 'verified'
                           ? 'text-emerald-300'
-                          : currentFile.patchStatus === 'applied' || currentFile.proposedFix !== currentFile.originalCode
+                          : currentFile.patchStatus === 'applied' || getEffectiveProposedFix(currentFile) !== currentFile.originalCode
                           ? 'text-amber-300'
                           : 'text-[#94a3b8]'
                       }`}
                     >
                       {currentFile.fixStatus === 'verified'
-                        ? 'Verified Safe Fix'
-                        : currentFile.patchStatus === 'applied' || currentFile.proposedFix !== currentFile.originalCode
-                        ? 'Proposed Patch (Unverified)'
-                        : 'Current Code (No Patch)'}
+                        ? 'Verified Safe Fix (Editable)'
+                        : currentFile.patchStatus === 'applied' || getEffectiveProposedFix(currentFile) !== currentFile.originalCode
+                        ? 'Proposed Patch (Editable)'
+                        : 'Current Code (Editable for PR)'}
                     </span>
                   </div>
                 </div>
@@ -1922,17 +2103,18 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
                 </div>
               </div>
 
-              {/* Monaco Diff with Minimap & Unchanged Code Folding */}
+              {/* Monaco Diff with Minimap & Unchanged Code Folding (Right pane editable) */}
               <div className="flex-1 relative">
                 <DiffEditor
                   height="100%"
                   original={currentFile.originalCode}
-                  modified={currentFile.proposedFix}
+                  modified={diffSeedByFile[currentFile.id] ?? currentFile.proposedFix}
                   language={currentFile.language || 'python'}
                   theme="codeguardian-dark"
                   onMount={(editor, monaco) => {
                     diffEditorRef.current = editor;
                     monacoRef.current = monaco;
+                    setDiffMountedTick((t) => t + 1);
 
                     monaco.editor.defineTheme('codeguardian-dark', {
                       base: 'vs-dark',
@@ -1954,7 +2136,7 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
                     monaco.editor.setTheme('codeguardian-dark');
                   }}
                   options={{
-                    readOnly: true,
+                    readOnly: false,
                     renderSideBySide: true,
                     renderSideBySideInlineBreakpoint: 0,
                     minimap: { enabled: true, side: 'right', maxColumn: 80 },
@@ -2360,8 +2542,13 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
 
                   {!createdPrUrl && (
                     <button
-                      onClick={handleExecuteGitHubPR}
-                      disabled={prLoading}
+                      onClick={() => handleExecuteGitHubPR()}
+                      disabled={prLoading || getEffectiveProposedFix(currentFile) === currentFile?.originalCode}
+                      title={
+                        getEffectiveProposedFix(currentFile) === currentFile?.originalCode
+                          ? 'No changes between Original Code and Proposed Fix yet'
+                          : 'Create Pull Request on GitHub'
+                      }
                       className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-bold cursor-pointer transition-all flex items-center space-x-2 shadow-lg shadow-indigo-600/30 active:scale-95"
                     >
                       {prLoading ? (
@@ -2381,7 +2568,7 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
               </div>
             )}
 
-            {/* CASE 2: PUBLIC URL SCAN (Fallback: Install on this repo / Download patch) */}
+            {/* CASE 2: PUBLIC URL SCAN (Connect or grant installation access on this repo) */}
             {scanSource?.type === 'public_url' && (
               <div className="space-y-4 text-xs">
                 <div className="p-4 rounded-2xl bg-[#11131c] border border-[#232638] space-y-2.5">
@@ -2389,20 +2576,45 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
                     Repository: <span className="font-mono text-indigo-300">{scanSource.owner}/{scanSource.repo}</span>
                   </p>
                   <p className="text-[#94a3b8] leading-relaxed text-[11px]">
-                    To open Pull Requests directly from CodeGuardian, our GitHub App needs write access to this repository.
+                    {isGithubConnected
+                      ? 'Your GitHub App is connected, but does not yet have access to this repository. Grant access on GitHub and click Refresh Access to unlock direct Pull Request creation.'
+                      : 'Connect your GitHub App (and select this repository) to open Pull Requests directly from CodeGuardian.'}
                   </p>
                 </div>
 
                 <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-[#232638]">
-                  <a
-                    href={installationId ? `https://github.com/settings/installations/${installationId}` : "https://github.com/settings/installations"}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="flex-1 py-2.5 px-4 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-bold text-xs transition-all flex items-center justify-center space-x-1.5 shadow-md shadow-indigo-600/30 cursor-pointer"
-                  >
-                    <span>Install on this repo</span>
-                    <ArrowUpRight className="w-3.5 h-3.5" />
-                  </a>
+                  {isGithubConnected ? (
+                    <>
+                      <a
+                        href={installationId ? `https://github.com/settings/installations/${installationId}` : "https://github.com/settings/installations"}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="flex-1 py-2.5 px-4 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-bold text-xs transition-all flex items-center justify-center space-x-1.5 shadow-md shadow-indigo-600/30 cursor-pointer"
+                      >
+                        <span>Grant Repo Access</span>
+                        <ArrowUpRight className="w-3.5 h-3.5" />
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => refreshRepositories(selectedRepoId)}
+                        disabled={isRefreshingRepos}
+                        className="py-2.5 px-4 bg-[#1c2030] hover:bg-[#252a40] border border-[#2d334d] text-white rounded-xl font-semibold text-xs transition-all flex items-center justify-center space-x-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <RotateCw className={`w-3.5 h-3.5 ${isRefreshingRepos ? 'animate-spin' : ''}`} />
+                        <span>Refresh Access</span>
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handleConnectGitHubClick}
+                      disabled={isLoadingGithub}
+                      className="flex-1 py-2.5 px-4 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl font-bold text-xs transition-all flex items-center justify-center space-x-1.5 shadow-md shadow-indigo-600/30 cursor-pointer"
+                    >
+                      <Github className="w-3.5 h-3.5" />
+                      <span>Connect GitHub App</span>
+                    </button>
+                  )}
                   <button
                     onClick={() => {
                       setShowPrModal(false);
@@ -2417,30 +2629,142 @@ export const UnifiedWorkspace: React.FC<UnifiedWorkspaceProps> = ({
               </div>
             )}
 
-            {/* CASE 3: UPLOAD / SNIPPET SCAN (Fallback: Download patch with hint to connect repo) */}
+            {/* CASE 3: UPLOAD / SNIPPET / DEMO SCAN (Allow targeting a connected repo or connecting GitHub) */}
             {(scanSource?.type === 'upload' || scanSource?.type === 'snippet' || !scanSource) && (
               <div className="space-y-4 text-xs">
-                <p className="text-[#94a3b8] leading-relaxed">
-                  This analysis was run from an uploaded file or pasted snippet. Connect a GitHub repository on the first page to have verified fixes delivered directly as Pull Requests.
-                </p>
+                {createdPrUrl ? (
+                  <div className="p-4 rounded-2xl bg-emerald-950/30 border border-emerald-500/40 text-emerald-200 space-y-3 animate-fadeIn">
+                    <div className="flex items-center space-x-2 font-bold text-sm text-emerald-300">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                      <span>Pull Request Created Successfully!</span>
+                    </div>
+                    <a
+                      href={createdPrUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center space-x-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded-xl text-xs transition-all shadow-md shadow-emerald-950/50 cursor-pointer"
+                    >
+                      <span>View Pull Request on GitHub</span>
+                      <ArrowUpRight className="w-3.5 h-3.5" />
+                    </a>
+                  </div>
+                ) : isGithubConnected && realRepos.length > 0 ? (
+                  <div className="space-y-3">
+                    <p className="text-[#94a3b8] leading-relaxed">
+                      Choose one of your connected GitHub repositories and the target file path to open a Pull Request with this verified fix.
+                    </p>
+                    <div className="space-y-2.5 p-3.5 rounded-2xl bg-[#11131c] border border-[#232638]">
+                      <div>
+                        <label className="text-[11px] font-semibold text-white block mb-1">Target Repository</label>
+                        <select
+                          value={manualTargetRepoFullName}
+                          onChange={(e) => {
+                            const fullName = e.target.value;
+                            setManualTargetRepoFullName(fullName);
+                            const found = realRepos.find((r) => r.fullName === fullName);
+                            if (found?.defaultBranch) setManualTargetBranch(found.defaultBranch);
+                          }}
+                          className="w-full bg-[#151722] border border-[#2b2f45] rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
+                        >
+                          {realRepos.map((r) => (
+                            <option key={r.id} value={r.fullName}>
+                              {r.fullName}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="text-[11px] font-semibold text-white block mb-1">Target File Path</label>
+                          <input
+                            type="text"
+                            value={manualTargetFilePath}
+                            onChange={(e) => setManualTargetFilePath(e.target.value)}
+                            placeholder="src/app.py"
+                            className="w-full bg-[#151722] border border-[#2b2f45] rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-indigo-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[11px] font-semibold text-white block mb-1">Base Branch</label>
+                          <input
+                            type="text"
+                            value={manualTargetBranch}
+                            onChange={(e) => setManualTargetBranch(e.target.value)}
+                            placeholder="main"
+                            className="w-full bg-[#151722] border border-[#2b2f45] rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-indigo-500"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                    {prStatusMsg && !prLoading && (
+                      <div className="p-3 rounded-xl bg-rose-950/40 border border-rose-500/40 text-rose-200 text-xs flex items-start space-x-2">
+                        <ShieldAlert className="w-4 h-4 text-rose-400 flex-shrink-0 mt-0.5" />
+                        <div className="flex-1 leading-relaxed text-[11px]">{prStatusMsg}</div>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-[#94a3b8] leading-relaxed">
+                    This analysis was run from an uploaded file or pasted snippet. Connect your GitHub App to select a repository and deliver this fix directly as a Pull Request.
+                  </p>
+                )}
 
                 <div className="flex items-center justify-end space-x-2 pt-2 border-t border-[#232638]">
                   <button
-                    onClick={() => setShowPrModal(false)}
-                    className="px-4 py-2 rounded-xl bg-[#1c2030] hover:bg-[#252a40] text-[#94a3b8] hover:text-white text-xs font-semibold cursor-pointer"
-                  >
-                    Close
-                  </button>
-                  <button
                     onClick={() => {
                       setShowPrModal(false);
-                      handleDownloadPatch();
+                      setPrStatusMsg(null);
+                      setCreatedPrUrl('');
                     }}
-                    className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-bold text-xs transition-all flex items-center space-x-1.5 cursor-pointer shadow-md"
+                    className="px-4 py-2 rounded-xl bg-[#1c2030] hover:bg-[#252a40] text-[#94a3b8] hover:text-white text-xs font-semibold cursor-pointer"
                   >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Download Patch (.diff)</span>
+                    {createdPrUrl ? 'Close' : 'Cancel'}
                   </button>
+                  {!createdPrUrl && (
+                    <>
+                      <button
+                        onClick={() => {
+                          setShowPrModal(false);
+                          handleDownloadPatch();
+                        }}
+                        className="px-4 py-2 bg-[#1c2030] hover:bg-[#252a40] border border-[#2d334d] text-white rounded-xl font-semibold text-xs transition-all flex items-center space-x-1.5 cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download Fix</span>
+                      </button>
+                      {isGithubConnected && realRepos.length > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleExecuteGitHubPR({
+                              repoFullName: manualTargetRepoFullName,
+                              filePath: manualTargetFilePath.trim() || currentFile?.name || 'app.py',
+                              baseBranch: manualTargetBranch.trim() || 'main',
+                            })
+                          }
+                          disabled={
+                            prLoading ||
+                            !manualTargetRepoFullName ||
+                            getEffectiveProposedFix(currentFile) === currentFile?.originalCode
+                          }
+                          className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl font-bold text-xs transition-all flex items-center space-x-1.5 cursor-pointer shadow-md"
+                        >
+                          {prLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <GitPullRequest className="w-3.5 h-3.5" />}
+                          <span>{prLoading ? 'Creating PR...' : 'Confirm & Open Pull Request'}</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={handleConnectGitHubClick}
+                          disabled={isLoadingGithub}
+                          className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl font-bold text-xs transition-all flex items-center space-x-1.5 cursor-pointer shadow-md"
+                        >
+                          <Github className="w-3.5 h-3.5" />
+                          <span>Connect GitHub App</span>
+                        </button>
+                      )}
+                    </>
+                  )}
                 </div>
               </div>
             )}

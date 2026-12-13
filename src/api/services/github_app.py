@@ -215,7 +215,34 @@ async def get_repository_branches(installation_id: int, owner: str, repo: str) -
         return [b["name"] for b in branches if "name" in b]
 
 
-def create_github_connect_url(user_id: str) -> str:
+_ALLOWED_STATIC_HOST_SUFFIXES = (".onrender.com",)
+
+
+def is_safe_redirect_origin(origin: Optional[str]) -> Optional[str]:
+    """Validate an optional frontend redirect origin against safe localhost or configured hosts."""
+    if not origin:
+        return None
+    from urllib.parse import urlparse
+
+    parsed = urlparse(origin.strip().rstrip("/"))
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    host = (parsed.hostname or "").lower()
+    if host in ("localhost", "127.0.0.1"):
+        return f"{parsed.scheme}://{parsed.netloc}"
+
+    configured_base = os.getenv("FRONTEND_BASE_URL", "").strip()
+    if configured_base:
+        cfg_host = (urlparse(configured_base).hostname or "").lower()
+        if cfg_host and host == cfg_host:
+            return f"{parsed.scheme}://{parsed.netloc}"
+
+    if any(host.endswith(suffix) for suffix in _ALLOWED_STATIC_HOST_SUFFIXES):
+        return f"{parsed.scheme}://{parsed.netloc}"
+    return None
+
+
+def create_github_connect_url(user_id: str, redirect_origin: Optional[str] = None) -> str:
     """
     Builds the GitHub App installation/authorization URL with a signed,
     single-use CSRF token tied to the user's ID.
@@ -224,12 +251,15 @@ def create_github_connect_url(user_id: str) -> str:
     client_id = os.getenv("GITHUB_CLIENT_ID", "").strip()
     
     expires = datetime.now(timezone.utc) + timedelta(minutes=15)
-    claims = {
+    claims: Dict[str, Any] = {
         "sub": user_id,
         "type": "github_state",
         "exp": expires,
         "iat": datetime.now(timezone.utc),
     }
+    safe_origin = is_safe_redirect_origin(redirect_origin)
+    if safe_origin:
+        claims["redirect_origin"] = safe_origin
     state = jwt.encode(claims, get_auth_secret(), algorithm=AUTH_ALGO)
     
     # If app_slug is set, use direct App installation URL
@@ -243,10 +273,10 @@ def create_github_connect_url(user_id: str) -> str:
     return f"https://github.com/apps/codeguardian-security-app/installations/new?state={state}"
 
 
-def verify_github_state(state: str) -> str:
+def verify_github_state_payload(state: str) -> tuple[str, Optional[str]]:
     """
     Validates the state parameter returned by GitHub.
-    Returns the user_id if valid; raises HTTPException if invalid or expired.
+    Returns (user_id, validated_redirect_origin); raises HTTPException if invalid or expired.
     """
     unauthorized_exc = HTTPException(
         status_code=status.HTTP_400_BAD_REQUEST,
@@ -256,9 +286,19 @@ def verify_github_state(state: str) -> str:
         decoded = jwt.decode(state, get_auth_secret(), algorithms=[AUTH_ALGO])
         if decoded.get("type") != "github_state" or not decoded.get("sub"):
             raise unauthorized_exc
-        return str(decoded["sub"])
+        safe_origin = is_safe_redirect_origin(decoded.get("redirect_origin"))
+        return str(decoded["sub"]), safe_origin
     except JWTError:
         raise unauthorized_exc
+
+
+def verify_github_state(state: str) -> str:
+    """
+    Validates the state parameter returned by GitHub.
+    Returns the user_id if valid; raises HTTPException if invalid or expired.
+    """
+    user_id, _ = verify_github_state_payload(state)
+    return user_id
 
 
 async def create_pull_request_for_installation(
@@ -291,14 +331,19 @@ async def create_pull_request_for_installation(
         "X-GitHub-Api-Version": "2022-11-28",
     }
 
-    # Clean file path and names
-    clean_path = file_path.strip().lstrip("/")
-    # If path starts with repo_name/, strip it
-    if clean_path.startswith(f"{repo_name}/"):
-        clean_path = clean_path[len(repo_name) + 1:]
+    # Normalize file path: try exact path first, and strip repo_owner/repo_name or repo_name prefix only if needed
+    raw_path = file_path.strip().lstrip("/")
+    candidate_paths: List[str] = [raw_path]
+    full_prefix = f"{repo_owner}/{repo_name}/"
+    repo_prefix = f"{repo_name}/"
+    if raw_path.startswith(full_prefix):
+        candidate_paths.append(raw_path[len(full_prefix):])
+    elif raw_path.startswith(repo_prefix):
+        candidate_paths.append(raw_path[len(repo_prefix):])
 
+    clean_path = candidate_paths[-1]
     file_basename = clean_path.split("/")[-1]
-    safe_slug = re.sub(r"[^a-zA-Z0-9_-]", "-", file_basename.split(".")[0])
+    safe_slug = re.sub(r"[^a-zA-Z0-9_-]", "-", file_basename.split(".")[0]) or "patch"
     target_branch = branch_name or f"codeguardian/fix-{safe_slug}-{int(time.time())}"
 
     async with httpx.AsyncClient() as client:
@@ -336,7 +381,37 @@ async def create_pull_request_for_installation(
                 detail="Failed to retrieve commit SHA for base branch.",
             )
 
-        # 2. Create target branch
+        # 2. Resolve existing file path, SHA & diff on base branch before creating a branch
+        file_sha = None
+        existing_content: Optional[str] = None
+        resolved_path = clean_path
+        for cand_path in candidate_paths:
+            file_url = f"https://api.github.com/repos/{repo_owner}/{repo_name}/contents/{cand_path}?ref={effective_base}"
+            existing_file_resp = await client.get(file_url, headers=headers, timeout=15.0)
+            if existing_file_resp.status_code == 200:
+                file_json = existing_file_resp.json()
+                file_sha = file_json.get("sha")
+                resolved_path = cand_path
+                if file_json.get("encoding") == "base64" and file_json.get("content"):
+                    try:
+                        existing_content = base64.b64decode(file_json["content"]).decode("utf-8", errors="replace")
+                    except Exception:
+                        existing_content = None
+                break
+
+        if existing_content is not None and existing_content == patch_content:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No code changes detected between the target file and the proposed patch.",
+            )
+
+        clean_path = resolved_path
+        file_basename = clean_path.split("/")[-1]
+        safe_slug = re.sub(r"[^a-zA-Z0-9_-]", "-", file_basename.split(".")[0]) or "patch"
+        if not branch_name:
+            target_branch = f"codeguardian/fix-{safe_slug}-{int(time.time())}"
+
+        # 3. Create target branch
         create_ref_url = f"https://api.github.com/repos/{repo_owner}/{repo_name}/git/refs"
         branch_payload = {"ref": f"refs/heads/{target_branch}", "sha": base_sha}
         branch_resp = await client.post(create_ref_url, headers=headers, json=branch_payload, timeout=15.0)
@@ -353,13 +428,6 @@ async def create_pull_request_for_installation(
                 status_code=branch_resp.status_code,
                 detail=f"Could not create patch branch '{target_branch}': {detail_msg}",
             )
-
-        # 3. Check if file exists on target branch to provide SHA for updates
-        file_url = f"https://api.github.com/repos/{repo_owner}/{repo_name}/contents/{clean_path}?ref={target_branch}"
-        existing_file_resp = await client.get(file_url, headers=headers, timeout=15.0)
-        file_sha = None
-        if existing_file_resp.status_code == 200:
-            file_sha = existing_file_resp.json().get("sha")
 
         # 4. Commit verified fix
         encoded_content = base64.b64encode(patch_content.encode("utf-8")).decode("utf-8")

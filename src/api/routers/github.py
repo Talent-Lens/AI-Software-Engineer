@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from src.db.session import get_db
 from src.db.models import User
 from src.db import crud
-from src.api.services.auth_service import get_current_user, get_tenant_id
+from src.api.services.auth_service import bearer_scheme, get_current_user, get_tenant_id, parse_token
 from src.api.services import github_app
 from src.api.services.github_service import (
     verify_github_signature,
@@ -130,9 +130,27 @@ async def manual_pr_review(
         raise HTTPException(status_code=500, detail=str(err))
 
 
+async def _get_optional_current_user(
+    token: Optional[str] = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> Optional[User]:
+    """Resolve authenticated User if Bearer token is valid, else None (for anonymous dev mode)."""
+    if not token:
+        return None
+    try:
+        claims = parse_token(token, required_kind="access")
+        user_record = crud.get_user_by_id(db, claims["sub"])
+        if user_record and user_record.is_active:
+            return user_record
+    except HTTPException:
+        return None
+    return None
+
+
 class AnalyzeRepoRequest(BaseModel):
     repo_url: str = Field(..., description="GitHub repository URL (e.g. https://github.com/owner/repository)")
     token: Optional[str] = Field(None, description="Optional GitHub Personal Access Token")
+    branch: Optional[str] = Field(None, description="Optional target branch to analyze")
     max_files: Optional[int] = Field(None, description="Max files to analyze (defaults to MAX_REPO_FILES)")
     async_mode: bool = Field(False, description="If true, queue background job and return job_id immediately")
 
@@ -142,20 +160,35 @@ async def analyze_github_repository_endpoint(
     request: AnalyzeRepoRequest,
     db: Session = Depends(get_db),
     tenant_id: str = Depends(get_tenant_id),
+    current_user: Optional[User] = Depends(_get_optional_current_user),
 ) -> Dict[str, Any]:
     """
     Clones/fetches and analyzes a public or private GitHub repository,
     performing AST bug detection and SAST security auditing on all code files.
     """
-    from src.api.services.github_service import fetch_and_analyze_repository
+    from src.api.services.github_service import _parse_github_url, fetch_and_analyze_repository
     
     if not request.repo_url or not request.repo_url.strip():
         raise HTTPException(status_code=400, detail="Repository URL is required.")
 
+    effective_token = request.token
+    if not effective_token and current_user is not None and github_app.is_github_app_configured():
+        inst = crud.get_github_installation_by_user_id(db, current_user.id)
+        if inst:
+            try:
+                owner, repo_name = _parse_github_url(request.repo_url)
+                target_full = f"{owner}/{repo_name}".lower()
+                authorized_repos = await github_app.get_installation_repositories(inst.installation_id)
+                if any(r.get("fullName", "").lower() == target_full for r in authorized_repos):
+                    effective_token = await github_app.get_installation_access_token(inst.installation_id)
+            except Exception as err:
+                logger.debug("Skipping GitHub App installation token lookup for analyze-repo: %s", err)
+
     try:
         result = await fetch_and_analyze_repository(
             repo_url=request.repo_url.strip(),
-            token=request.token,
+            token=effective_token,
+            branch=request.branch,
             max_files=request.max_files,
             db=db,
             async_mode=request.async_mode,
@@ -183,6 +216,7 @@ async def analyze_github_repository_endpoint(
 
 @router.get("/github/app/connect")
 async def github_app_connect(
+    redirect_origin: Optional[str] = Query(None),
     current_user: User = Depends(get_current_user),
 ) -> Dict[str, str]:
     """
@@ -198,7 +232,10 @@ async def github_app_connect(
             detail="GitHub App is not configured. Please add GITHUB_APP_SLUG=<your-app-slug> or GITHUB_CLIENT_ID to your .env file."
         )
     
-    install_url = github_app.create_github_connect_url(user_id=current_user.id)
+    install_url = github_app.create_github_connect_url(
+        user_id=current_user.id,
+        redirect_origin=redirect_origin,
+    )
     return {"install_url": install_url}
 
 
@@ -215,14 +252,16 @@ async def github_app_callback(
     Receives redirect from GitHub after user authorizes/installs the GitHub App.
     Verifies the CSRF state token, stores the installation, and redirects to the frontend.
     """
-    frontend_base = os.getenv("FRONTEND_BASE_URL", "http://localhost:5173")
+    frontend_base = os.getenv("FRONTEND_BASE_URL", "http://localhost:5173").rstrip("/")
 
     if not state:
         logger.warning("GitHub callback called without state token.")
         return RedirectResponse(url=f"{frontend_base}/?github_error=missing_state")
 
     try:
-        user_id = github_app.verify_github_state(state)
+        user_id, state_redirect_origin = github_app.verify_github_state_payload(state)
+        if state_redirect_origin:
+            frontend_base = state_redirect_origin.rstrip("/")
     except HTTPException as exc:
         logger.warning("GitHub state verification failed: %s", exc.detail)
         return RedirectResponse(url=f"{frontend_base}/?github_error=invalid_state")
